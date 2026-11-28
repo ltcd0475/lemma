@@ -15,9 +15,15 @@ router = APIRouter(prefix="/api", tags=["chat"])
 class ChatPayload(BaseModel):
     query: str = Field(..., description="The user's question or prompt")
     user_id: str = Field(default="guest_01", description="User or session identifier")
-    mode: str = Field(default="GLOBAL_QA", description="QA mode: GLOBAL_QA, LOCAL_QA, or LEARNING")
+    mode: str = Field(default="AUTO_QA", description="QA mode: AUTO_QA, GLOBAL_QA, LOCAL_QA, or LEARNING")
     target_file: Optional[str] = Field(default="", description="Target source document if relevant")
     target_section: Optional[str] = Field(default="", description="Target curriculum section if relevant")
+    annotated_image_b64: Optional[str] = Field(default="", description="Optional annotated figure snapshot PNG/data URL")
+    figure_id: Optional[str] = Field(default="", description="Optional active figure ID referenced by the learner")
+    widget_state: Dict[str, Any] = Field(default_factory=dict, description="Optional live simulation parameter values")
+    board_context: Dict[str, Any] = Field(default_factory=dict, description="Optional live chalkboard scratchpad JSON state")
+    focused_element_id: Optional[str] = Field(default="", description="Optional board element ID clicked by learner")
+    language: Optional[str] = Field(default="", description="Optional UI/tutor language ('vi' | 'en')")
 
 
 @router.post("/chat")
@@ -36,6 +42,12 @@ def chat(
             mode=payload.mode,
             target_file=payload.target_file or "",
             target_section=payload.target_section or "",
+            annotated_image_b64=payload.annotated_image_b64 or "",
+            figure_id=payload.figure_id or "",
+            widget_state=dict(payload.widget_state or {}),
+            board_context=dict(payload.board_context or {}),
+            focused_element_id=payload.focused_element_id or "",
+            language=str(payload.language or "").strip(),
         )
         answer = facade.ask(request)
 
@@ -47,3 +59,74 @@ def chat(
         raise HTTPException(status_code=400, detail=str(val_err))
     except Exception as exc:
         raise HTTPException(status_code=500, detail=f"QA failed: {str(exc)}")
+
+
+@router.get("/chat/history")
+def get_chat_history(
+    user_id: str = "guest_01",
+    target_file: str = "",
+    target_section: str = "",
+    limit: int = 50,
+    facade: LearningApplication = Depends(get_learning_app),
+) -> Dict[str, Any]:
+    """Return persisted cross-day chat and lecture turns scoped by document/section."""
+    try:
+        safe_limit = max(1, min(int(limit), 200))
+        turns = facade.get_chat_history(
+            user_id=user_id.strip() or "guest_01",
+            file_name=target_file.strip(),
+            section_name=target_section.strip(),
+            limit=safe_limit,
+        )
+        return {
+            "turns": [
+                {
+                    "id": t.id,
+                    "query": t.query,
+                    "answer": t.answer,
+                    "summary": t.summary,
+                    "file": t.file,
+                    "section": t.section,
+                    "timestamp": t.timestamp,
+                    "is_lecture": t.is_lecture,
+                }
+                for t in turns
+            ]
+        }
+    except (ValueError, ValidationError) as val_err:
+        raise HTTPException(status_code=400, detail=str(val_err))
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"Failed to load chat history: {str(exc)}")
+
+
+@router.delete("/chat/history")
+def delete_chat_history(
+    user_id: str = "guest_01",
+    target_file: str = "",
+    target_section: str = "",
+    facade: LearningApplication = Depends(get_learning_app),
+) -> Dict[str, Any]:
+    """Delete chat turns for a section/document from Neo4j + Qdrant while keeping mastery, FSRS, and whiteboard."""
+    clean_uid = user_id.strip() or "guest_01"
+    clean_file = target_file.strip()
+    clean_sec = target_section.strip()
+    try:
+        deleted_turns = facade.clear_chat_history(
+            user_id=clean_uid,
+            file_name=clean_file,
+            section_name=clean_sec,
+        )
+        try:
+            from api.routes.ws import _PROACTIVE_CACHE
+            for key in [
+                k for k in list(_PROACTIVE_CACHE.keys())
+                if k[0] == clean_uid and k[1] == clean_file and (not clean_sec or k[2] == clean_sec)
+            ]:
+                _PROACTIVE_CACHE.pop(key, None)
+        except Exception:
+            pass
+        return {"status": "success", "deleted_turns": deleted_turns}
+    except (ValueError, ValidationError) as val_err:
+        raise HTTPException(status_code=400, detail=str(val_err))
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"Failed to clear chat history: {str(exc)}")

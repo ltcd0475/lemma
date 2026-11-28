@@ -1,264 +1,90 @@
-# Proven — Standalone Scripts API Reference
+# Proven CLI & Skill Scripts API Reference
 
-This reference documents the CLI interface and JSON output schemas for all standalone scripts in `skills/proven/scripts/`.
-
-Coding Agents (Antigravity, Claude Code, Codex, Copilot) MUST treat these scripts as black-box CLI tools.
-Do NOT read or analyze internal implementation files (`agent_service.py`, `mutation_gate.py`, etc.).
-All scripts support `--schema` to dump their JSON schema directly.
+All 11 skill scripts in `skills/proven/scripts/` are thin wrappers around the binary (`proven`). Every script supports `--schema` and `--json`.
 
 ---
 
-## 1. scan_impact.py
+## 1. Core Verification Loop (Tier 1)
 
-Scans Git diff or repository files to identify changed functions and detect runtime coverage gaps.
+### `scan_impact.py` -> `proven scan`
+Scans git diffs (`base..head`), working tree changes, and untracked files to identify untested functions and audit environment variable drift against `.env.example` / `.env.sample` / `.env.template`.
+```bash
+python skills/proven/scripts/scan_impact.py --path . --base main --head HEAD [--fan-out] --json
+```
+- **Key Output Fields**: `status`, `track`, `language`, `changed_count`, `missing_count`, `changed_files`, `changed_nodes`, `missing_coverage`, `fan_out_tasks` (when `--fan-out` is passed; includes `blind_context_cmd`, `context_cmd`, and `verify_cmd`), `warnings`, `config_audit` (`ConfigAuditReport`: `env_example_files`, `referenced_env_keys`, `declared_env_example_keys`, `missing_env_example_keys`).
 
-### CLI Arguments
-- `--base <ref>`: Base git ref (default: `main`).
-- `--head <ref>`: Head git ref (default: `HEAD`).
-- `--source <auto|git|filesystem|full-scan>`: Diff detection mechanism (default: `auto`).
-- `--lang <lang>`: Language override (`python`, `typescript`, `go`, etc.).
-- `--fan-out`: Flag to output parallel Sub-Agent worker task batches.
-- `--schema`: Output JSON schema and exit.
+### `get_target_context.py` -> `proven context`
+Extracts external specifications, sibling guard omissions, signature domain invariants, scoped AST source slice, 1-hop callers/callees, 3-hop call-graph PageRank context, integration/concurrency hints, and `<80`-token failure rules.
+```bash
+python skills/proven/scripts/get_target_context.py --target "FUNC:my_func" [--file "src/mod.py"] [--blind] [--spec "SPEC.md"] --path . --json
+```
+- **Key Output Fields** (`TargetContext`): `status`, `track`, `target_id`, `language`, `source_file`, `module_path`, `signature`, `docstring`, `source_code` (empty when `--blind`), `imports`, `functions`, `callers`, `callees`, `suggested_test_file`, `existing_test_file_exists`, `existing_test_preview`, `repo_memory`, `graph_rag_prompt`, `pinned_lessons`, `blind_mode`, `discovered_specs`, `inferred_invariants`, `missing_sibling_guards`, `unverified_literals`, `integration_slice`, `concurrency_risk`.
 
-### Output JSON Example
-```json
-{
-  "changed_count": 2,
-  "contract_diff_count": 0,
-  "missing_count": 1,
-  "language": "python",
-  "missing_coverage": [
-    {
-      "target_id": "FUNC:process_payment",
-      "file": "src/payments.py",
-      "risk": 0.85
-    }
-  ]
-}
+### `verify_runtime_proof.py` -> `proven verify-proof`
+Executes the test suite (supporting direct target invocation or 1–3 hop transitive slice tests, plus Go `GOMAXPROCS=4` / `-race`) and runs the 3-Persona Red Team AST Mutation Gate.
+```bash
+python skills/proven/scripts/verify_runtime_proof.py --target "FUNC:my_func" --test "tests/test_mod.py" --mutation-check [--max-mutants 6] [--pytest-args "-race"] --json
+```
+- **Key Output Fields** (`VerifyProofResult`): `status` (`success` | `error`), `track`, `proof_status` (`pass` | `fail`), `proof_grade` (`TITANIUM` | `SILVER` | `NONE`), `target_id`, `test_target`, `pytest_passed`, `pytest_returncode`, `message`, `covered_fraction`, `covered_lines`, `covered_line_count`, `function_line_count`, `mutation_proof` (`MutationGateResult`).
+
+### `run_arena.py` -> `proven arena`
+Referees a single adversarial round between Blue Team (Test Author) and Red Team (3-Persona AST Mutator).
+```bash
+python skills/proven/scripts/run_arena.py --target "FUNC:my_func" --test "tests/test_mod.py" --round 1 --json
+```
+- **Key Output Fields** (`ArenaRoundResult`): `target_id`, `test_target`, `round`, `max_rounds`, `stop_condition` (`TITANIUM_ACHIEVED` | `CONTINUE_ARENA` | `MAX_ROUNDS_REACHED`), `is_titanium`, `proof_grade`, `mutation_score`, `message`, `reflexion_prompt`, `red_swarm_summary`.
+
+---
+
+## 2. Topological GraphRAG, Impact & Memory (Tier 2)
+
+### `explain_attention.py` -> `proven explain-attention`
+Computes deterministic multi-hop Personalized PageRank + degree-normalized decay over the AST call graph.
+```bash
+python skills/proven/scripts/explain_attention.py --target "FUNC:my_func" --hops 3 --top-k 5 [--visualize] [--json]
+```
+- **Key Output Fields** (`SubgraphAttentionResult`): `target_id`, `target_label`, `hops`, `mode`, `engine`, `total_subgraph_nodes`, `attended_nodes`, `prompt_block`, `ascii_tree`.
+
+### `query_impact.py` -> `proven impact`
+Predicts the change impact blast radius, direct dependents, and latent risk candidates.
+```bash
+python skills/proven/scripts/query_impact.py --target "FUNC:my_func" --path . --json
+```
+- **Key Output Fields** (`ImpactPredictionResult`): `status`, `project`, `target`, `target_type`, `mode`, `direct_impact_count`, `direct_dependents`, `latent_risk_candidates`, `warnings`.
+
+### `triage_expert.py` -> `proven triage`
+Ranks suspect files and recommended reviewers using AST symbol matching + `git log` ownership topology.
+```bash
+python skills/proven/scripts/triage_expert.py --query "Null pointer in payment webhook" --path . --json
+```
+- **Key Output Fields** (`TriageResult`): `status`, `project`, `query`, `top_engineers`, `related_files`.
+
+### `consolidate_memory.py` -> `proven sleep`
+Runs Neocortex Sleep Consolidation to compress `.proven/memory.json` into deduplicated axioms (`<= 45` words) and optionally promote universal Meta-Axioms (`--meta`).
+```bash
+python skills/proven/scripts/consolidate_memory.py --path . --force --meta --json
+```
+- **Key Output Fields** (`SleepConsolidationResult`): `status`, `consolidated_lessons`, `axioms_count`, `promoted_meta_axioms`, `axioms_file`, `message`.
+
+### `commit_axiom.py` -> `proven memory`
+Lists or pins lessons into `.proven/memory.json`, or manages `.proven/meta_axioms.json`.
+```bash
+python skills/proven/scripts/commit_axiom.py --target "FUNC:my_func" --lesson "Assert exact boundary equality" --failure-mode "DIV_ZERO_OR_BOUNDARY" --json
+python skills/proven/scripts/commit_axiom.py --list --json
+python skills/proven/scripts/commit_axiom.py --meta-promote --json
+python skills/proven/scripts/commit_axiom.py --meta-list --json
 ```
 
----
-
-## 2. get_target_context.py
-
-Extracts surgical AST context, enclosing signature, and call graph context for a specific function without reading the full file.
-
-### CLI Arguments
-- `--target <target_id>`: Target identifier (e.g. `FUNC:process_payment`) [Required].
-- `--file <path>`: Source file path if known.
-- `--schema`: Output JSON schema and exit.
-
-### Output JSON Example
-```json
-{
-  "target_id": "FUNC:process_payment",
-  "file": "src/payments.py",
-  "line_start": 10,
-  "line_end": 35,
-  "source_code": "def process_payment(amount, token):\n    ...",
-  "callers": ["FUNC:checkout"],
-  "callees": ["FUNC:gateway_charge"],
-  "test_suite": "pytest"
-}
+### `refresh_runtime_map.py` -> `proven refresh`
+Re-indexes the repository AST graph and refreshes the verification status map.
+```bash
+python skills/proven/scripts/refresh_runtime_map.py --path . --json
 ```
 
----
-
-## 3. verify_runtime_proof.py
-
-Verifies runtime execution proof and runs the Titanium Micro-Mutation Gate against a target function.
-
-### CLI Arguments
-- `--target <target_id>`: Target identifier [Required].
-- `--test <path>`: Path to authored test file or specific test function.
-- `--pytest-args "<args>"`: Additional pytest arguments (Track 1 Native Python).
-- `--lcov <path>`: Path to lcov.info / coverage.out (Track 2 Universal Engine).
-- `--test-cmd "<cmd>"`: Custom test execution command (e.g. `npm test -- --coverage`).
-- `--mutation-check`: Enable MicroMutationGate for Titanium mutation verification.
-- `--max-mutants <int>`: Maximum AST mutants to test (default: `2`).
-- `--schema`: Output JSON schema and exit.
-
-### Output JSON Example (Success)
-```json
-{
-  "target_id": "FUNC:process_payment",
-  "proof_status": "pass",
-  "covered_fraction": 1.0,
-  "covered_lines": [10, 11, 12, 14, 15],
-  "total_lines": 5,
-  "mutation_results": {
-    "killed": 2,
-    "survived": 0,
-    "total": 2,
-    "mutation_score": 1.0
-  },
-  "message": "Titanium Proof achieved: 100% runtime execution and all AST mutants killed."
-}
+### `run_benchmark.py` -> `proven benchmark`
+Runs the 4-Regime Empirical Benchmark or initializes/grades the 4-Regime Agent Challenge Arena.
+```bash
+python skills/proven/scripts/run_benchmark.py --regime all --json
+python skills/proven/scripts/run_benchmark.py --init-arena .proven/benchmark_arena --json
+python skills/proven/scripts/run_benchmark.py --grade-arena .proven/benchmark_arena --report docs/SCORE.md --json
 ```
-
-### Output JSON Example (Self-Healing on Branch Failure)
-```json
-{
-  "target_id": "FUNC:process_payment",
-  "proof_status": "fail",
-  "covered_fraction": 0.4,
-  "self_healing": {
-    "status": "diagnosed",
-    "diagnosis_type": "EARLY_BRANCH",
-    "branch_line": 12,
-    "branch_code": "if token is None: return False",
-    "explanation": "Target function branched early at line 12 due to condition `token is None`.",
-    "actionable_suggestion": "Provide valid mock token in test parameters to reach core logic."
-  }
-}
-```
-
----
-
-## 4. refresh_runtime_map.py
-
-Refreshes the repository runtime coverage graph using targeted test execution or automated test discovery.
-
-### CLI Arguments
-- `--tests <path>`: Specific test file authored by the agent (e.g. `tests/test_payments.py`).
-- `--pytest-args <args>`: Alias for `--tests` or additional pytest arguments.
-- `--schema`: Output JSON schema and exit.
-
-### Output JSON Example
-```json
-{
-  "status": "success",
-  "target_used": "tests/test_payments.py",
-  "mode_used": "targeted_run",
-  "passed_tests": 3,
-  "failed_tests": 0,
-  "runtime_edges_count": 14,
-  "persisted": true
-}
-```
-
----
-
-## 5. query_impact.py
-
-Queries direct dependents and latent HGT Graph AI blast radius for a target symbol.
-
-### CLI Arguments
-- `--target <target_id>`: Target symbol ID [Required].
-- `--mode <hybrid|graph|gnn>`: Analysis mode (default: `hybrid`).
-- `--threshold <float>`: Confidence score threshold (default: `0.1`).
-- `--schema`: Output JSON schema and exit.
-
----
-
-## 6. triage_expert.py
-
-Recommends expert reviewers and related files based on graph centrality and commit history.
-
-### CLI Arguments
-- `--query <text>`: Bug report or PR description [Required].
-- `--max-devs <int>`: Maximum developer recommendations (default: `3`).
-- `--max-files <int>`: Maximum related files (default: `5`).
-- `--schema`: Output JSON schema and exit.
-
----
-
-## 7. train_gnn.py
-
-Triggers full-batch Heterogeneous Graph Transformer (HGT) link prediction training offline.
-
-### CLI Arguments
-- `--project <name>`: Project name override.
-- `--schema`: Output JSON schema and exit.
-
----
-
-## 8. run_arena.py
-
-Coordinates the Tri-Agent Adversarial Arena round, preparing briefs for Author (Blue) and Adversary (Red), running mutation checks, and synthesizing causal reflexion.
-
-### CLI Arguments
-- `--target <target_id>`: Target identifier (e.g. `FUNC:process_payment`) [Required].
-- `--test <path>`: Authored test file path.
-- `--round <int>`: Current game round number (default: `1`).
-- `--mutation-check`: Run MicroMutationGate and vault regression.
-- `--schema`: Output JSON schema and exit.
-
-### Output JSON Example
-```json
-{
-  "target_id": "FUNC:process_payment",
-  "round": 1,
-  "verdict": "CONTINUE",
-  "mutation_check": true,
-  "author_brief": {
-    "target_id": "FUNC:process_payment",
-    "instructions": "Synthesize or strengthen tests for FUNC:process_payment.",
-    "scoped_axioms": ["Assert side effects on state before returning."]
-  },
-  "adversary_brief": {
-    "target_id": "FUNC:process_payment",
-    "instructions": "Inspect tests and inject subtle semantic mutants to bypass assertions."
-  },
-  "reflexion": {
-    "failure_type": "WEAK_ASSERTION",
-    "prompt": "### Reflexion on Target `FUNC:process_payment`..."
-  }
-}
-```
-
----
-
-## 9. consolidate_memory.py
-
-Consolidates graph-pinned episodic lessons into repository-wide axioms (`.proven/axioms.md`) via Sleep Consolidation.
-
-### CLI Arguments
-- `--schema`: Output JSON schema and exit.
-
-### Output JSON Example
-```json
-{
-  "status": "success",
-  "consolidated_axioms": 3,
-  "axioms_file": ".proven/axioms.md"
-}
-```
-
----
-
-## 10. run_benchmark.py
-
-Executes Pillar 4 Empirical AI Benchmark measuring Pass@1 vs Titanium@1, CCR Context Compression, and Reflexion Convergence.
-
-### CLI Arguments
-- `--evolution`: Run multi-turn incremental evolution simulation.
-- `--rounds <n>`: Rounds for evolution simulation (default: 4).
-- `--report-file <path>`: Export Markdown leaderboard report.
-- `--visualize`: Print ASCII summary comparison table to stderr.
-- `--schema`: Output JSON schema and exit.
-
-### Output JSON Example
-```json
-{
-  "targets_count": 4,
-  "baseline": {
-    "pass_at_1_rate": 100.0,
-    "titanium_at_1_rate": 0.0,
-    "avg_mutant_kill_rate": 36.7,
-    "avg_context_tokens": 595
-  },
-  "proven_pro": {
-    "pass_at_1_rate": 100.0,
-    "titanium_at_1_rate": 100.0,
-    "avg_mutant_kill_rate": 100.0,
-    "avg_context_tokens": 90,
-    "avg_ccr_percent": 84.8
-  },
-  "deltas": {
-    "titanium_gain_percent": 100.0,
-    "speedup_factor": 2.55
-  }
-}
-```
-

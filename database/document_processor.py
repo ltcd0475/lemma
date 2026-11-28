@@ -12,18 +12,90 @@ Features:
   - Context header prepended: [Pedagogical Context: {Chapter} > {Section}]
 """
 
+from dataclasses import dataclass
 import io
 import os
 import re
 import tempfile
 from typing import Any, Dict, List, Optional, Tuple, Union
 
-from langchain_text_splitters import MarkdownHeaderTextSplitter, RecursiveCharacterTextSplitter
 
-HEADERS_TO_SPLIT_ON = [
-    ("#", "Chapter"),
-    ("##", "Section"),
-]
+@dataclass
+class _MarkdownSplit:
+    page_content: str
+    metadata: Dict[str, str]
+
+
+def _split_markdown_by_headers(markdown_text: str) -> List[_MarkdownSplit]:
+    """Split Markdown by top-level `# Chapter` and `## Section` headers, ignoring fenced code."""
+    splits: List[_MarkdownSplit] = []
+    current_meta: Dict[str, str] = {}
+    buffer: List[str] = []
+    in_code_block = False
+
+    def flush() -> None:
+        text = "\n".join(buffer).strip()
+        buffer.clear()
+        if text:
+            splits.append(_MarkdownSplit(page_content=text, metadata=dict(current_meta)))
+
+    for line in markdown_text.splitlines():
+        stripped = line.strip()
+        if stripped.startswith(("```", "~~~")):
+            in_code_block = not in_code_block
+            buffer.append(line)
+            continue
+
+        if not in_code_block:
+            if stripped.startswith("# ") and not stripped.startswith("##"):
+                flush()
+                current_meta = {"Chapter": stripped[2:].strip()}
+                continue
+            if stripped.startswith("## ") and not stripped.startswith("###"):
+                flush()
+                chapter = current_meta.get("Chapter")
+                current_meta = {"Chapter": chapter} if chapter else {}
+                current_meta["Section"] = stripped[3:].strip()
+                continue
+
+        buffer.append(line)
+
+    flush()
+    return splits
+
+
+def _split_text_recursive_fallback(
+    text: str,
+    chunk_size: int = 1200,
+    chunk_overlap: int = 150,
+) -> List[str]:
+    """Split plain unstructured text into overlapping character-bounded chunks."""
+    clean = text.strip()
+    if not clean:
+        return []
+    if len(clean) <= chunk_size:
+        return [clean]
+
+    chunks: List[str] = []
+    start = 0
+    step_floor = max(1, chunk_size - chunk_overlap)
+
+    while start < len(clean):
+        end = min(start + chunk_size, len(clean))
+        if end < len(clean):
+            for sep in ("\n\n", "\n", " "):
+                idx = clean.rfind(sep, start + step_floor // 2, end)
+                if idx != -1:
+                    end = idx
+                    break
+        piece = clean[start:end].strip()
+        if piece:
+            chunks.append(piece)
+        if end >= len(clean):
+            break
+        start = max(start + 1, end - chunk_overlap)
+
+    return chunks
 
 
 def auto_inject_markdown_headers(raw_text: str) -> str:
@@ -581,14 +653,16 @@ class MathAwareDocumentProcessor:
             preprocessed = self._apply_toc_fallback(preprocessed)
             has_headers = bool(re.search(r"^\s*#{1,2}\s+", preprocessed, flags=re.MULTILINE))
 
-        markdown_splitter = MarkdownHeaderTextSplitter(headers_to_split_on=HEADERS_TO_SPLIT_ON)
-        splits = markdown_splitter.split_text(preprocessed)
+        splits = _split_markdown_by_headers(preprocessed)
 
-        # Layer 4: Fallback chunking using RecursiveCharacterTextSplitter if no headers detected
+        # Layer 4: Fallback chunking when headers are absent
         if not splits or not has_headers:
-            print("[*] Layer 4 Active: Falling back to RecursiveCharacterTextSplitter")
-            text_splitter = RecursiveCharacterTextSplitter(chunk_size=1200, chunk_overlap=150)
-            raw_chunks = text_splitter.split_text(preprocessed if preprocessed.strip() else markdown_text)
+            print("[*] Layer 4 Active: Falling back to plain-text chunking")
+            raw_chunks = _split_text_recursive_fallback(
+                preprocessed if preprocessed.strip() else markdown_text,
+                chunk_size=1200,
+                chunk_overlap=150,
+            )
             
             chapter = "General Chapter: Overview"
             toc[chapter] = []

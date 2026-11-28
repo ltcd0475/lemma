@@ -1,13 +1,16 @@
 """FastAPI application entry point for your-learning."""
 
 from contextlib import asynccontextmanager
+from pathlib import Path
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.staticfiles import StaticFiles
 
 from api.dependencies import get_container, set_container
 from api.routes.chat import router as chat_router
 from api.routes.documents import router as documents_router
 from api.routes.health import router as health_router
+from api.routes.users import router as users_router
 from api.routes.ws import router as ws_router
 
 
@@ -17,7 +20,15 @@ async def lifespan(app: FastAPI):
     container = get_container()
     app.state.container = container
     yield
-    # Cleanup on shutdown if needed
+    # Cleanup durable database clients cleanly on shutdown
+    singletons = getattr(container, "_singletons", {})
+    for key in ("vector_db", "graph_db"):
+        svc = singletons.get(key)
+        if svc is not None and hasattr(svc, "close"):
+            try:
+                svc.close()
+            except Exception:
+                pass
     set_container(None)
 
 
@@ -48,7 +59,12 @@ def create_app() -> FastAPI:
     app.include_router(health_router)
     app.include_router(documents_router)
     app.include_router(chat_router)
+    app.include_router(users_router)
     app.include_router(ws_router)
+
+    assets_dir = Path("storage/assets")
+    assets_dir.mkdir(parents=True, exist_ok=True)
+    app.mount("/api/assets", StaticFiles(directory=str(assets_dir)), name="assets")
 
     @app.get("/")
     def root():

@@ -11,6 +11,7 @@ from core.schemas import (
     RemediationPlan,
 )
 from agents.base import BaseAgent
+from core.i18n import normalize_lang, tr
 from runtime.protocols import parse_json_object
 
 
@@ -24,29 +25,38 @@ class QuizAgent(BaseAgent):
     def run(self, task: AgentTask, blackboard: BlackboardState):
         concepts = task.metadata.get("concepts") or blackboard.artifacts.get("target_concepts") or []
         question_count = int(task.metadata.get("question_count", 5))
+        lang = normalize_lang(
+            task.metadata.get("language") or getattr(blackboard, "language", None) or blackboard.artifacts.get("language") or "vi"
+        )
+        lang_rule = (
+            "- Write title, every question, all 4 options, and explanation in clear Academic English."
+            if lang == "en"
+            else "- Viết title, từng question, cả 4 options, và explanation bằng Tiếng Việt học thuật tự nhiên (giữ thuật ngữ tiếng Anh chuẩn trong ngoặc đơn khi cần)."
+        )
 
-        system_prompt = """
+        system_prompt = f"""
 You are a rigorous assessment generator. Output strictly valid JSON only.
 Schema:
-{
+{{
   "title": "Short quiz title",
   "questions": [
-    {
+    {{
       "question": "Question text",
       "options": ["A", "B", "C", "D"],
       "answer_idx": 0,
       "explanation": "Why the answer is correct",
       "concept_id": "Concept name",
       "difficulty": "easy|medium|hard"
-    }
+    }}
   ]
-}
+}}
 Rules:
 - Generate exactly the requested number of questions.
 - Each question must have exactly 4 options.
 - answer_idx must be 0, 1, 2, or 3.
 - Focus on conceptual understanding, formulas, and common misconceptions.
 - Do not use raw LaTeX backslashes in JSON strings; write formulas in plain Unicode/text form when needed.
+{lang_rule}
 """
         human_prompt = f"""
 [LESSON GOAL]
@@ -105,6 +115,9 @@ class GraderAgent(BaseAgent):
             else:
                 weak_concepts.append(question.concept_id or f"Question {idx + 1}")
 
+        lang = normalize_lang(
+            task.metadata.get("language") or getattr(blackboard, "language", None) or blackboard.artifacts.get("language") or "vi"
+        )
         score = correct / total if total else 0.0
         weak_concepts = sorted(set(weak_concepts))
         result = GradingResult(
@@ -113,16 +126,24 @@ class GraderAgent(BaseAgent):
             total_count=total,
             weak_concepts=weak_concepts,
             remediation_required=score < float(task.metadata.get("pass_threshold", 0.75)),
-            feedback=f"Score: {correct}/{total}." if total else "No questions were available to grade.",
+            feedback=(
+                tr(lang, f"Điểm số: {correct}/{total}.", f"Score: {correct}/{total}.")
+                if total
+                else tr(lang, "Chưa có câu hỏi để chấm điểm.", "No questions were available to grade.")
+            ),
         )
 
         remediation = RemediationPlan(
             weak_concepts=weak_concepts,
             recommended_agents=["concept", "example"] if weak_concepts else [],
             instruction=(
-                "Review the weak concepts with intuition-first explanation and worked examples: "
-                + ", ".join(weak_concepts)
-                if weak_concepts else "No remediation required."
+                tr(
+                    lang,
+                    "Ôn lại các khái niệm chưa vững theo trực giác trước kèm ví dụ minh họa: " + ", ".join(weak_concepts),
+                    "Review the weak concepts with intuition-first explanation and worked examples: " + ", ".join(weak_concepts),
+                )
+                if weak_concepts
+                else tr(lang, "Không cần giảng bù thêm.", "No remediation required.")
             ),
         )
 

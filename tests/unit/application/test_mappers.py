@@ -13,6 +13,9 @@ def test_runtime_event_preserves_unknown_payload():
 def test_terminal_event():
     assert map_runtime_event({"type": "final"}).is_terminal
     assert map_runtime_event({"type": "error"}).is_terminal
+    ckpt = map_runtime_event({"type": "socratic_checkpoint", "content": "Why?"})
+    assert ckpt.kind is EventKind.SOCRATIC_CHECKPOINT
+    assert ckpt.is_terminal
 
 
 def test_progress_is_clamped():

@@ -1,75 +1,75 @@
 #!/usr/bin/env python3
-"""Standalone script for Coding Agents: Commit a synthesized Axiom into graph memory as JSON."""
-
+"""Thin CLI wrapper -> `proven memory`."""
 import argparse
 import json
-import os
 import sys
-
-_script_dir = os.path.dirname(os.path.abspath(__file__))
-_skill_root = os.path.abspath(os.path.join(_script_dir, ".."))
-_repo_root = os.path.abspath(os.path.join(_script_dir, "..", ".."))
-for p in (_skill_root, _repo_root):
-    if p not in sys.path:
-        sys.path.insert(0, p)
-
-from proven.core.memory_manager import GraphMemoryManager
-
-SCHEMA = {
-    "$schema": "https://json-schema.org/draft/2020-12/schema",
-    "title": "CommitAxiomOutput",
-    "description": "Output schema of commit_axiom.py for committing a synthesized axiom",
-    "type": "object",
-    "properties": {
-        "status": {"type": "string", "enum": ["success", "error"]},
-        "axiom_id": {"type": "string"},
-        "module": {"type": "string"},
-        "rule": {"type": "string"},
-        "consolidated_lessons_count": {"type": "integer"},
-        "message": {"type": "string"}
-    },
-    "required": ["status", "axiom_id", "rule"]
-}
+from _rust_bridge import run_proven
 
 
-def main():
-    parser = argparse.ArgumentParser(description="Commit an agent-synthesized axiom into the graph memory")
-    parser.add_argument("--cluster-id", default=None, help="Unique cluster ID from consolidate_memory.py")
-    parser.add_argument("--module", default=None, help="Module namespace for the axiom (e.g. auth, payments)")
-    parser.add_argument("--rule", default=None, help="Imperative distilled axiom rule (< 15 words)")
-    parser.add_argument("--lesson-ids", default=None, help="Comma-separated list of child LESSON node IDs")
-    parser.add_argument("--project", default=None, help="Project name")
-    parser.add_argument("--path", default=".", help="Repository path")
-    parser.add_argument("--schema", action="store_true", help="Print JSON Schema for output and exit")
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Commit or list CLS memory axioms via Proven CLI")
+    parser.add_argument("--target", default=None)
+    parser.add_argument("--lesson", default=None)
+    parser.add_argument("--failure-mode", default="BOUNDARY_OFF_BY_ONE")
+    parser.add_argument("--mutant-desc", default="MANUAL_PIN")
+    parser.add_argument("--list", action="store_true")
+    parser.add_argument("--meta-promote", action="store_true")
+    parser.add_argument("--meta-list", action="store_true")
+    parser.add_argument("--path", "--repo", dest="path", default=".")
+    parser.add_argument("--json", action="store_true")
+    parser.add_argument("--schema", action="store_true")
     args = parser.parse_args()
 
     if args.schema:
-        print(json.dumps(SCHEMA, indent=2))
-        sys.exit(0)
-
-    if not args.cluster_id or not args.module or not args.rule or not args.lesson_ids:
-        parser.error("--cluster-id, --module, --rule, and --lesson-ids are all required")
-
-    lesson_ids = [lid.strip() for lid in args.lesson_ids.split(",") if lid.strip()]
-    if not lesson_ids:
-        parser.error("--lesson-ids must contain at least one valid node ID")
-
-    try:
-        res = GraphMemoryManager.commit_synthesized_axiom(
-            cluster_id=args.cluster_id,
-            module=args.module,
-            rule=args.rule,
-            lesson_ids=lesson_ids,
-            repo_path=args.path,
-            project_name=args.project,
+        print(
+            json.dumps(
+                {
+                    "tool": "commit_axiom",
+                    "engine": "proven",
+                    "args": [
+                        "--target",
+                        "--lesson",
+                        "--failure-mode",
+                        "--mutant-desc",
+                        "--list",
+                        "--meta-promote",
+                        "--meta-list",
+                        "--path",
+                        "--json",
+                    ],
+                },
+                indent=2,
+            )
         )
-        print(json.dumps(res, indent=2, ensure_ascii=False))
-        sys.exit(0)
-    except Exception as e:
-        err = {"status": "error", "message": str(e)}
-        print(json.dumps(err, indent=2, ensure_ascii=False))
-        sys.exit(1)
+        return 0
+
+    if args.meta_promote:
+        cmd = ["memory", "meta-promote", "--path", args.path]
+    elif args.meta_list:
+        cmd = ["memory", "meta-list", "--path", args.path]
+    elif args.list or not args.lesson:
+        cmd = ["memory", "list", "--path", args.path]
+        if args.target:
+            cmd.extend(["--target", args.target])
+    else:
+        cmd = [
+            "memory",
+            "pin",
+            "--target",
+            args.target or "GLOBAL",
+            "--lesson",
+            args.lesson,
+            "--failure-mode",
+            args.failure_mode,
+            "--mutant-desc",
+            args.mutant_desc,
+            "--path",
+            args.path,
+        ]
+    if args.json:
+        cmd.append("--json")
+    return run_proven(cmd)
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

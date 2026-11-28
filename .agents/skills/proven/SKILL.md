@@ -1,176 +1,97 @@
 ---
 name: proven
 description: |
-  Graph-guided, runtime-proven, and mutation-verified test advisor (PRO Edition). Use when the user asks to write tests for changed code, PRs, or specific functions, find untested code changes, verify runtime proof, or enforce titanium mutation test assertions.
+  AST context extraction, call-graph analysis, and mutation testing CLI for coding agents. Use when asked to write tests for changed code, PRs, or specific functions, find untested changes, or verify test suites against AST mutations.
 version: 1.0.0
-author: minhquang0407
+author: LTCD
+license: MIT OR Apache-2.0
 tags:
   - testing
-  - pytest
-  - graph-intelligence
-  - runtime-proof
   - mutation-testing
+  - ast
+  - call-graph
   - code-coverage
 ---
 
-# Proven — Agent Skill (PRO Edition)
+# Proven — Coding Agent Skill
 
-You are paired with **Proven v1.0.0 (PRO Edition)**.
+**Proven (`proven`)** pairs a coding agent with external specification discovery, scoped AST/call-graph context extraction, sibling guard omission checks, and on-the-fly AST mutation testing:
 
-## Core Philosophy: "LLM = Author, Proven = Runtime & Behavioral Verification Gate"
+- **You (the Agent)** derive behavioral expectations from external specs before inspecting implementation code, then expand tests for integration slices, concurrency barriers, and surviving AST mutants.
+- **Proven (`proven`)** handles four deterministic tasks:
+  1. **Change & Config Audit (`proven scan` / `scan_impact.py`)**: Finds untested changed functions, emits `blind_context_cmd` fan-out tasks, and compares environment variable reads in changed code against `.env.example` / `.env.sample` / `.env.template` (`config_audit`, without reading secret `.env` files).
+  2. **Blind Spec & Scoped Context (`proven context [--blind] [--spec]` / `get_target_context.py`)**:
+     - `--blind` mode hides `source_code` and returns only `signature`, `docstring`, `callers`, `discovered_specs` (docstrings across all 9 languages, `README*`/`SPEC*`/`docs/**`/`openapi.*`, `git log`, caller usage, `--spec`), `inferred_invariants` (signature domain probes), and `missing_sibling_guards` (guards enforced by sibling functions in the module).
+     - Full mode adds `source_code`, 1-hop `callees`, 3-hop Personalized PageRank call-graph neighbors (`< 120 tokens`), `unverified_literals` (hardcoded numeric constants not backed by external specs or named module constants), `integration_slice` (`sql_query`, `json_serde`, internal callees, entry callers), and `concurrency_risk` (`async_fn`, `mutex_or_atomic`, `concurrent_workers`, `shared_state_mutation`).
+  3. **AST Mutation & Transitive Slice Gate (`proven verify-proof --mutation-check` / `verify_runtime_proof.py`)**: Verifies direct or 1–3 hop transitive slice tests against boundary, logical, membership, state/boolean, bitwise, and arithmetic AST mutations across the full function body with automatic RAII file restoration (`FileRestoreGuard`) and Go multi-core/`-race` scheduling.
+  4. **Failure Memory (`proven sleep` / `consolidate_memory.py`)**: Records survived-mutant diagnoses and consolidates recurring patterns into reusable `.proven/meta_axioms.json` rules.
 
-- **YOU (the Agent)** are the author. You analyze code semantics, understand intent, and write/edit test files.
-- **Proven** is your Scoped Runtime & Behavioral Verification Gate:
-  1. It proves whether your tests **actually execute** target bytecode at runtime under test conditions (catching mock escapes and unexecuted branches).
-  2. It evaluates whether assertions **catch regressions** by killing surgical AST mutations (**TITANIUM PROOF**).
-  3. It diagnoses why an execution diverged or exited early (Branch Diagnoser).
-  *(Bounded empirical verification: confirms bytecode execution and mutation sensitivity under tested inputs; does not assert absolute bug-free perfection).*
+> **Invocation Note**: Run the wrapper scripts inside this skill's `scripts/` folder (e.g. `python <skill_dir>/scripts/scan_impact.py ...`), or call `proven` directly if it is on `PATH`. On first run after `npx skills add minhquang0407/proven`, the wrapper automatically downloads or builds the `proven` binary into `<skill_dir>/bin/`.
 
 ---
 
-## Progressive Disclosure Index
+## Reference Index
 
-To preserve context window efficiency, detailed guides are organized into on-demand references:
-
-| Trigger / Situation | Read Reference | Purpose |
+| Situation | Reference | Purpose |
 | :--- | :--- | :--- |
-| CLI specs, input flags & JSON schemas | [`references/scripts_api_reference.md`](references/scripts_api_reference.md) | Black-box schemas for all standalone scripts (use `--schema`). |
-| Multi-agent co-evolution & arena | [`references/tri_agent_arena.md`](references/tri_agent_arena.md) | Tri-Agent Adversarial Arena (Critic, Author, Adversary roles). |
-| Test failed Runtime Proof or Mutation | [`references/proof_gate_guide.md`](references/proof_gate_guide.md) | Branch diagnosis codes (`EARLY_BRANCH`, `MOCKED_OUT`) & mutant kill strategies. |
-| User asks for Blast Radius or Reviewer | [`references/tier2_guide.md`](references/tier2_guide.md) | Latent GNN risk prediction, Bug Triage scoring, and offline HGT training. |
-| Non-Python project (TS, Go, Rust, Java) | [`references/universal_lcov_guide.md`](references/universal_lcov_guide.md) | LCOV file mapping, test command flags, and polyglot setup. |
-| Agent setup / multi-agent integration | [`references/agent_integration.md`](references/agent_integration.md) | Setup for Antigravity, Claude Code, Cursor, and `skill-to-workflow`. |
-
-> **Black-Box Agent Contract**: Treat all scripts in `skills/proven/scripts/` as black-box CLI utilities.
-> NEVER inspect or analyze internal `.py` files (`agent_service.py`, `mutation_gate.py`, etc.).
-> Run any script with `--schema` or consult [`references/scripts_api_reference.md`](references/scripts_api_reference.md) for JSON schemas.
-
+| CLI flags & JSON output schemas | [`references/scripts_api_reference.md`](references/scripts_api_reference.md) | Schemas for `proven` subcommands and wrapper scripts. |
+| Multi-round mutation feedback | [`references/tri_agent_arena.md`](references/tri_agent_arena.md) | Iterative mutation verification (`proven arena`, max 3 rounds). |
+| Test failed execution or mutation check | [`references/proof_gate_guide.md`](references/proof_gate_guide.md) | Diagnosis codes (`WEAK_ASSERTION`, `UNCHECKED_SIDE_EFFECT`, `MISSING_EXCEPTION_CONTRACT`). |
+| Impact analysis or reviewer lookup | [`references/tier2_guide.md`](references/tier2_guide.md) | Call-graph PageRank impact estimation and `git log` triage. |
+| Polyglot projects (Rust, Go, JS, TS, C, C++, Java, C#) | [`references/universal_lcov_guide.md`](references/universal_lcov_guide.md) | 9-language AST extraction and custom test runner configuration. |
+| Installing across agent tools | [`references/agent_integration.md`](references/agent_integration.md) | Setup via `npx skills add minhquang0407/proven` or local installer. |
 
 ---
 
-## Standard 7-Stage PRO Workflow
+## Two-Phase Verification Workflow
 
-```mermaid
-flowchart LR
-    Scan[1. SCAN<br/>Gaps] --> Context[2. CONTEXT<br/>AST & Callers]
-    Context --> Author[3. AUTHOR<br/>Write tests]
-    Author --> RunProof{4. RUNTIME<br/>Real execution?}
-    RunProof -->|Pass| MutProof{5. MUTATION<br/>Kill mutants?}
-    RunProof -->|Fail: Early Exit| Repair[6. REPAIR LOOP<br/>Branch diagnosis]
-    MutProof -->|Fail: Weak Assert| Repair
-    Repair --> RunProof
-    MutProof -->|Pass: TITANIUM| Audit[7. FINAL AUDIT<br/>Refresh graph]
-```
-
-### Stage 1: SCAN — Find Untested Changes
+### Stage 1: SCAN — Find Untested Changes & Config Drift
 ```bash
-python skills/proven/scripts/scan_impact.py
-# Or CLI: softgnn agent scan
+python <skill_dir>/scripts/scan_impact.py --path . --fan-out --json
+# Or directly if `proven` is on PATH: proven scan --path . --fan-out --json
 ```
-- Reads `missing_coverage`: Changed functions lacking runtime tests.
-- If user specified a specific function (e.g. `FUNC:foo`), skip directly to Stage 2.
+- Check `config_audit.missing_env_example_keys` and report undocumented environment variable keys read by changed files.
 
-### Stage 2: CONTEXT — Surgical Code Extraction & Code GraphRAG
+### Stage 2: PHASE A (BLIND SPEC-FIRST) — Extract Specs Without Reading Implementation
 ```bash
-python skills/proven/scripts/get_target_context.py --target "FUNC:<target_name>"
-# Optional: Explain GNN multi-hop attention
-python skills/proven/scripts/explain_attention.py --target "FUNC:<target_name>" --visualize
+python <skill_dir>/scripts/get_target_context.py --target "FUNC:<target_name>" --file "<optional_rel_file>" --blind [--spec "<user_prompt_or_doc_path>"] --path . --json
 ```
-- Extracts source code, signature, callers, callees, and repo fixture styles.
-- Automatically includes **Code GraphRAG Context** (< 120 tokens): multi-hop blast radius, callee state mutations, and shared transactions to guide test assertions.
+- **Do not read the production implementation yet.** Write Turn-1 behavioral tests strictly from:
+  1. `discovered_specs` (external requirements, docstrings, repo docs, commit messages, and caller usage).
+  2. `missing_sibling_guards` (probe security, state, permission, or null guards enforced by sibling functions in the same module).
+  3. `inferred_invariants` (probe `0`, `-1`, empty collections/strings, `None`/`null`/`nil`, and restricted entity states).
+- If a Turn-1 spec/omission test fails against the current code, treat that failure as a candidate production bug or missing guard: **do not rewrite the test to match broken implementation output**.
 
-### Stage 3: AUTHOR — Write Behavioral Tests
-Write into the suggested test file following **5 Golden Rules**:
-1. **Import real target directly**: `from my_pkg.mod import target_func`.
-2. **NEVER mock target function**: Mocking causes 0 lines executed $\rightarrow$ fails Stage 4.
-3. **Mock heavy external boundaries only**: Mock network APIs, database queries, heavy GPU loops.
-4. **Strong Assertions**: Check exact values, state changes, or expected exceptions (`pytest.raises`).
-5. **Isolation**: Always use `tmp_path` fixture for disk operations.
-
-### Stage 4: RUNTIME PROOF — Dynamic Tracing Verification
+### Stage 3: PHASE B (FULL IMPLEMENTATION, SLICE & CONCURRENCY) — Inspect Full Context
 ```bash
-python skills/proven/scripts/verify_runtime_proof.py \
-  --target "FUNC:<target_name>" \
-  --test "tests/test_<module>.py"
+python <skill_dir>/scripts/get_target_context.py --target "FUNC:<target_name>" --file "<optional_rel_file>" --path . --json
 ```
-- **`proof_status: "pass"`**: Real execution lines confirmed. Proceed to **Stage 5**.
-- **`proof_status: "fail"`**: Exited early or mocked. Proceed to **Stage 6 (Repair Loop)**.
+1. **Integration Slice (`integration_slice != null`)**: Avoid mocking internal project callees (`internal_callees`), SQL queries, or JSON serialization boundaries (`io_boundaries_detected`). Write at least one real slice test using an in-memory database (e.g. `sqlite3.connect(":memory:")`), temporary directory, or real project caller (`entry_callers`, verified up to 3 call-graph hops by `verify-proof`).
+2. **Concurrency Barrier (`concurrency_risk != null`)**: Inspect `concurrency_risk.signals` and `recommended_harness`, and add a multi-worker barrier test (`threading.Barrier`, `asyncio.gather`, `Promise.all`, Go goroutines + `sync.WaitGroup` with `--pytest-args "-race"`, Rust threads, etc.) asserting exact post-concurrency invariants (no negative balances, lost updates, or race conditions).
+3. **Unverified Business Literals (`unverified_literals`)**: Do not blindly hardcode magic numbers from `source_code` as oracle truth when they appear in `unverified_literals`; surface each item under `[ORACLE_REVIEW]` in your final summary so the user can confirm the business rule.
+4. **Config Drift (`config_audit != null`)**: Surface any `config_audit.missing_env_example_keys` read by the target file in your final summary.
+5. **Do not modify production source files**: Only create or edit test files unless the user explicitly asks you to fix production bugs as well.
 
-### Stage 5: MUTATION PROOF — Kill AST Mutants (PRO Titanium Gate)
+### Stage 4: RUNTIME & AST MUTATION GATE
 ```bash
-python skills/proven/scripts/verify_runtime_proof.py \
+python <skill_dir>/scripts/verify_runtime_proof.py \
   --target "FUNC:<target_name>" \
   --test "tests/test_<module>.py" \
-  --mutation-check
+  --mutation-check \
+  --path . \
+  --json
 ```
-- **`proof_grade: "TITANIUM"`** (`mutants_survived == 0`): All mutants killed! Proceed to **Stage 7**.
-- **`proof_grade: "SILVER"`** (`mutants_survived > 0`): Weak assertion! Proceed to **Stage 6**.
+- **`proof_grade: "TITANIUM"`** (`mutants_survived == 0`): All tested mutants were killed. Proceed to Stage 6.
+- **`proof_grade: "SILVER"`** (`mutants_survived > 0`): Inspect `mutation_proof.details` and `mutation_proof.causal_reflexion`, add assertions covering the surviving mutant, and re-run.
 
-### Stage 6: REPAIR LOOP — Self-Healing & Fortification
-- **If Stage 4 Failed**: Read `self_healing.diagnosis` (e.g. `EARLY_BRANCH` at line 42). Adjust mock/inputs to penetrate the function body. (See [`references/proof_gate_guide.md`](references/proof_gate_guide.md)).
-- **If Stage 5 Failed**: Read `survived_details`. Add specific value assertions to kill survived mutants.
-- Re-verify until **TITANIUM PROOF** is achieved.
+### Stage 5: REPAIR & DEFECT REPORTING
+- Add assertions in the test file targeting the exact line and operator reported in `mutation_proof.details`, or run an arena round:
+  ```bash
+  python <skill_dir>/scripts/run_arena.py --target "FUNC:<target_name>" --test "tests/test_<module>.py" --round 1 --path . --json
+  ```
+- **Real Bugs, Missing Guards & Equivalent Mutants**: If a test fails due to an actual defect or omitted guard in the production source code—or if a surviving mutant stems from dead/equivalent code—keep the production file unchanged and report the exact file, line, and diagnosis (along with any `[ORACLE_REVIEW]` literals and `config_audit` warnings) to the user.
 
-### Stage 7: FINAL AUDIT — Refresh Graph & Report
+### Stage 6: CONSOLIDATE — Persist Failure Rules
 ```bash
-python skills/proven/scripts/refresh_runtime_map.py --tests "tests/test_<module>.py"
+python <skill_dir>/scripts/consolidate_memory.py --force --meta --path . --json
 ```
-- Report completed targets, test file paths, line coverage percentage, and `TITANIUM PROOF` confirmation.
-
----
-
-## Tri-Agent Adversarial Arena (Neuro-Symbolic Co-Evolution)
-
-For safety-critical functions, invoke the **Tri-Agent Arena** where agents co-evolve via game-theoretic adversarial rounds:
-
-```
-               ┌──────────────────────────────────────────────────┐
-               │       CRITIC AGENT (Supervisor / Referee)     │
-               │   - Runs Bytecode Tracing & HGT Graph Topology   │
-               │   - Synthesizes Causal Reflexion Diagnosis       │
-               │   - Verifies Zero-Token Mutant Vault Regression   │
-               └─────────────────────────┬────────────────────────┘
-                                         │
-                 ┌───────────────────────┴───────────────────────┐
-                 ▼                                               ▼
-   ┌───────────────────────────┐                   ┌───────────────────────────┐
-   │   AUTHOR AGENT (Blue)  │                   │  ADVERSARY AGENT (Red) │
-   │ - Synthesizes test suite  │◀──White-box Review── - Injects subtle mutants │
-   │ - Reads Graph Axioms      │                   │ - Aims to bypass Author   │
-   └───────────────────────────┘                   └───────────────────────────┘
-```
-
-### Tri-Agent Personas & Scripts
-1. **Critic Agent (Supervisor)**: Orchestrates the rounds.
-   ```bash
-   python skills/proven/scripts/run_arena.py --target "FUNC:<target_name>" --test "tests/test_<mod>.py"
-   ```
-2. **Author Agent (Blue Team)**: Uses [`skills/proven/agents/author_agent.md`](agents/author_agent.md) to author and repair tests guided by scoped topological memory.
-3. **Adversary Agent (Red Team)**: Uses [`skills/proven/agents/adversary_agent.md`](agents/adversary_agent.md) to analyze tests and craft semantic boundary mutations.
-
-### Causal Reflexion & Topological Memory
-- **Causal Reflexion Engine**: Classifies failures into `UNCOVERED_BRANCH` (bytecode miss) vs `WEAK_ASSERTION` (bytecode hit, mutant survived) and traces causal impact through HGT caller graphs.
-- **Zero-Token Mutant Vault**: Killer mutants are stored in `.proven/mutant_vault/{target}/` and validated in sub-0.05s with **0 LLM tokens**.
-- **Sleep Consolidation Protocol (Neocortical Abstraction)**:
-  - **Trigger Detection**: When `run_arena.py` output contains `memory_notice.needs_sleep == true` (threshold >= 10 lessons), or after completing a large test suite/PR, execute the Sleep Protocol:
-    1. **Cluster Lessons**: Run `python skills/proven/scripts/consolidate_memory.py`. If output returns `NEEDS_SYNTHESIS`, inspect `clusters_to_synthesize`.
-    2. **Synthesize Axiom in Context**: In your reasoning, distill each cluster into exactly **one** imperative architecture rule (< 15 words) for that module.
-    3. **Commit to Graph**: Execute `commit_axiom.py`:
-       ```bash
-       python skills/proven/scripts/commit_axiom.py \
-         --cluster-id "<cluster_id>" \
-         --module "<module>" \
-         --rule "<distilled_rule>" \
-         --lesson-ids "<id1,id2,...>"
-       ```
-    4. **Confirmation**: Confirm consolidated axioms and shielded lessons with the user.
-    *(Offline/Manual CLI fallback: `python -m proven.cli sleep --force` or `python skills/proven/scripts/consolidate_memory.py --auto-fallback`)*.
-
----
-
-## Sub-Agent Swarms & Tier 2 Intelligence
-
-- **Parallel Fan-Out**: Run `python skills/proven/scripts/scan_impact.py --fan-out`. Process-isolated temporary sessions guarantee zero `.coverage` collisions across concurrent sub-agents.
-- **Latent Blast Radius**: Run `python skills/proven/scripts/query_impact.py --target "FUNC:<id>" --mode hybrid`.
-- **Reviewer Triage**: Run `python skills/proven/scripts/triage_expert.py --query "PR or bug description"`.
-*(Detailed guides in [`references/tier2_guide.md`](references/tier2_guide.md) and [`references/tri_agent_arena.md`](references/tri_agent_arena.md)).*

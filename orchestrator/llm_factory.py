@@ -1,32 +1,31 @@
-from langchain_core.language_models.chat_models import BaseChatModel
-from langchain_openai import ChatOpenAI
+from typing import Any
+
 
 class LLMFactory:
-    """
-    Factory to instantiate the appropriate LangChain ChatModel based on configuration.
-    """
+    """Factory to instantiate the appropriate ChatModel based on configuration."""
+
     @staticmethod
-    def create_llm(provider: str, model_name: str, base_url: str, temperature: float, max_tokens: int = 2048, top_p: float = 0.2, **kwargs) -> BaseChatModel:
-        
+    def create_llm(provider: str, model_name: str, base_url: str, temperature: float, max_tokens: int = 2048, top_p: float = 0.2, **kwargs) -> Any:
         # Capture internal keys before cleaning up kwargs
         openai_key = kwargs.get("openai_api_key", "not-needed")
         groq_key = kwargs.get("groq_api_key")
         google_key = kwargs.get("google_api_key")
-        
-        if provider.lower() == "groq" and not groq_key:
+        provider_norm = provider.lower()
+
+        if provider_norm == "groq" and not groq_key:
             raise ValueError("⚠️ GROQ_API_KEY is missing! Please configure it in your environment or .env file.")
-        elif provider.lower() == "openai" and not openai_key:
+        elif provider_norm == "openai" and not openai_key:
             raise ValueError("⚠️ OPENAI_API_KEY is missing! Please configure it in your environment or .env file.")
-        elif provider.lower() == "gemini" and not google_key:
+        elif provider_norm == "gemini" and not google_key:
             raise ValueError("⚠️ GOOGLE_API_KEY is missing! Please configure it in your environment or .env file.")
-             
+
         # Clean up kwargs to avoid passing internal config keys to LangChain models
-        internal_keys = ["openai_api_key", "google_api_key", "groq_api_key"]
-        for key in internal_keys:
+        for key in ("openai_api_key", "google_api_key", "groq_api_key"):
             kwargs.pop(key, None)
 
-        if provider.lower() == "ollama":
-            # For local Ollama via OpenAI API compatibility
+        if provider_norm == "ollama":
+            from langchain_openai import ChatOpenAI
+
             return ChatOpenAI(
                 base_url=base_url,
                 api_key="not-needed",
@@ -34,34 +33,44 @@ class LLMFactory:
                 temperature=temperature,
                 top_p=top_p,
                 max_tokens=max_tokens,
-                **kwargs
+                **kwargs,
             )
-        elif provider.lower() == "groq":
+        elif provider_norm == "groq":
             from langchain_groq import ChatGroq
+
             return ChatGroq(
                 groq_api_key=groq_key,
                 model_name=model_name,
                 temperature=temperature,
                 max_tokens=max_tokens,
-                **kwargs
+                **kwargs,
             )
-        elif provider.lower() == "openai":
+        elif provider_norm == "openai":
+            from langchain_openai import ChatOpenAI
+
             return ChatOpenAI(
                 base_url=base_url if base_url else None,
                 api_key=openai_key,
                 model=model_name,
                 temperature=temperature,
                 max_tokens=max_tokens,
-                **kwargs
+                **kwargs,
             )
-        elif provider.lower() == "gemini":
+        elif provider_norm == "gemini":
             from langchain_google_genai import ChatGoogleGenerativeAI
+
+            model_kwargs = kwargs.pop("model_kwargs", None)
+            if isinstance(model_kwargs, dict):
+                resp_fmt = model_kwargs.get("response_format")
+                if isinstance(resp_fmt, dict) and resp_fmt.get("type") == "json_object":
+                    kwargs.setdefault("response_mime_type", "application/json")
+
             return ChatGoogleGenerativeAI(
                 google_api_key=google_key,
                 model=model_name,
                 temperature=temperature,
                 max_output_tokens=max_tokens,
-                **kwargs
+                **kwargs,
             )
         else:
             raise ValueError(f"Unsupported LLM provider: {provider}")

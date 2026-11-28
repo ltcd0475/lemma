@@ -1,6 +1,36 @@
-import type { DocumentDetails, DocumentSummary, HealthStatus } from "../types";
+import type {
+  ActiveLessonSession,
+  BoardActionItem,
+  ChatHistoryTurnItem,
+  DocumentDetails,
+  DocumentProgress,
+  DocumentSummary,
+  FsrsDueCardItem,
+  FsrsReviewResponse,
+  GradingResultData,
+  HealthStatus,
+  IngestionStatusData,
+  InteractiveSimulationData,
+  KnowledgeGraphData,
+  QuizQuestionItem,
+  SectionDetail,
+  SourceBriefingData,
+  UserProfileItem,
+  VisualActionPayload,
+} from "../types";
+import { getStoredAppLanguage, type AppLanguage } from "../i18n";
+
+export const DEFAULT_USER_ID = "guest_01";
 
 const API_BASE = (import.meta.env.VITE_API_BASE_URL || "http://localhost:8000").replace(/\/+$/, "");
+
+export function resolveAssetUrl(url: string): string {
+  if (!url) return "";
+  if (url.startsWith("http://") || url.startsWith("https://") || url.startsWith("data:")) {
+    return url;
+  }
+  return `${API_BASE}${url.startsWith("/") ? "" : "/"}${url}`;
+}
 
 export async function fetchHealth(): Promise<HealthStatus> {
   const res = await fetch(`${API_BASE}/api/health`);
@@ -21,11 +51,127 @@ export async function fetchDocuments(): Promise<DocumentSummary[]> {
 
 export async function fetchDocumentDetails(
   fileName: string,
-  userId: string = "guest_01"
+  userId: string = DEFAULT_USER_ID
 ): Promise<DocumentDetails> {
-  const res = await fetch(`${API_BASE}/api/documents/${encodeURIComponent(fileName)}?user_id=${encodeURIComponent(userId)}`);
+  const res = await fetch(
+    `${API_BASE}/api/documents/${encodeURIComponent(fileName)}?user_id=${encodeURIComponent(userId)}`
+  );
   if (!res.ok) {
     throw new Error(`Failed to load document details: HTTP ${res.status}`);
+  }
+  return res.json();
+}
+
+export async function fetchDocumentSections(
+  fileName: string,
+  section: string = "",
+  userId: string = DEFAULT_USER_ID
+): Promise<SectionDetail[]> {
+  const params = new URLSearchParams({ user_id: userId });
+  if (section) {
+    params.set("section", section);
+  }
+  const res = await fetch(
+    `${API_BASE}/api/documents/${encodeURIComponent(fileName)}/sections?${params.toString()}`
+  );
+  if (!res.ok) {
+    throw new Error(`Failed to load sections: HTTP ${res.status}`);
+  }
+  const data = await res.json();
+  return data.sections || [];
+}
+
+export async function fetchDocumentGraph(
+  fileName: string,
+  chapter?: string,
+  userId: string = DEFAULT_USER_ID
+): Promise<KnowledgeGraphData> {
+  const params = new URLSearchParams({ user_id: userId });
+  if (chapter) {
+    params.set("chapter", chapter);
+  }
+  const res = await fetch(
+    `${API_BASE}/api/documents/${encodeURIComponent(fileName)}/graph?${params.toString()}`
+  );
+  if (!res.ok) {
+    throw new Error(`Failed to load graph: HTTP ${res.status}`);
+  }
+  return res.json();
+}
+
+export async function markConceptsLearned(
+  fileName: string,
+  conceptIds: string[],
+  userId: string = DEFAULT_USER_ID
+): Promise<{ status: string; marked_concepts: string[]; progress: DocumentProgress }> {
+  const res = await fetch(
+    `${API_BASE}/api/documents/${encodeURIComponent(fileName)}/concepts/learn`,
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ user_id: userId, concept_ids: conceptIds }),
+    }
+  );
+  if (!res.ok) {
+    const errorData = await res.json().catch(() => ({ detail: res.statusText }));
+    throw new Error(errorData.detail || `Failed to mark concepts learned: ${res.status}`);
+  }
+  return res.json();
+}
+
+export async function fetchDocumentBriefing(
+  fileName: string,
+  userId: string = DEFAULT_USER_ID,
+  language: AppLanguage = getStoredAppLanguage()
+): Promise<SourceBriefingData> {
+  const params = new URLSearchParams({ user_id: userId, language });
+  const res = await fetch(
+    `${API_BASE}/api/documents/${encodeURIComponent(fileName)}/briefing?${params.toString()}`
+  );
+  if (!res.ok) {
+    const errorData = await res.json().catch(() => ({ detail: res.statusText }));
+    throw new Error(errorData.detail || `Briefing failed: ${res.status}`);
+  }
+  return res.json();
+}
+
+export async function generateQuiz(
+  targetFile: string,
+  targetSection: string,
+  userId: string = DEFAULT_USER_ID,
+  language: AppLanguage = getStoredAppLanguage()
+): Promise<{ questions: QuizQuestionItem[]; error?: string | null }> {
+  const res = await fetch(`${API_BASE}/api/quiz/generate`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      user_id: userId,
+      target_file: targetFile,
+      target_section: targetSection,
+      language,
+    }),
+  });
+  if (!res.ok) {
+    const errorData = await res.json().catch(() => ({ detail: res.statusText }));
+    throw new Error(errorData.detail || `Quiz generation failed: ${res.status}`);
+  }
+  return res.json();
+}
+
+export async function gradeQuiz(
+  quiz: QuizQuestionItem[],
+  answers: Record<string, number>,
+  userId: string = DEFAULT_USER_ID,
+  language: AppLanguage = getStoredAppLanguage()
+): Promise<GradingResultData> {
+  const res = await fetch(`${API_BASE}/api/quiz/grade`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ user_id: userId, quiz, answers, language }),
+  });
+  if (!res.ok) {
+    const errorData = await res.json().catch(() => ({ detail: res.statusText }));
+    throw new Error(errorData.detail || `Quiz grading failed: ${res.status}`);
   }
   return res.json();
 }
@@ -33,14 +179,57 @@ export async function fetchDocumentDetails(
 export interface ChatRequestPayload {
   query: string;
   user_id?: string;
-  mode?: "GLOBAL_QA" | "LOCAL_QA" | "LEARNING";
+  mode?: "AUTO_QA" | "GLOBAL_QA" | "LOCAL_QA" | "LEARNING";
   target_file?: string;
   target_section?: string;
+  annotated_image_b64?: string;
+  figure_id?: string;
+  widget_state?: Record<string, unknown>;
+  board_context?: Record<string, unknown>;
+  focused_element_id?: string;
+  language?: AppLanguage;
 }
 
 export interface ChatResponsePayload {
   content: string;
-  metadata?: Record<string, unknown>;
+  metadata?: {
+    sources?: string[];
+    scope_tier?: "section" | "document" | "library";
+    scope_label?: string;
+    matched_sections?: string[];
+    verified_concepts?: string[];
+    visual_actions?: VisualActionPayload[];
+    board_actions?: BoardActionItem[];
+    [key: string]: unknown;
+  };
+}
+
+export async function generateSectionSimulation(
+  fileName: string,
+  section: string,
+  userId: string = DEFAULT_USER_ID,
+  focus?: string,
+  language: AppLanguage = getStoredAppLanguage()
+): Promise<InteractiveSimulationData> {
+  const res = await fetch(
+    `${API_BASE}/api/documents/${encodeURIComponent(fileName)}/simulation`,
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        user_id: userId,
+        section,
+        language,
+        ...(focus && focus.trim() ? { focus: focus.trim() } : {}),
+      }),
+    }
+  );
+  if (!res.ok) {
+    const errorData = await res.json().catch(() => ({ detail: res.statusText }));
+    throw new Error(errorData.detail || `Simulation generation failed: ${res.status}`);
+  }
+  const data = await res.json();
+  return data.simulation;
 }
 
 export async function sendChatMessage(payload: ChatRequestPayload): Promise<ChatResponsePayload> {
@@ -51,10 +240,16 @@ export async function sendChatMessage(payload: ChatRequestPayload): Promise<Chat
     },
     body: JSON.stringify({
       query: payload.query,
-      user_id: payload.user_id || "guest_01",
-      mode: payload.mode || "GLOBAL_QA",
+      user_id: payload.user_id || DEFAULT_USER_ID,
+      mode: payload.mode || "AUTO_QA",
       target_file: payload.target_file || "",
       target_section: payload.target_section || "",
+      annotated_image_b64: payload.annotated_image_b64 || "",
+      figure_id: payload.figure_id || "",
+      widget_state: payload.widget_state || {},
+      board_context: payload.board_context || {},
+      focused_element_id: payload.focused_element_id || "",
+      language: payload.language || getStoredAppLanguage(),
     }),
   });
 
@@ -66,9 +261,18 @@ export async function sendChatMessage(payload: ChatRequestPayload): Promise<Chat
   return res.json();
 }
 
-export async function uploadDocument(file: File): Promise<{ status: string; file_name: string }> {
+export async function uploadDocument(
+  file: File,
+  asyncMode?: boolean
+): Promise<{ status: string; file_name: string; ingestion?: IngestionStatusData }> {
   const formData = new FormData();
   formData.append("file", file);
+  const lower = file.name.toLowerCase();
+  const useAsync =
+    asyncMode ?? (lower.endsWith(".pdf") || lower.endsWith(".pptx") || lower.endsWith(".docx"));
+  if (useAsync) {
+    formData.append("async_mode", "true");
+  }
 
   const res = await fetch(`${API_BASE}/api/ingest`, {
     method: "POST",
@@ -83,6 +287,35 @@ export async function uploadDocument(file: File): Promise<{ status: string; file
   return res.json();
 }
 
+export async function fetchIngestionStatus(fileName: string): Promise<IngestionStatusData> {
+  const res = await fetch(
+    `${API_BASE}/api/documents/${encodeURIComponent(fileName)}/ingestion-status`
+  );
+  if (!res.ok) {
+    throw new Error(`Failed to fetch ingestion status: HTTP ${res.status}`);
+  }
+  return res.json();
+}
+
+export async function prioritizeDocumentSection(
+  fileName: string,
+  section: string,
+  waitSeconds: number = 0
+): Promise<IngestionStatusData> {
+  const res = await fetch(
+    `${API_BASE}/api/documents/${encodeURIComponent(fileName)}/prioritize`,
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ section, wait_seconds: waitSeconds }),
+    }
+  );
+  if (!res.ok) {
+    throw new Error(`Failed to prioritize section: HTTP ${res.status}`);
+  }
+  return res.json();
+}
+
 export async function deleteDocument(fileName: string): Promise<void> {
   const res = await fetch(`${API_BASE}/api/documents/${encodeURIComponent(fileName)}`, {
     method: "DELETE",
@@ -90,4 +323,193 @@ export async function deleteDocument(fileName: string): Promise<void> {
   if (!res.ok) {
     throw new Error(`Failed to delete document: HTTP ${res.status}`);
   }
+}
+
+export async function fetchActiveSession(
+  fileName: string,
+  section: string,
+  userId: string = DEFAULT_USER_ID
+): Promise<ActiveLessonSession | null> {
+  if (!fileName || !section) return null;
+  const params = new URLSearchParams({ section, user_id: userId });
+  const res = await fetch(
+    `${API_BASE}/api/documents/${encodeURIComponent(fileName)}/session?${params.toString()}`
+  );
+  if (!res.ok) {
+    throw new Error(`Failed to load active session: HTTP ${res.status}`);
+  }
+  const data = await res.json();
+  return data.active_session || null;
+}
+
+export async function clearActiveSession(
+  fileName: string,
+  section: string,
+  userId: string = DEFAULT_USER_ID
+): Promise<void> {
+  if (!fileName || !section) return;
+  const params = new URLSearchParams({ section, user_id: userId });
+  const res = await fetch(
+    `${API_BASE}/api/documents/${encodeURIComponent(fileName)}/session?${params.toString()}`,
+    { method: "DELETE" }
+  );
+  if (!res.ok) {
+    throw new Error(`Failed to clear active session: HTTP ${res.status}`);
+  }
+}
+
+export async function fetchChatHistory(opts: {
+  userId?: string;
+  targetFile?: string;
+  targetSection?: string;
+  limit?: number;
+} = {}): Promise<ChatHistoryTurnItem[]> {
+  const params = new URLSearchParams({
+    user_id: opts.userId || DEFAULT_USER_ID,
+    limit: String(opts.limit ?? 40),
+  });
+  if (opts.targetFile) {
+    params.set("target_file", opts.targetFile);
+  }
+  if (opts.targetSection) {
+    params.set("target_section", opts.targetSection);
+  }
+  const res = await fetch(`${API_BASE}/api/chat/history?${params.toString()}`);
+  if (!res.ok) {
+    throw new Error(`Failed to fetch chat history: HTTP ${res.status}`);
+  }
+  const data = await res.json();
+  return Array.isArray(data.turns) ? data.turns : [];
+}
+
+export async function clearChatHistory(opts: {
+  userId?: string;
+  targetFile?: string;
+  targetSection?: string;
+} = {}): Promise<number> {
+  const params = new URLSearchParams({
+    user_id: opts.userId || DEFAULT_USER_ID,
+  });
+  if (opts.targetFile) {
+    params.set("target_file", opts.targetFile);
+  }
+  if (opts.targetSection) {
+    params.set("target_section", opts.targetSection);
+  }
+  const res = await fetch(`${API_BASE}/api/chat/history?${params.toString()}`, {
+    method: "DELETE",
+  });
+  if (!res.ok) {
+    throw new Error(`Failed to clear chat history: HTTP ${res.status}`);
+  }
+  const data = await res.json();
+  return Number(data.deleted_turns || 0);
+}
+
+export async function fetchUsers(): Promise<UserProfileItem[]> {
+  const res = await fetch(`${API_BASE}/api/users`);
+  if (!res.ok) {
+    throw new Error(`Failed to load learner profiles: HTTP ${res.status}`);
+  }
+  const data = await res.json();
+  return Array.isArray(data.users) ? data.users : [];
+}
+
+export async function upsertUserProfile(payload: {
+  user_id?: string;
+  display_name: string;
+  goal?: string;
+  preferred_language?: AppLanguage;
+}): Promise<UserProfileItem> {
+  const res = await fetch(`${API_BASE}/api/users`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      ...payload,
+      preferred_language: payload.preferred_language || getStoredAppLanguage(),
+    }),
+  });
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({ detail: res.statusText }));
+    throw new Error(err.detail || `Failed to save profile: HTTP ${res.status}`);
+  }
+  const data = await res.json();
+  return data.user;
+}
+
+export async function setUserLanguage(
+  userId: string,
+  language: AppLanguage
+): Promise<{ user_id: string; preferred_language: AppLanguage }> {
+  const res = await fetch(
+    `${API_BASE}/api/users/${encodeURIComponent(userId)}/language`,
+    {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ language }),
+    }
+  );
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({ detail: res.statusText }));
+    throw new Error(err.detail || `Failed to update language: HTTP ${res.status}`);
+  }
+  return res.json();
+}
+
+export async function deleteUserProfile(userId: string): Promise<void> {
+  const res = await fetch(`${API_BASE}/api/users/${encodeURIComponent(userId)}`, {
+    method: "DELETE",
+  });
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({ detail: res.statusText }));
+    throw new Error(err.detail || `Failed to delete profile: HTTP ${res.status}`);
+  }
+}
+
+export async function resetUserProfile(userId: string): Promise<void> {
+  const res = await fetch(`${API_BASE}/api/users/${encodeURIComponent(userId)}/reset`, {
+    method: "POST",
+  });
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({ detail: res.statusText }));
+    throw new Error(err.detail || `Failed to reset profile: HTTP ${res.status}`);
+  }
+}
+
+export async function fetchDueFsrsCards(
+  userId: string = DEFAULT_USER_ID,
+  targetFile: string = "",
+  limit: number = 30
+): Promise<{ due_count: number; cards: FsrsDueCardItem[] }> {
+  const params = new URLSearchParams({ user_id: userId, limit: String(limit) });
+  if (targetFile) {
+    params.set("target_file", targetFile);
+  }
+  const res = await fetch(`${API_BASE}/api/fsrs/due?${params.toString()}`);
+  if (!res.ok) {
+    throw new Error(`Failed to load FSRS due cards: HTTP ${res.status}`);
+  }
+  const data = await res.json();
+  return {
+    due_count: Number(data.due_count || 0),
+    cards: Array.isArray(data.cards) ? data.cards : [],
+  };
+}
+
+export async function submitFsrsReview(payload: {
+  user_id: string;
+  concept_id: string;
+  rating: 1 | 2 | 3 | 4;
+  target_file?: string;
+}): Promise<FsrsReviewResponse> {
+  const res = await fetch(`${API_BASE}/api/fsrs/review`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  });
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({ detail: res.statusText }));
+    throw new Error(err.detail || `Failed to submit FSRS review: HTTP ${res.status}`);
+  }
+  return res.json();
 }

@@ -112,3 +112,31 @@ class IGraphStore(ABC):
     def get_all_concepts(self) -> List[Dict[str, Any]]:
         """Retrieve all concept nodes with canonical_name, aliases, and metadata."""
         return []
+
+    def mark_concept_misconception(self, concept_id: str, detail: str, user_id: str = "guest_01") -> None:
+        """Record a learner misconception on a concept node."""
+        pass
+
+    def save_lesson_session(
+        self,
+        user_id: str,
+        file_name: str,
+        section_title: str,
+        session_data: Dict[str, Any],
+        paused_concept: str = "",
+    ) -> None:
+        """Persist an active mid-lesson checkpoint session."""
+        pass
+
+    def get_lesson_session(
+        self,
+        user_id: str,
+        file_name: str,
+        section_title: str,
+    ) -> Optional[Dict[str, Any]]:
+        """Load an active mid-lesson checkpoint session if present."""
+        return None
+
+    def clear_lesson_session(self, user_id: str, file_name: str, section_title: str) -> None:
+        """Delete a completed or cancelled mid-lesson checkpoint session."""
+        pass

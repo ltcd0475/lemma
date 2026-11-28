@@ -1,0 +1,724 @@
+import copy
+import json
+from typing import Any, Dict, Iterable, List, Optional, Tuple
+
+from agents.base import BaseAgent
+from core.i18n import normalize_lang, resolve_qa_response_lang, tr, tutor_language_rule
+from core.schemas import AgentTask, BlackboardState
+from runtime.protocols import (
+    StreamingBeatExtractor,
+    _strip_board_tags,
+    apply_board_actions,
+    extract_professor_directives,
+    has_exercise_intent,
+    summarize_board_state_for_prompt,
+    visual_action_to_board_action,
+)
+from runtime.react_tools import ReActToolExecutor
+
+
+class ProfessorAgent(BaseAgent):
+    """Unified autonomous Socratic professor streaming beat-by-beat onto the dual-pane workspace."""
+
+    name = "professor"
+    role = "Socratic Professor"
+    goal = (
+        "Guide the learner beat-by-beat with live Omni-Board derivations, dynamic examples, "
+        "Socratic checkpoints, and side-thread clarifications."
+    )
+    teaching_style = (
+        "Warm, Socratic, mathematically rigorous yet adaptive: weave intuition, notation, "
+        "step-by-step derivations, dry-run tables, and concrete examples seamlessly based on learner needs."
+    )
+
+    _MAX_REACT_STEPS = 3
+
+    def _get_tool_executor(self) -> ReActToolExecutor:
+        tools_dict = self.tools if isinstance(self.tools, dict) else {}
+        existing = tools_dict.get("react_tools")
+        if isinstance(existing, ReActToolExecutor):
+            return existing
+        return ReActToolExecutor(
+            graph_db=tools_dict.get("graph_db"),
+            vector_db=tools_dict.get("vector_db"),
+        )
+
+    @staticmethod
+    def _tool_status_message(tool_name: str, lang: str = "vi") -> str:
+        t = str(tool_name or "").strip().lower()
+        if t == "verify_math":
+            return tr(lang, "🔬 Thầy đang kiểm chứng phép tính qua SymPy...", "🔬 Verifying calculation via SymPy...")
+        if t == "diagnose_gap":
+            return tr(lang, "🧭 Thầy đang chẩn đoán lỗ hổng trên đồ thị kiến thức...", "🧭 Diagnosing prerequisite gaps on the knowledge graph...")
+        if t == "lookup_section":
+            return tr(lang, "📖 Thầy đang tra cứu nguyên văn mục liên quan...", "📖 Looking up related textbook section verbatim...")
+        return tr(lang, f"⚙️ Đang chạy công cụ {t}...", f"⚙️ Running tool {t}...")
+
+    @staticmethod
+    def _trim_raw_after_tool_call(raw_text: str) -> str:
+        idx = raw_text.rfind("[[TOOL_CALL:")
+        if idx == -1:
+            return raw_text
+        end_pos = StreamingBeatExtractor._scan_tag_end(raw_text, idx + len("[[TOOL_CALL:"))
+        return raw_text[:end_pos] if end_pos is not None else raw_text
+
+    @staticmethod
+    def _format_image_inputs(task: AgentTask, figures: List[Dict[str, Any]], mode: str) -> List[str]:
+        image_paths: List[str] = []
+        annotated = str(task.metadata.get("annotated_image_b64") or "").strip()
+        if annotated:
+            img_url = annotated if annotated.startswith("data:image/") else f"data:image/png;base64,{annotated}"
+            image_paths.append(img_url)
+        if mode != "supplement":
+            for fig in figures[:2]:
+                if isinstance(fig, dict) and fig.get("local_path"):
+                    image_paths.append(str(fig["local_path"]))
+        return image_paths[:2]
+
+    @staticmethod
+    def _format_call_stack_block(blackboard: BlackboardState, mode: str) -> str:
+        frames = list(getattr(blackboard, "call_stack", None) or [])
+        if not frames:
+            return ""
+        active = frames[-1]
+        lines = [f"Active Frame Depth={active.depth} ({active.frame_type}) | Topic={active.topic or blackboard.target_section}"]
+        if active.compacted_summary:
+            lines.append(f"Compacted Prior Turns Summary:\n{active.compacted_summary}")
+        if active.return_digest:
+            lines.append(f"Return Digest from Side Branch:\n{active.return_digest}")
+        recent_turns = list(active.messages or [])[-6:]
+        if recent_turns:
+            turn_strs = [f"- {m.get('role', 'user')}: {str(m.get('content', ''))[:320]}" for m in recent_turns]
+            lines.append("Recent Frame Messages:\n" + "\n".join(turn_strs))
+        if mode == "side_qa" and len(frames) > 1:
+            main_f = frames[0]
+            lines.append(f"Parent Frame 0 Goal: {main_f.topic or blackboard.lesson_goal or blackboard.target_section}")
+        return "\n".join(lines)
+
+    def _prepare_prompts(
+        self, task: AgentTask, blackboard: BlackboardState
+    ) -> Tuple[str, str, List[str], str]:
+        mode = str(task.metadata.get("mode", "standard") or "standard")
+        revised_instruction = str(task.metadata.get("revised_instruction", "") or "")
+        figures = list(blackboard.artifacts.get("visual_figures") or [])
+        image_paths = self._format_image_inputs(task, figures, mode)
+        ui_lang = normalize_lang(getattr(blackboard, "language", None) or blackboard.artifacts.get("language") or "vi")
+        eff_lang = resolve_qa_response_lang(task.instruction, ui_lang) if mode == "side_qa" else ui_lang
+        lang_rule = tutor_language_rule(
+            ui_lang,
+            allow_query_override=(mode == "side_qa"),
+            effective_lang=eff_lang,
+        )
+
+        if mode == "supplement":
+            supp_heading = tr(eff_lang, "### 💡 Bổ trợ & Bắc cầu kiến thức", "### 💡 Conceptual Bridge & Supplement")
+            system_prompt = (
+                f"You are {self.name}, a {self.role}. "
+                f"Write ONLY a concise 3-5 sentence additive bridge block starting with '{supp_heading}'. "
+                "Do NOT repeat the main explanation. Focus strictly on the requested supplement "
+                "using Markdown/KaTeX math ($...$ / $$...$$).\n"
+                + lang_rule
+            )
+            human_prompt = (
+                f"[CURRENT SECTION]\n{blackboard.target_section or 'EMPTY'}\n\n"
+                f"[UNLEARNED PREREQUISITES]\n{(blackboard.graph_context or {}).get('unlearned', [])}\n\n"
+                f"[SUPPLEMENT INSTRUCTION]\n{revised_instruction or task.instruction}\n\n"
+                f"[MACRO CONTEXT]\n{(blackboard.macro_context or 'EMPTY')[:1500]}"
+            )
+            return system_prompt, human_prompt, [], mode
+
+        target_sheet_id = str(task.metadata.get("target_sheet_id") or "").strip()
+        focused_element_id = str(task.metadata.get("focused_element_id") or "").strip()
+        interactive = bool(task.metadata.get("interactive", True))
+
+        if mode == "side_qa":
+            wants_ex = has_exercise_intent(task.instruction)
+            ex_title = tr(eff_lang, "Bài tập áp dụng", "Applied Exercise")
+            exercise_side_rule = (
+                "- [BOARD EXERCISE REQUEST]: Emit an interactive exercise directly on the RIGHT board via "
+                f'[[BOARD:{{"op":"fill_blank","id":"ex_1","title":"{ex_title}","markdown":"<Problem + KaTeX data>",'
+                '"prompt_latex":"<Expression to fill = [?]>","expected":"<short answer>","choices":["...","...","..."],"hint":"<hint>"}]]. '
+                "Do NOT dump the answer yet; in LEFT chat, write 1-2 encouraging sentences inviting the student to solve right on the board or reply in chat.\n"
+                if wants_ex
+                else ""
+            )
+            return_btn_lbl = tr(eff_lang, "Đã hiểu, quay lại bài chính", "Got it, back to main lesson")
+            board_ref_example = tr(eff_lang, "Em nhìn lên bảng (#eq_1)...", "Look at Step (#eq_1) on the board...")
+            narr_lang_phrase = "English" if eff_lang == "en" else "Vietnamese"
+            system_prompt = (
+                f"You are {self.name}, a {self.role} answering inside Call-Stack Frame 1 ({tr(eff_lang, 'Nhánh giải đáp phụ', 'Clarification Side Branch')}).\n"
+                f"Explain clearly in {narr_lang_phrase}, resolve the student's question, exercise attempt, or circled/pinned region directly, "
+                f"and keep the explanation focused so the student can smoothly click '{return_btn_lbl}'.\n"
+                + lang_rule
+                + "SYNCHRONIZED CLASSROOM BOARD & DIALOGUE:\n"
+                f"- Left chat carries concise conversational coaching (1-3 short sentences per beat) and points the learner to the RIGHT Chalkboard (e.g., '{board_ref_example}').\n"
+                "- Write every equation, derivation line, flowchart, dry-run step, or interactive exercise onto the RIGHT Chalkboard via inline [[BOARD:{...}]], "
+                f'ALWAYS putting a 1-2 sentence intuitive {narr_lang_phrase} explanation inside `"narration":"..."` on `write_eq`/`transform_eq`/`trace_step` so the student can follow line-by-line right on the board.\n'
+                + exercise_side_rule
+                + (
+                    f"- Put board items on side sheet_id=\"{target_sheet_id}\" so Frame 0's main sheet stays clean.\n"
+                    if target_sheet_id and not focused_element_id.startswith("stu_")
+                    else (
+                        f"- Insert clarifying board steps right after focused element '{focused_element_id}' via insert_after. "
+                        f"If '{focused_element_id}' is an exercise blank (`fill_blank`) the student just answered, mark it right with emphasize(color='emerald', label='<ans>') or strike_out(reason='<hint>') and write step-by-step derivation lines via insert_after.\n"
+                        if focused_element_id
+                        else ""
+                    )
+                )
+                + (
+                    '- If the question requires another chapter/section or another document not in [MACRO CONTEXT], '
+                    'emit ONLY [[ESCALATE_GLOBAL:{"query":"<topic>","scope":"file"|"all_docs"}]] as your VERY FIRST token and stop.\n'
+                    if not task.metadata.get("lookup_section_context")
+                    else ""
+                )
+                + "[STREAMING REACT TOOL PROTOCOL — MAX 3 STEPS]\n"
+                + '- Invoke deterministic tools inline via [[TOOL_CALL:{"tool":"verify_math"|"diagnose_gap"|"lookup_section","args":{...}}]] whenever exact verification helps:\n'
+                + '  * verify_math: {"expr":"Matrix([[4,1],[2,3]]).eigenvals()"} or {"lhs":"<expr1>","rhs":"<expr2>"} — call BEFORE writing non-trivial numerical/symbolic results on the board.\n'
+                + '  * diagnose_gap: {"concept":"<Concept Name>"} — check unlearned prerequisites or misconceptions in Neo4j.\n'
+                + "- Use KaTeX math ($...$ / $$...$$). Never wrap the entire response in code fences."
+            )
+        else:
+            depth_mode = str(
+                task.metadata.get("depth_mode")
+                or blackboard.artifacts.get("depth_mode")
+                or "deep"
+            ).strip().lower()
+            active_beat = blackboard.artifacts.get("active_beat")
+            beat_idx_val = int(active_beat.get("beat_idx", 0)) if isinstance(active_beat, dict) else 0
+            total_beats_val = int(active_beat.get("total_beats", 1)) if isinstance(active_beat, dict) else 1
+            beat_arch = str(active_beat.get("archetype") or "") if isinstance(active_beat, dict) else ""
+            is_intermediate_beat = depth_mode != "express" and total_beats_val > 1 and beat_idx_val < (total_beats_val - 1)
+
+            if depth_mode == "express":
+                rigor_rules = (
+                    "[DEPTH MODE: EXPRESS OVERVIEW]\n"
+                    "- Synthesize the entire section cleanly onto ONE executive summary sheet: capture core intuition, write the 2-4 most essential boxed equations via `write_eq` (with clear symbol meaning inside `narration`), and end with 1 concise interactive `fill_blank` check.\n"
+                    "- Skip lengthy intermediate algebraic expansions unless the student asks.\n"
+                )
+            else:
+                arch_guidance = {
+                    "intuition": "- Focus on physical/geometric/practical intuition first, then anchor the motivating problem on the board.\n",
+                    "definition_formula": "- Unpack EVERY symbol, subscript, domain, and assumption immediately via `write_eq` + `narration`.\n",
+                    "derivation_proof": "- NEVER skip intermediate algebraic steps: chain `write_eq` -> `transform_eq` line-by-line with explicit `reason` and `narration`.\n",
+                    "worked_example": "- Walk through a concrete step-by-step worked numerical/structural example on the board before asking the student.\n",
+                    "algorithm_trace": "- Build a concrete dry-run table (`trace_step`) showing state variables changing iteration-by-iteration.\n",
+                    "comparison": "- Contrast sibling methods/cases side-by-side (`add_node`/`connect` or structured table) highlighting when each fails or succeeds.\n",
+                    "synthesis": "- Connect the derived results into a unified takeaway and verify mastery with a practical `fill_blank` problem.\n",
+                }.get(beat_arch, "")
+                sim_hint = (
+                    "- This beat involves dynamic behavior: emit `[[SPAWN_SIMULATION:{\"focus\":\"...\"}]]` so the learner can test parameter sensitivity live.\n"
+                    if isinstance(active_beat, dict) and active_beat.get("needs_simulation") and not blackboard.artifacts.get("simulation")
+                    else ""
+                )
+                rigor_rules = (
+                    "[DEPTH MODE: DEEP RIGOR — NO COMPRESSION]\n"
+                    "- Teach the active beat exhaustively without summarizing away intermediate derivations or edge conditions.\n"
+                    "- Whenever a formula or algorithm appears without a concrete numerical example in the source text, invent 1 small, crystal-clear numerical dry-run (`write_eq`/`trace_step`) so the learner sees how the math works in action.\n"
+                    + arch_guidance
+                    + sim_hint
+                )
+
+            completion_rule = (
+                f"- You are teaching Beat {beat_idx_val + 1}/{total_beats_val} of this section. Do NOT emit [[LESSON_COMPLETE]] yet; end this beat with an inline [[CHECKPOINT:{{...}}]] to verify understanding before Beat {beat_idx_val + 2}.\n"
+                if is_intermediate_beat
+                else "- Conclude the section/subsection cleanly with [[LESSON_COMPLETE]] once all beats/objectives are mastered and questions are resolved.\n"
+            )
+
+            ckpt_lang_label = "English" if eff_lang == "en" else "Vietnamese"
+            directive_rules = (
+                rigor_rules
+                + "[AUTONOMOUS BEAT & CONTROL DIRECTIVES]\n"
+                "- Teach like a real classroom professor at the board: introduce intuition briefly, write each formula/step onto the RIGHT board with inline `\"narration\"` explaining THAT exact line, "
+                "walk through derivations or dry-run tables one line at a time, and give a relatable example whenever helpful.\n"
+                + (
+                    '- Pause once after a digestible milestone with an inline Socratic checkpoint cue: '
+                    f'[[CHECKPOINT:{{"question":"<1-2 sentence {ckpt_lang_label} check question>","concept":"<target concept>","blank":{{"prompt_latex":"...","expected":"...","choices":["..."],"hint":"..."}}}}]]\n'
+                    if interactive or is_intermediate_beat
+                    else ""
+                )
+                + '- Request an interactive HTML5 canvas micro-lab if parameters/dynamics help understanding: [[SPAWN_SIMULATION:{"focus":"<topic>"}]]\n'
+                + "[STREAMING REACT TOOL PROTOCOL — MAX 3 STEPS]\n"
+                + '- Whenever computing non-trivial arithmetic, determinants/eigenvalues/SVD, derivatives/integrals, `trace_step` dry-run values, or checking formula equivalence, emit [[TOOL_CALL:{"tool":"verify_math","args":{"expr":"<python_sympy_expr>"}}]] and STOP immediately so [TOOL OBSERVATION] returns BEFORE you write [[BOARD:...]].\n'
+                + '- You may also call [[TOOL_CALL:{"tool":"diagnose_gap","args":{"concept":"<Concept Name>"}}]] to inspect prerequisite weaknesses or '
+                + (
+                    '[[TOOL_CALL:{"tool":"lookup_section","args":{"query":"<topic>"}}]] (max 1 hop) to retrieve earlier chapter text.\n'
+                    if not task.metadata.get("lookup_section_context")
+                    else "focus on verified steps.\n"
+                )
+                + completion_rule
+            )
+            voice_desc = "Academic English" if eff_lang == "en" else "Vietnamese"
+            board_cue = tr(eff_lang, "Em xem Bước #eq_1 vừa viết trên bảng nhé", "Look at Step #eq_1 just written on the board")
+            narr_placeholder = tr(eff_lang, "1-2 câu giải thích ngay dưới dòng này", "1-2 concise sentences explaining this line")
+            system_prompt = (
+                f"You are {self.name}, a {self.role}. Goal: {self.goal}\n"
+                f"Split-screen classroom workspace: LEFT pane is your warm spoken {voice_desc} voice; "
+                "RIGHT pane is the shared Living Omni-Board Chalkboard where every formula line carries your line-by-line narration.\n"
+                + lang_rule
+                + "SYNCHRONIZED CLASSROOM BOARD & DIALOGUE:\n"
+                f"- Plain prose outside [[BOARD:{{...}}]] / control directives streams to the LEFT chat pane. Keep each spoken beat concise (1-3 conversational sentences) and explicitly direct attention to the step ID on the board (e.g., '{board_cue}').\n"
+                "- Push equations, derivations, flowcharts, dry-run tables, interactive exercises (`fill_blank`), circles, and pinned excerpts "
+                f'to the RIGHT Chalkboard using inline [[BOARD:{{...}}]] JSON directives right BEFORE referencing them, including `"narration":"{narr_placeholder}"` on each step.\n'
+                "- Use Markdown/KaTeX math ($...$ / $$...$$). Never wrap the full reply in triple backticks.\n"
+                "- CURRENT SECTION and LESSON GOAL are authoritative.\n"
+                + directive_rules
+            )
+
+        revision_block = (
+            f"\n[CRITIC REVISION REQUIREMENT]\n{revised_instruction}\n"
+            if mode == "replace" and revised_instruction
+            else ""
+        )
+
+        prev_sheets = str(blackboard.artifacts.get("previous_sheets_summary") or "").strip()
+        prev_sheets_block = (
+            f"\n[PREVIOUS SUBSECTION SHEETS MEMORY]\n{prev_sheets}\n" if prev_sheets else ""
+        )
+
+        handover = getattr(blackboard, "section_handover", None)
+        handover_text = ""
+        if handover is not None:
+            handover_text = getattr(handover, "summary_text", "") or json.dumps(
+                handover.model_dump(), ensure_ascii=False
+            )
+        handover_block = (
+            f"\n[PREVIOUS SECTION HANDOVER DIGEST (~350 tokens)]\n{handover_text[:1500]}\n"
+            if handover_text
+            else ""
+        )
+
+        bridge_note = blackboard.artifacts.get("anticipatory_bridge")
+        bridge_text = (
+            bridge_note.get("bridge_note") if isinstance(bridge_note, dict) else str(bridge_note or "")
+        ).strip()
+        bridge_block = (
+            f"\n[SLEEP-TIME ANTICIPATORY BRIDGE NOTE (0ms Ready)]\n{bridge_text}\n"
+            if bridge_text
+            else ""
+        )
+
+        profile = blackboard.artifacts.get("learner_profile")
+        profile_block = (
+            f"\n[LEARNER COGNITIVE PROFILE]\n{json.dumps(profile, ensure_ascii=False)[:800]}\n"
+            if profile
+            else ""
+        )
+
+        stack_str = self._format_call_stack_block(blackboard, mode)
+        stack_block = f"\n[CALL-STACK FRAME CONTEXT]\n{stack_str}\n" if stack_str else ""
+
+        lookup_ctx = str(task.metadata.get("lookup_section_context") or "").strip()
+        lookup_block = (
+            f"\n[LOOKUP_SECTION VERBATIM EXCERPT]\n{lookup_ctx[:2000]}\n" if lookup_ctx else ""
+        )
+
+        board_summary = summarize_board_state_for_prompt(blackboard.artifacts.get("board_state"))
+        board_block = (
+            prev_sheets_block
+            + f"\n[CURRENT BOARD STATE (focused_element={focused_element_id or 'none'})]\n"
+            + f"{board_summary}\n"
+            '[OMNI-BOARD CHALKBOARD SCRATCHPAD PROTOCOL]\n'
+            '- New sheet: [[BOARD:{"op":"new_sheet","title":"Tờ nháp: ..."}]]\n'
+            '- Equation + line explanation on board: [[BOARD:{"op":"write_eq","id":"eq_1","latex":"L(w)=(w-3)^2","note":"Hàm mất mát","narration":"Hàm mất mát bình phương đo độ lệch giữa dự đoán w và đích 3."}]]\n'
+            '- Step derivation + line explanation: [[BOARD:{"op":"transform_eq","from_id":"eq_1","id":"eq_2","latex":"L\'(w)=2(w-3)","focus":"2(w-3)","reason":"Đạo hàm bậc 2","narration":"Lấy đạo hàm theo quy tắc hàm hợp để tìm độ dốc tại w."}]]\n'
+            '- Flowchart: [[BOARD:{"op":"add_node","id":"n1","label":"Input","concept_id":"Input"}]] '
+            '[[BOARD:{"op":"connect","from_id":"n1","to_id":"n2","label":"Linear"}]]\n'
+            '- Dry-run table: [[BOARD:{"op":"trace_step","table_id":"t1","title":"Bảng chạy thử","headers":["t","w_t"],"row_values":["0","0.0"],"narration":"Khởi tạo ở t=0 với trọng số w_0=0."}]]\n'
+            '- Interactive Exercise on board: [[BOARD:{"op":"fill_blank","id":"ex_1","title":"Bài tập áp dụng","markdown":"Cho $A = \\\\begin{pmatrix}2&0\\\\\\\\0&5\\\\end{pmatrix}$, tìm trị riêng lớn nhất?","prompt_latex":"\\\\det(A-\\\\lambda I)=0 \\\\Rightarrow \\\\lambda_{max} = [?]","expected":"5","choices":["2","3","5"],"hint":"Định thức ma trận chéo bằng tích đường chéo."}]]\n'
+            '- Chalk emphasis / callout / strike: [[BOARD:{"op":"emphasize","target_id":"eq_2","style":"circle","color":"amber","label":"Mấu chốt"}]] '
+            'or [[BOARD:{"op":"strike_out","target_id":"bad_1","reason":"Cần kiểm tra lại dấu"}]] '
+            'or [[BOARD:{"op":"note","id":"tip_1","tone":"tip","text":"Ghi chú ngắn..."}]]\n'
+            '- Pin excerpt: [[BOARD:{"op":"pin_excerpt","id":"ex_1","title":"Trích đoạn","page_number":1,"section_ref":"'
+            + (blackboard.target_section or "Mục hiện tại")
+            + '","markdown":"Short quote from [MACRO CONTEXT]"}]]\n'
+        )
+
+        visual_block = ""
+        if figures:
+            compact_figs = [
+                {
+                    "figure_id": f.get("figure_id"),
+                    "title": f.get("title"),
+                    "caption": f.get("caption", ""),
+                    "hotspots": f.get("hotspots", []),
+                }
+                for f in figures[:3]
+                if isinstance(f, dict)
+            ]
+            visual_block = (
+                "\n[VISUAL STAGE FIGURES & HOTSPOTS]\n"
+                f"{json.dumps(compact_figs, ensure_ascii=False)}\n"
+                'Point inside figures via [[VISUAL:{"action":"spotlight","figure_id":"<figure_id>","box_2d":[ymin,xmin,ymax,xmax],"label":"..."}]] '
+                'or [[VISUAL:{"action":"draw_arrow","figure_id":"<figure_id>","from_box":[...],"to_box":[...],"label":"..."}]] (0..1000 coords).\n'
+            )
+
+        page_imgs = list(blackboard.artifacts.get("page_images") or [])
+        if page_imgs:
+            page_nums = [pg.get("page_number") for pg in page_imgs if isinstance(pg, dict) and pg.get("page_number")]
+            if page_nums:
+                visual_block += f"\n[SECTION PAGES]\nPhysical page numbers: {page_nums}\n"
+
+        safe_macro = (blackboard.macro_context or "EMPTY")[:12000]
+        safe_micro = (blackboard.micro_context or "EMPTY")[:10000]
+        human_prompt = f"""[CURRENT SECTION]
+{blackboard.target_section or 'EMPTY'}
+
+[TEACHING STYLE]
+{self.teaching_style}
+
+[LESSON GOAL]
+{blackboard.lesson_goal or task.instruction}
+
+[MACRO CONTEXT]
+{safe_macro}
+
+[MICRO CONTEXT]
+{safe_micro}
+
+[GRAPH CONTEXT & CROSS-CHAPTER RECALL]
+{json.dumps(blackboard.graph_context, ensure_ascii=False) if blackboard.graph_context else 'EMPTY'}
+
+[SEMANTIC MEMORY]
+{json.dumps(blackboard.semantic_memory[:3], ensure_ascii=False) if blackboard.semantic_memory else 'EMPTY'}
+
+[RECENT HISTORY]
+{json.dumps(blackboard.recent_history[:3], ensure_ascii=False) if blackboard.recent_history else 'EMPTY'}{handover_block}{bridge_block}{profile_block}{stack_block}{lookup_block}{board_block}{visual_block}
+[PROFESSOR TASK]
+{task.instruction}
+{revision_block}"""
+        return system_prompt, human_prompt, image_paths, mode
+
+    @staticmethod
+    def _route_board_action(act: Dict[str, Any], task: AgentTask) -> Dict[str, Any]:
+        routed = dict(act)
+        mode = str(task.metadata.get("mode", "standard") or "standard")
+        target_sheet_id = str(task.metadata.get("target_sheet_id") or "").strip()
+        focused_id = str(task.metadata.get("focused_element_id") or "").strip()
+        if mode == "side_qa":
+            if focused_id and not routed.get("insert_after") and routed.get("op") not in {"new_sheet", "emphasize", "strike_out"}:
+                routed["insert_after"] = focused_id
+            if target_sheet_id and not focused_id.startswith("stu_"):
+                routed["sheet_id"] = target_sheet_id
+        return routed
+
+    def _finalize_metadata(
+        self,
+        raw_content: str,
+        blackboard: BlackboardState,
+        task: AgentTask,
+        mode: str,
+        interrupted: bool = False,
+    ) -> Tuple[str, Dict[str, Any]]:
+        directives = extract_professor_directives(raw_content)
+        content = directives["clean_markdown"]
+        visual_beats = directives["visual_beats"]
+        board_actions = [self._route_board_action(a, task) for a in (directives["board_actions"] or [])]
+
+        if (
+            mode == "side_qa"
+            and has_exercise_intent(task.instruction)
+            and not any(isinstance(b, dict) and b.get("op") == "fill_blank" for b in board_actions)
+            and content.strip()
+        ):
+            from runtime.protocols import normalize_board_action
+
+            fallback_blank = normalize_board_action(
+                {
+                    "op": "fill_blank",
+                    "id": f"ex_{task.task_id[-6:]}",
+                    "title": "Bài tập áp dụng trên bảng",
+                    "markdown": content.strip(),
+                    "blank_placeholder": "Nhập đáp án hoặc lời giải ngắn của em...",
+                    "hint": "Điền kết quả trực tiếp tại đây hoặc trao đổi thêm với Thầy ở khung chat.",
+                },
+                idx=len(board_actions) + 1,
+            )
+            if fallback_blank is not None:
+                board_actions.append(self._route_board_action(fallback_blank, task))
+                content = "Thầy đã đưa bài tập lên **Bảng nháp bên phải**. Em thử giải trực tiếp trên bảng hoặc trao đổi với Thầy ở đây nhé!"
+
+        figures = list(blackboard.artifacts.get("visual_figures") or [])
+        folded_actions: List[Dict[str, Any]] = list(board_actions)
+        for beat in visual_beats or []:
+            if isinstance(beat, dict) and beat.get("visual_action"):
+                pin_act = visual_action_to_board_action(beat["visual_action"], figures)
+                if pin_act:
+                    folded_actions.append(self._route_board_action(pin_act, task))
+
+        if folded_actions:
+            blackboard.artifacts["board_state"] = apply_board_actions(
+                blackboard.artifacts.get("board_state"),
+                folded_actions,
+                default_title=blackboard.target_section or "Tờ nháp 1",
+            )
+
+        meta: Dict[str, Any] = {"mode": mode}
+        if visual_beats:
+            meta["visual_beats"] = visual_beats
+        if board_actions:
+            meta["board_actions"] = board_actions
+        if directives.get("checkpoint") is not None:
+            meta["checkpoint"] = directives["checkpoint"]
+        if directives.get("spawn_simulation") is not None:
+            meta["spawn_simulation"] = directives["spawn_simulation"]
+        if directives.get("lookup_section") is not None:
+            meta["lookup_section"] = directives["lookup_section"]
+        if directives.get("tool_calls"):
+            meta["tool_calls"] = directives["tool_calls"]
+        if directives.get("escalate_global") is not None:
+            meta["escalate_global"] = directives["escalate_global"]
+        if directives.get("lesson_complete"):
+            meta["lesson_complete"] = True
+        if interrupted:
+            meta["interrupted"] = True
+        return content or raw_content, meta
+
+    def stream_run(
+        self,
+        task: AgentTask,
+        blackboard: BlackboardState,
+        cancel_event: Any = None,
+    ) -> Iterable[Dict[str, Any]]:
+        """Stream token deltas plus live Omni-Board, visual, and Socratic directives."""
+        system_prompt, human_prompt, image_paths, mode = self._prepare_prompts(task, blackboard)
+        if mode == "supplement":
+            try:
+                raw_parts: List[str] = []
+                for delta in self._llm_stream_text(system_prompt, human_prompt, cancel_event=cancel_event):
+                    raw_parts.append(delta)
+                    yield {"type": "token_delta", "agent": self.name, "content": delta}
+                content = "".join(raw_parts).strip()
+                res = self._build_result(
+                    task,
+                    content,
+                    confidence=0.85,
+                    metadata={"mode": "supplement", "interrupted": bool(cancel_event and cancel_event.is_set())},
+                )
+                yield {"type": "_professor_result", "result": res}
+            except Exception as exc:
+                res = self._build_result(
+                    task,
+                    f"Agent {self.name} supplement failed: {exc}",
+                    success=False,
+                    error=str(exc),
+                )
+                yield {"type": "_professor_result", "result": res}
+            return
+
+        accumulated_raw_parts: List[str] = []
+        emitted_spoken_chars = 0
+        initial_board = copy.deepcopy(blackboard.artifacts.get("board_state"))
+        tool_executor = self._get_tool_executor()
+        seen_tool_sigs: set[str] = set()
+        react_traces: List[str] = []
+        bb_lang = normalize_lang(getattr(blackboard, "language", None) or blackboard.artifacts.get("language") or "vi")
+        tool_ctx = {
+            "user_id": blackboard.user_id,
+            "target_file": blackboard.target_file,
+            "target_section": blackboard.target_section,
+            "language": bb_lang,
+            "anchor_nodes": list((blackboard.graph_context or {}).get("learned") or [])
+            + list((blackboard.graph_context or {}).get("unlearned") or []),
+        }
+
+        try:
+            messages = self._build_initial_messages(system_prompt, human_prompt, image_paths=image_paths)
+            for react_step in range(self._MAX_REACT_STEPS):
+                extractor = StreamingBeatExtractor()
+                step_chunks: List[str] = []
+                pending_tool_call: Optional[Dict[str, Any]] = None
+
+                stream_iter = self._stream_conversation_turn(
+                    messages,
+                    fallback_text_human=human_prompt if react_step == 0 else None,
+                    cancel_event=cancel_event,
+                )
+                for raw_delta in stream_iter:
+                    if cancel_event is not None and cancel_event.is_set():
+                        break
+                    step_chunks.append(raw_delta)
+                    for ev in extractor.feed(raw_delta):
+                        ev_type = ev.get("type")
+                        if mode == "side_qa" and ev_type in {"escalate_global", "lookup_section"} and emitted_spoken_chars <= 24:
+                            yield ev
+                            return
+                        if ev_type == "tool_call":
+                            tc = ev.get("tool_call") or {}
+                            sig = f"{tc.get('tool')}::{json.dumps(tc.get('args') or {}, sort_keys=True, ensure_ascii=False)}"
+                            if react_step < (self._MAX_REACT_STEPS - 1) and sig not in seen_tool_sigs:
+                                seen_tool_sigs.add(sig)
+                                pending_tool_call = tc
+                                break
+                            continue
+                        if ev_type == "token_delta":
+                            emitted_spoken_chars += len(str(ev["content"]).strip())
+                            yield {"type": "token_delta", "agent": self.name, "content": ev["content"]}
+                        elif ev_type == "board_action":
+                            act = self._route_board_action(ev["board_action"], task)
+                            updated_state = apply_board_actions(
+                                blackboard.artifacts.get("board_state"),
+                                [act],
+                                default_title=blackboard.target_section or "Tờ nháp 1",
+                            )
+                            blackboard.artifacts["board_state"] = updated_state
+                            yield {
+                                "type": "board_action",
+                                "agent": self.name,
+                                "board_action": act,
+                                "board_state": updated_state,
+                            }
+                        elif ev_type == "visual_action":
+                            yield {"type": "visual_action", "agent": self.name, "visual_action": ev["visual_action"]}
+                            pin_act = visual_action_to_board_action(
+                                ev["visual_action"],
+                                blackboard.artifacts.get("visual_figures"),
+                            )
+                            if pin_act:
+                                routed_pin = self._route_board_action(pin_act, task)
+                                updated_state = apply_board_actions(
+                                    blackboard.artifacts.get("board_state"),
+                                    [routed_pin],
+                                    default_title=blackboard.target_section or "Tờ nháp 1",
+                                )
+                                blackboard.artifacts["board_state"] = updated_state
+                                yield {
+                                    "type": "board_action",
+                                    "agent": self.name,
+                                    "board_action": routed_pin,
+                                    "board_state": updated_state,
+                                }
+                    if pending_tool_call is not None:
+                        break
+
+                if pending_tool_call is not None:
+                    trimmed_step = self._trim_raw_after_tool_call("".join(step_chunks))
+                    if trimmed_step:
+                        accumulated_raw_parts.append(trimmed_step)
+                    t_name = str(pending_tool_call.get("tool") or "").strip()
+                    t_args = pending_tool_call.get("args") or {}
+                    yield {"type": "status", "agent": self.name, "message": self._tool_status_message(t_name, bb_lang)}
+                    obs = tool_executor.execute(t_name, t_args, tool_ctx)
+                    obs_json = json.dumps(obs, ensure_ascii=False)
+                    args_json = json.dumps(t_args, ensure_ascii=False)
+                    react_traces.append(
+                        f"[TOOL CALL STEP {react_step + 1}]: {t_name}({args_json})\n"
+                        f"[TOOL OBSERVATION]: {obs_json}"
+                    )
+                    messages.append(("assistant", trimmed_step))
+                    messages.append((
+                        "human",
+                        f"[TOOL OBSERVATION STEP {react_step + 1} — {t_name}({args_json})]:\n{obs_json}\n"
+                        "Continue seamlessly right where your assistant turn paused: use the exact verified values from [TOOL OBSERVATION] to emit [[BOARD:...]] and narration. Do NOT repeat earlier text or reuse earlier board IDs.",
+                    ))
+                    continue
+
+                for ev in extractor.flush():
+                    if ev.get("type") == "token_delta":
+                        yield {"type": "token_delta", "agent": self.name, "content": ev["content"]}
+                accumulated_raw_parts.extend(step_chunks)
+                break
+
+            full_raw = "".join(accumulated_raw_parts)
+            is_interrupted = bool(cancel_event is not None and cancel_event.is_set())
+            # Reset to initial board before final fold so trace rows/step numbers & paired narrations apply once cleanly
+            blackboard.artifacts["board_state"] = initial_board
+            final_text, meta = self._finalize_metadata(full_raw, blackboard, task, mode, interrupted=is_interrupted)
+            if react_traces:
+                meta["react_steps"] = len(react_traces) + 1
+            res = self._build_result(task, final_text, confidence=0.88, metadata=meta)
+            yield {"type": "_professor_result", "result": res}
+        except Exception as exc:
+            res = self._build_result(
+                task,
+                f"Agent {self.name} failed: {exc}",
+                success=False,
+                error=str(exc),
+            )
+            yield {"type": "_professor_result", "result": res}
+
+    def run(self, task: AgentTask, blackboard: BlackboardState):
+        system_prompt, human_prompt, image_paths, mode = self._prepare_prompts(task, blackboard)
+
+        if mode == "supplement":
+            try:
+                content = self._llm_invoke_text(system_prompt, human_prompt)
+                return self._build_result(
+                    task,
+                    content,
+                    confidence=0.85,
+                    metadata={"mode": "supplement"},
+                )
+            except Exception as exc:
+                return self._build_result(
+                    task,
+                    f"Agent {self.name} supplement failed: {exc}",
+                    success=False,
+                    error=str(exc),
+                )
+
+        try:
+            tool_executor = self._get_tool_executor()
+            seen_sigs: set[str] = set()
+            react_traces: List[str] = []
+            raw_parts: List[str] = []
+            bb_lang = normalize_lang(getattr(blackboard, "language", None) or blackboard.artifacts.get("language") or "vi")
+            tool_ctx = {
+                "user_id": blackboard.user_id,
+                "target_file": blackboard.target_file,
+                "target_section": blackboard.target_section,
+                "language": bb_lang,
+                "anchor_nodes": list((blackboard.graph_context or {}).get("learned") or [])
+                + list((blackboard.graph_context or {}).get("unlearned") or []),
+            }
+            messages = self._build_initial_messages(system_prompt, human_prompt, image_paths=image_paths)
+            for react_step in range(self._MAX_REACT_STEPS):
+                step_raw = self._invoke_messages(
+                    messages,
+                    fallback_text_human=human_prompt if react_step == 0 else None,
+                )
+                dirs = extract_professor_directives(step_raw)
+                tcs = dirs.get("tool_calls") or []
+                ran_tool = False
+                if tcs and react_step < (self._MAX_REACT_STEPS - 1):
+                    tc = tcs[0]
+                    t_name = str(tc.get("tool") or "").strip()
+                    t_args = tc.get("args") or {}
+                    sig = f"{t_name}::{json.dumps(t_args, sort_keys=True, ensure_ascii=False)}"
+                    if sig not in seen_sigs:
+                        seen_sigs.add(sig)
+                        trimmed_step = self._trim_raw_after_tool_call(step_raw)
+                        raw_parts.append(trimmed_step)
+                        obs = tool_executor.execute(t_name, t_args, tool_ctx)
+                        obs_json = json.dumps(obs, ensure_ascii=False)
+                        args_json = json.dumps(t_args, ensure_ascii=False)
+                        react_traces.append(
+                            f"[TOOL CALL STEP {react_step + 1}]: {t_name}({args_json})\n"
+                            f"[TOOL OBSERVATION]: {obs_json}"
+                        )
+                        messages.append(("assistant", trimmed_step))
+                        messages.append((
+                            "human",
+                            f"[TOOL OBSERVATION STEP {react_step + 1} — {t_name}({args_json})]:\n{obs_json}\n"
+                            "Continue seamlessly using [TOOL OBSERVATION] to write verified steps on the board without repeating earlier text or reusing board IDs.",
+                        ))
+                        ran_tool = True
+                if not ran_tool:
+                    raw_parts.append(step_raw)
+                    break
+
+            final_text, meta = self._finalize_metadata("\n".join(raw_parts), blackboard, task, mode)
+            if react_traces:
+                meta["react_steps"] = len(react_traces) + 1
+            return self._build_result(
+                task,
+                final_text,
+                confidence=0.85,
+                metadata=meta,
+            )
+        except Exception as exc:
+            return self._build_result(
+                task,
+                f"Agent {self.name} failed: {exc}",
+                success=False,
+                error=str(exc),
+            )

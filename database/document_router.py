@@ -26,11 +26,105 @@ class DocumentRouter:
         gemini_extractor: Optional[GeminiStructureExtractor] = None,
         page_validator: Optional[PageBoundsValidator] = None,
         fallback_processor: Optional[MathAwareDocumentProcessor] = None,
+        asset_store: Optional[Any] = None,
     ):
-        """Initialize the router with extractor, page validator, and fallback processor."""
+        """Initialize the router with extractor, page validator, fallback processor, and asset store."""
         self.gemini_extractor = gemini_extractor or GeminiStructureExtractor()
         self.page_validator = page_validator or PageBoundsValidator()
         self.fallback_processor = fallback_processor or MathAwareDocumentProcessor()
+        self.asset_store = asset_store
+
+    @staticmethod
+    def _table_to_markdown(rows: List[List[str]]) -> str:
+        """Convert matrix of cell strings into a Markdown table."""
+        cleaned_rows = [[str(cell or "").replace("\n", " ").replace("|", "\\|").strip() for cell in row] for row in rows]
+        if not cleaned_rows:
+            return ""
+        col_count = max(len(r) for r in cleaned_rows)
+        if col_count == 0:
+            return ""
+        normalized = [r + [""] * (col_count - len(r)) for r in cleaned_rows]
+        header = "| " + " | ".join(normalized[0]) + " |"
+        sep = "| " + " | ".join(["---"] * col_count) + " |"
+        body = ["| " + " | ".join(r) + " |" for r in normalized[1:]]
+        return "\n".join([header, sep, *body])
+
+    def _extract_pptx_shapes_recursive(
+        self,
+        shapes: Any,
+        *,
+        slide_idx: int,
+        filename: str,
+        title_shape: Any,
+        body_lines: List[str],
+        figures_out: List[Dict[str, Any]],
+    ) -> None:
+        """Recursively collect text, Markdown tables, grouped shapes, and embedded images from PPTX slides."""
+        for shape in shapes:
+            if shape == title_shape:
+                continue
+            if hasattr(shape, "shapes"):
+                self._extract_pptx_shapes_recursive(
+                    shape.shapes,
+                    slide_idx=slide_idx,
+                    filename=filename,
+                    title_shape=None,
+                    body_lines=body_lines,
+                    figures_out=figures_out,
+                )
+                continue
+            if getattr(shape, "has_table", False):
+                try:
+                    rows = [[cell.text.strip() for cell in row.cells] for row in shape.table.rows]
+                    md_table = self._table_to_markdown(rows)
+                    if md_table:
+                        body_lines.append(md_table)
+                except Exception:
+                    pass
+                continue
+            if hasattr(shape, "image") and self.asset_store is not None:
+                try:
+                    blob = shape.image.blob
+                    ext = shape.image.ext
+                    if blob:
+                        fig_idx = len(figures_out) + 1
+                        fig_id = f"slide_{slide_idx}_fig_{fig_idx}"
+                        image_url, local_path = self.asset_store.save_image_bytes(blob, ext, filename, fig_id)
+                        figures_out.append({
+                            "figure_id": fig_id,
+                            "title": f"Hình {fig_idx} (Slide {slide_idx})",
+                            "caption": "",
+                            "image_url": image_url,
+                            "local_path": local_path,
+                            "page_number": slide_idx,
+                            "hotspots": [],
+                        })
+                except Exception:
+                    pass
+                continue
+            if hasattr(shape, "text") and shape.text.strip():
+                body_lines.append(shape.text.strip())
+
+    @staticmethod
+    def _extract_docx_paragraph_text(p_elem: Any, paragraph_obj: Any) -> str:
+        """Extract paragraph text including inline Word OMML math (<m:oMath>) as $...$."""
+        has_omath = any(el.tag.endswith("}oMath") for el in p_elem.iter())
+        if not has_omath:
+            return paragraph_obj.text.strip()
+
+        parts: List[str] = []
+        for child in p_elem:
+            if child.tag.endswith("}oMath") or child.tag.endswith("}oMathPara"):
+                math_tokens = [node.text for node in child.iter() if node.tag.endswith("}t") and node.text]
+                expr = "".join(math_tokens).strip()
+                if expr:
+                    parts.append(f" ${expr}$ ")
+            elif child.tag.endswith("}r"):
+                run_tokens = [node.text for node in child.iter() if node.tag.endswith("}t") and node.text]
+                if run_tokens:
+                    parts.append("".join(run_tokens))
+        combined = "".join(parts).strip()
+        return combined or paragraph_obj.text.strip()
 
     def process_document(
         self,
@@ -158,20 +252,25 @@ class DocumentRouter:
 
         for idx, slide in enumerate(prs.slides, 1):
             slide_title = ""
-            if slide.shapes.title and slide.shapes.title.text.strip():
-                slide_title = slide.shapes.title.text.strip()
+            title_shape = slide.shapes.title if getattr(slide.shapes, "title", None) else None
+            if title_shape and getattr(title_shape, "text", "").strip():
+                slide_title = title_shape.text.strip()
 
             body_lines: List[str] = []
-            for shape in slide.shapes:
-                if shape == slide.shapes.title:
-                    continue
-                if hasattr(shape, "text") and shape.text.strip():
-                    body_lines.append(shape.text.strip())
+            slide_figures: List[Dict[str, Any]] = []
+            self._extract_pptx_shapes_recursive(
+                slide.shapes,
+                slide_idx=idx,
+                filename=filename,
+                title_shape=title_shape,
+                body_lines=body_lines,
+                figures_out=slide_figures,
+            )
 
             if not slide_title:
                 if body_lines:
                     first_line = body_lines[0].splitlines()[0].strip()
-                    if len(first_line) < 60:
+                    if len(first_line) < 60 and not first_line.startswith("|"):
                         slide_title = first_line
                         body_lines = body_lines[1:]
                 if not slide_title:
@@ -206,17 +305,20 @@ class DocumentRouter:
             )
 
             for sub_idx, sub_text in enumerate(sub_chunks):
+                meta: Dict[str, Any] = {
+                    "Chapter": topic,
+                    "Section": slide_title,
+                    "seq_id": global_seq_id,
+                    "document_type": "SLIDE",
+                    "slide_number": idx,
+                    "sub_chunk_index": sub_idx,
+                    "total_sub_chunks": len(sub_chunks),
+                }
+                if sub_idx == 0 and slide_figures:
+                    meta["figures"] = slide_figures
                 final_documents.append({
                     "page_content": sub_text.strip(),
-                    "metadata": {
-                        "Chapter": topic,
-                        "Section": slide_title,
-                        "seq_id": global_seq_id,
-                        "document_type": "SLIDE",
-                        "slide_number": idx,
-                        "sub_chunk_index": sub_idx,
-                        "total_sub_chunks": len(sub_chunks),
-                    },
+                    "metadata": meta,
                 })
                 global_seq_id += 1
 
@@ -243,6 +345,9 @@ class DocumentRouter:
             clean_md = self.fallback_processor.convert_to_markdown(file_bytes=file_bytes, filename=filename)
             return self.fallback_processor.process_markdown(clean_md)
 
+        from docx.table import Table
+        from docx.text.paragraph import Paragraph
+
         final_documents: List[Dict[str, Any]] = []
         toc: Dict[str, List[str]] = {}
 
@@ -253,39 +358,89 @@ class DocumentRouter:
 
         nodes_content = []
         current_blocks: List[str] = []
+        current_figures: List[Dict[str, Any]] = []
+        fig_counter = 0
 
-        for p in doc.paragraphs:
-            txt = p.text.strip()
-            if not txt:
-                continue
-            style_name = (p.style.name if p.style else "").lower()
-            if "heading 1" in style_name:
-                if current_blocks:
-                    nodes_content.append((current_chapter, current_section, current_subsection, list(current_blocks)))
-                    current_blocks = []
-                current_chapter = txt
-                current_section = f"{txt} (Overview)"
-                current_subsection = ""
-            elif "heading 2" in style_name:
-                if current_blocks:
-                    nodes_content.append((current_chapter, current_section, current_subsection, list(current_blocks)))
-                    current_blocks = []
-                current_section = txt
-                current_subsection = ""
-            elif "heading 3" in style_name:
-                if current_blocks:
-                    nodes_content.append((current_chapter, current_section, current_subsection, list(current_blocks)))
-                    current_blocks = []
-                current_subsection = txt
-            else:
-                current_blocks.append(txt)
+        for child in doc.element.body:
+            if child.tag.endswith("}p"):
+                p = Paragraph(child, doc)
+                # Extract embedded pictures referenced via <a:blip r:embed="...">
+                if self.asset_store is not None:
+                    rel_attr = "{http://schemas.openxmlformats.org/officeDocument/2006/relationships}embed"
+                    for el in child.iter():
+                        if el.tag.endswith("}blip"):
+                            rel_id = el.get(rel_attr)
+                            if rel_id and rel_id in doc.part.related_parts:
+                                try:
+                                    part = doc.part.related_parts[rel_id]
+                                    blob = getattr(part, "blob", b"")
+                                    ct = str(getattr(part, "content_type", "image/png"))
+                                    ext = ct.split("/")[-1].split(";")[0] if "/" in ct else "png"
+                                    if blob:
+                                        fig_counter += 1
+                                        fig_id = f"docx_fig_{fig_counter}"
+                                        img_url, local_path = self.asset_store.save_image_bytes(blob, ext, filename, fig_id)
+                                        current_figures.append({
+                                            "figure_id": fig_id,
+                                            "title": f"Hình {fig_counter} ({current_section})",
+                                            "caption": "",
+                                            "image_url": img_url,
+                                            "local_path": local_path,
+                                            "hotspots": [],
+                                        })
+                                except Exception:
+                                    pass
 
-        if current_blocks:
-            nodes_content.append((current_chapter, current_section, current_subsection, list(current_blocks)))
+                txt = self._extract_docx_paragraph_text(child, p)
+                if not txt:
+                    continue
+                style_name = (p.style.name if p.style else "").lower()
+                if "heading 1" in style_name:
+                    if current_blocks or current_figures:
+                        nodes_content.append(
+                            (current_chapter, current_section, current_subsection, list(current_blocks), list(current_figures))
+                        )
+                        current_blocks = []
+                        current_figures = []
+                    current_chapter = txt
+                    current_section = f"{txt} (Overview)"
+                    current_subsection = ""
+                elif "heading 2" in style_name:
+                    if current_blocks or current_figures:
+                        nodes_content.append(
+                            (current_chapter, current_section, current_subsection, list(current_blocks), list(current_figures))
+                        )
+                        current_blocks = []
+                        current_figures = []
+                    current_section = txt
+                    current_subsection = ""
+                elif "heading 3" in style_name:
+                    if current_blocks or current_figures:
+                        nodes_content.append(
+                            (current_chapter, current_section, current_subsection, list(current_blocks), list(current_figures))
+                        )
+                        current_blocks = []
+                        current_figures = []
+                    current_subsection = txt
+                else:
+                    current_blocks.append(txt)
+            elif child.tag.endswith("}tbl"):
+                tbl = Table(child, doc)
+                rows = [[cell.text.strip() for cell in row.cells] for row in tbl.rows]
+                md_table = self._table_to_markdown(rows)
+                if md_table:
+                    current_blocks.append(md_table)
+
+        if current_blocks or current_figures:
+            nodes_content.append(
+                (current_chapter, current_section, current_subsection, list(current_blocks), list(current_figures))
+            )
 
         global_seq_id = 0
-        for ch, sec, sub, blocks in nodes_content:
+        for ch, sec, sub, blocks, sec_figures in nodes_content:
             content_text = "\n\n".join(blocks).strip()
+            if not content_text and sec_figures:
+                content_text = f"{sec}\n[Hình minh họa đính kèm]"
             if not content_text:
                 continue
 
@@ -304,16 +459,19 @@ class DocumentRouter:
             )
 
             for sub_idx, sub_text in enumerate(sub_chunks):
+                meta: Dict[str, Any] = {
+                    "Chapter": ch,
+                    "Section": display_sec,
+                    "seq_id": global_seq_id,
+                    "document_type": "BOOK" if sub else "PAPER",
+                    "sub_chunk_index": sub_idx,
+                    "total_sub_chunks": len(sub_chunks),
+                }
+                if sub_idx == 0 and sec_figures:
+                    meta["figures"] = sec_figures
                 final_documents.append({
                     "page_content": sub_text.strip(),
-                    "metadata": {
-                        "Chapter": ch,
-                        "Section": display_sec,
-                        "seq_id": global_seq_id,
-                        "document_type": "BOOK" if sub else "PAPER",
-                        "sub_chunk_index": sub_idx,
-                        "total_sub_chunks": len(sub_chunks),
-                    },
+                    "metadata": meta,
                 })
                 global_seq_id += 1
 
@@ -338,34 +496,41 @@ class DocumentRouter:
         except Exception as fitz_err:
             logger.warning(f"[DocumentRouter] fitz could not open PDF stream: {fitz_err}")
 
-        # Attempt Gemini Multimodal Vision extraction
-        structure: Optional[DocumentStructure] = None
-        if self.gemini_extractor:
-            structure = self.gemini_extractor.extract_structure(
-                file_bytes=file_bytes,
-                total_pages=total_pages,
-            )
-
-        # Validate and sanitize page boundaries
-        if structure and self.page_validator:
-            structure = self.page_validator.validate_and_sanitize(
-                structure=structure,
-                total_pages=total_pages,
-            )
-
-        # Slice PDF according to validated DocumentStructure
-        if structure and structure.hierarchy and pdf_doc is not None:
-            try:
-                final_documents, toc = self._slice_pdf_hierarchy(pdf_doc, structure)
-                if final_documents:
-                    logger.info(
-                        f"[DocumentRouter] Successfully routed PDF as {structure.document_type.value} with {len(final_documents)} chunks."
-                    )
-                    return final_documents, toc
-            except Exception as slice_err:
-                logger.warning(
-                    f"[DocumentRouter] Slicing error: {slice_err}. Falling back to local processor."
+        try:
+            # Attempt Gemini Multimodal Vision extraction
+            structure: Optional[DocumentStructure] = None
+            if self.gemini_extractor:
+                structure = self.gemini_extractor.extract_structure(
+                    file_bytes=file_bytes,
+                    total_pages=total_pages,
                 )
+
+            # Validate and sanitize page boundaries
+            if structure and self.page_validator:
+                structure = self.page_validator.validate_and_sanitize(
+                    structure=structure,
+                    total_pages=total_pages,
+                )
+
+            # Slice PDF according to validated DocumentStructure
+            if structure and structure.hierarchy and pdf_doc is not None:
+                try:
+                    final_documents, toc = self._slice_pdf_hierarchy(pdf_doc, structure, filename=filename)
+                    if final_documents:
+                        logger.info(
+                            f"[DocumentRouter] Successfully routed PDF as {structure.document_type.value} with {len(final_documents)} chunks."
+                        )
+                        return final_documents, toc
+                except Exception as slice_err:
+                    logger.warning(
+                        f"[DocumentRouter] Slicing error: {slice_err}. Falling back to local processor."
+                    )
+        finally:
+            if pdf_doc is not None:
+                try:
+                    pdf_doc.close()
+                except Exception:
+                    pass
 
         # Fallback to local typographic processor
         logger.info("[DocumentRouter] Falling back to MathAwareDocumentProcessor for PDF.")
@@ -376,6 +541,7 @@ class DocumentRouter:
         self,
         pdf_doc: Any,
         structure: DocumentStructure,
+        filename: str = "",
     ) -> Tuple[List[Dict[str, Any]], Dict[str, List[str]]]:
         """Slice PDF content into pedagogical chunks based on document type and hierarchy."""
         final_documents: List[Dict[str, Any]] = []
@@ -384,6 +550,53 @@ class DocumentRouter:
 
         doc_type = structure.document_type
         doc_title = structure.document_title or "Document"
+
+        def get_page_images(start_p: int, end_p: int) -> List[Dict[str, Any]]:
+            if self.asset_store is None or not filename:
+                return []
+            try:
+                return self.asset_store.render_pdf_pages(pdf_doc, start_p, end_p, filename)
+            except Exception:
+                return []
+
+        def emit_sub_chunks(
+            *,
+            chapter: str,
+            section_label: str,
+            raw_text: str,
+            document_type: str,
+            start_page: int,
+            end_page: int,
+            extra_meta: Optional[Dict[str, Any]] = None,
+        ) -> None:
+            nonlocal global_seq_id
+            sub_chunks = sub_chunk_section(
+                section_text=raw_text,
+                chapter=chapter,
+                section=section_label,
+                max_words=1200,
+            )
+            page_imgs = get_page_images(start_page, end_page)
+            for sub_idx, sub_chunk in enumerate(sub_chunks):
+                meta: Dict[str, Any] = {
+                    "Chapter": chapter,
+                    "Section": section_label,
+                    "seq_id": global_seq_id,
+                    "document_type": document_type,
+                    "start_page": start_page,
+                    "end_page": end_page,
+                    "sub_chunk_index": sub_idx,
+                    "total_sub_chunks": len(sub_chunks),
+                }
+                if extra_meta:
+                    meta.update(extra_meta)
+                if sub_idx == 0 and page_imgs:
+                    meta["page_images"] = page_imgs
+                final_documents.append({
+                    "page_content": sub_chunk.strip(),
+                    "metadata": meta,
+                })
+                global_seq_id += 1
 
         def get_pages_text(start_p: int, end_p: int) -> str:
             texts = []
@@ -476,28 +689,14 @@ class DocumentRouter:
                     if slide_title not in toc[topic]:
                         toc[topic].append(slide_title)
 
-                    sub_chunks = sub_chunk_section(
-                        section_text=slide_text,
+                    emit_sub_chunks(
                         chapter=topic,
-                        section=slide_title,
-                        max_words=1200,
+                        section_label=slide_title,
+                        raw_text=slide_text,
+                        document_type="SLIDE",
+                        start_page=section.start_page,
+                        end_page=section.end_page,
                     )
-
-                    for sub_idx, sub_text in enumerate(sub_chunks):
-                        final_documents.append({
-                            "page_content": sub_text.strip(),
-                            "metadata": {
-                                "Chapter": topic,
-                                "Section": slide_title,
-                                "seq_id": global_seq_id,
-                                "document_type": "SLIDE",
-                                "start_page": section.start_page,
-                                "end_page": section.end_page,
-                                "sub_chunk_index": sub_idx,
-                                "total_sub_chunks": len(sub_chunks),
-                            },
-                        })
-                        global_seq_id += 1
 
         elif doc_type == DocumentType.BOOK:
             # BOOK: Deep Chapter > Section > Subsection slicing
@@ -524,7 +723,7 @@ class DocumentRouter:
                                 partitioned = partition_page_text_by_titles(p_num, p_subs)
                                 same_page_map.update(partitioned)
 
-                        for sub in subsections:
+                        for sub_idx_in_sec, sub in enumerate(subsections):
                             sub_title = sub.title
                             full_sec_path = f"{sec_name} > {sub_title}"
 
@@ -539,29 +738,21 @@ class DocumentRouter:
                             if full_sec_path not in toc[chap_name]:
                                 toc[chap_name].append(full_sec_path)
 
-                            # Context: [Pedagogical Context: {Chapter} > {Section} > {Subsection}]
-                            sub_chunks = sub_chunk_section(
-                                section_text=sub_text,
+                            emit_sub_chunks(
                                 chapter=chap_name,
-                                section=full_sec_path,
-                                max_words=1200,
+                                section_label=full_sec_path,
+                                raw_text=sub_text,
+                                document_type="BOOK",
+                                start_page=sub.start_page,
+                                end_page=sub.end_page,
+                                extra_meta={
+                                    "parent_section": sec_name,
+                                    "subsection_title": sub_title,
+                                    "subsection_index": sub_idx_in_sec,
+                                    "section_start_page": section.start_page,
+                                    "section_end_page": section.end_page,
+                                },
                             )
-
-                            for sub_idx, sub_chunk in enumerate(sub_chunks):
-                                final_documents.append({
-                                    "page_content": sub_chunk.strip(),
-                                    "metadata": {
-                                        "Chapter": chap_name,
-                                        "Section": full_sec_path,
-                                        "seq_id": global_seq_id,
-                                        "document_type": "BOOK",
-                                        "start_page": sub.start_page,
-                                        "end_page": sub.end_page,
-                                        "sub_chunk_index": sub_idx,
-                                        "total_sub_chunks": len(sub_chunks),
-                                    },
-                                })
-                                global_seq_id += 1
                     else:
                         sec_text = get_pages_text(section.start_page, section.end_page)
                         if not sec_text.strip():
@@ -570,28 +761,14 @@ class DocumentRouter:
                         if sec_name not in toc[chap_name]:
                             toc[chap_name].append(sec_name)
 
-                        sub_chunks = sub_chunk_section(
-                            section_text=sec_text,
+                        emit_sub_chunks(
                             chapter=chap_name,
-                            section=sec_name,
-                            max_words=1200,
+                            section_label=sec_name,
+                            raw_text=sec_text,
+                            document_type="BOOK",
+                            start_page=section.start_page,
+                            end_page=section.end_page,
                         )
-
-                        for sub_idx, sub_chunk in enumerate(sub_chunks):
-                            final_documents.append({
-                                "page_content": sub_chunk.strip(),
-                                "metadata": {
-                                    "Chapter": chap_name,
-                                    "Section": sec_name,
-                                    "seq_id": global_seq_id,
-                                    "document_type": "BOOK",
-                                    "start_page": section.start_page,
-                                    "end_page": section.end_page,
-                                    "sub_chunk_index": sub_idx,
-                                    "total_sub_chunks": len(sub_chunks),
-                                },
-                            })
-                            global_seq_id += 1
 
         else:
             # PAPER: [Pedagogical Context: {Paper Title} > {Section}]
@@ -623,28 +800,14 @@ class DocumentRouter:
                     if major_sec not in toc[paper_title]:
                         toc[paper_title].append(major_sec)
 
-                    sub_chunks = sub_chunk_section(
-                        section_text=sec_text,
+                    emit_sub_chunks(
                         chapter=paper_title,
-                        section=major_sec,
-                        max_words=1200,
+                        section_label=major_sec,
+                        raw_text=sec_text,
+                        document_type="PAPER",
+                        start_page=chapter.start_page,
+                        end_page=chapter.end_page,
                     )
-
-                    for sub_idx, sub_chunk in enumerate(sub_chunks):
-                        final_documents.append({
-                            "page_content": sub_chunk.strip(),
-                            "metadata": {
-                                "Chapter": paper_title,
-                                "Section": major_sec,
-                                "seq_id": global_seq_id,
-                                "document_type": "PAPER",
-                                "start_page": chapter.start_page,
-                                "end_page": chapter.end_page,
-                                "sub_chunk_index": sub_idx,
-                                "total_sub_chunks": len(sub_chunks),
-                            },
-                        })
-                        global_seq_id += 1
                 else:
                     if major_sec not in toc:
                         toc[major_sec] = []
@@ -674,7 +837,7 @@ class DocumentRouter:
                                 if len(sub_nodes) > 1 or any(sb.is_same_page for sb in sub_nodes):
                                     sub_page_map.update(partition_page_text_by_titles(p_num, sub_nodes))
 
-                            for sub in subsections:
+                            for sub_idx_in_sec, sub in enumerate(subsections):
                                 sub_name = sub.title
                                 full_sec = f"{sec_name} > {sub_name}"
 
@@ -689,28 +852,21 @@ class DocumentRouter:
                                 if full_sec not in toc[major_sec]:
                                     toc[major_sec].append(full_sec)
 
-                                sub_chunks = sub_chunk_section(
-                                    section_text=sub_text,
+                                emit_sub_chunks(
                                     chapter=paper_title,
-                                    section=f"{major_sec} > {full_sec}",
-                                    max_words=1200,
+                                    section_label=f"{major_sec} > {full_sec}",
+                                    raw_text=sub_text,
+                                    document_type="PAPER",
+                                    start_page=sub.start_page,
+                                    end_page=sub.end_page,
+                                    extra_meta={
+                                        "parent_section": f"{major_sec} > {sec_name}",
+                                        "subsection_title": sub_name,
+                                        "subsection_index": sub_idx_in_sec,
+                                        "section_start_page": section.start_page,
+                                        "section_end_page": section.end_page,
+                                    },
                                 )
-
-                                for sub_idx, sub_chunk in enumerate(sub_chunks):
-                                    final_documents.append({
-                                        "page_content": sub_chunk.strip(),
-                                        "metadata": {
-                                            "Chapter": paper_title,
-                                            "Section": f"{major_sec} > {full_sec}",
-                                            "seq_id": global_seq_id,
-                                            "document_type": "PAPER",
-                                            "start_page": sub.start_page,
-                                            "end_page": sub.end_page,
-                                            "sub_chunk_index": sub_idx,
-                                            "total_sub_chunks": len(sub_chunks),
-                                        },
-                                    })
-                                    global_seq_id += 1
                         else:
                             if sec_name in sec_page_map and sec_page_map[sec_name]:
                                 sec_text = sec_page_map[sec_name]
@@ -723,28 +879,14 @@ class DocumentRouter:
                             if sec_name not in toc[major_sec]:
                                 toc[major_sec].append(sec_name)
 
-                            sub_chunks = sub_chunk_section(
-                                section_text=sec_text,
+                            emit_sub_chunks(
                                 chapter=paper_title,
-                                section=f"{major_sec} > {sec_name}",
-                                max_words=1200,
+                                section_label=f"{major_sec} > {sec_name}",
+                                raw_text=sec_text,
+                                document_type="PAPER",
+                                start_page=section.start_page,
+                                end_page=section.end_page,
                             )
-
-                            for sub_idx, sub_chunk in enumerate(sub_chunks):
-                                final_documents.append({
-                                    "page_content": sub_chunk.strip(),
-                                    "metadata": {
-                                        "Chapter": paper_title,
-                                        "Section": f"{major_sec} > {sec_name}",
-                                        "seq_id": global_seq_id,
-                                        "document_type": "PAPER",
-                                        "start_page": section.start_page,
-                                        "end_page": section.end_page,
-                                        "sub_chunk_index": sub_idx,
-                                        "total_sub_chunks": len(sub_chunks),
-                                    },
-                                })
-                                global_seq_id += 1
 
         return final_documents, toc
 

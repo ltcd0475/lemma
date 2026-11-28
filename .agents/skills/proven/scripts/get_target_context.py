@@ -1,65 +1,48 @@
 #!/usr/bin/env python3
-"""Standalone script for Coding Agents: Extract surgical AST context for a target function as JSON."""
-
+"""Thin CLI wrapper -> `proven context`."""
 import argparse
 import json
 import sys
-import os
-
-_script_dir = os.path.dirname(os.path.abspath(__file__))
-_skill_root = os.path.abspath(os.path.join(_script_dir, ".."))
-_repo_root = os.path.abspath(os.path.join(_script_dir, "..", ".."))
-for p in (_skill_root, _repo_root):
-    if p not in sys.path:
-        sys.path.insert(0, p)
-
-from proven.core.agent_service import AgentService
-
-SCHEMA = {
-    "$schema": "https://json-schema.org/draft/2020-12/schema",
-    "title": "GetTargetContextOutput",
-    "description": "Output schema of get_target_context.py for function AST context",
-    "type": "object",
-    "properties": {
-        "target_id": {"type": "string", "description": "Target identifier"},
-        "file": {"type": "string", "description": "Source file path"},
-        "line_start": {"type": "integer", "description": "Starting line number"},
-        "line_end": {"type": "integer", "description": "Ending line number"},
-        "source_code": {"type": "string", "description": "Extracted source code of the function"},
-        "callers": {"type": "array", "items": {"type": "string"}},
-        "callees": {"type": "array", "items": {"type": "string"}},
-        "test_suite": {"type": "string", "description": "Suggested test framework and runner"}
-    },
-    "required": ["target_id", "file", "source_code"]
-}
+from _rust_bridge import run_proven
 
 
-def main():
-    parser = argparse.ArgumentParser(description="Extract surgical AST context for a target function or file")
-    parser.add_argument("--target", default=None, help="Target ID (e.g. FUNC:my_func)")
-    parser.add_argument("--file", default=None, help="Source file path if known")
-    parser.add_argument("--project", default=None, help="Project name")
-    parser.add_argument("--path", default=".", help="Repository path")
-    parser.add_argument("--cache-dir", default=None, help="Custom cache directory")
-    parser.add_argument("--schema", action="store_true", help="Print JSON Schema for output and exit")
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Extract scoped AST + GraphRAG context via Proven CLI")
+    parser.add_argument("--target", default=None)
+    parser.add_argument("--file", default=None)
+    parser.add_argument("--path", "--repo", dest="path", default=".")
+    parser.add_argument("--blind", action="store_true", help="Omit target source_code for spec-first test authoring")
+    parser.add_argument("--spec", default=None, help="Explicit external specification text or relative file path")
+    parser.add_argument("--json", action="store_true")
+    parser.add_argument("--schema", action="store_true")
     args = parser.parse_args()
 
     if args.schema:
-        print(json.dumps(SCHEMA, indent=2))
-        sys.exit(0)
+        print(
+            json.dumps(
+                {
+                    "tool": "get_target_context",
+                    "engine": "proven",
+                    "args": ["--target", "--file", "--path", "--blind", "--spec", "--json"],
+                },
+                indent=2,
+            )
+        )
+        return 0
 
-    if not args.target and not args.file:
-        parser.error("At least one of --target or --file is required unless --schema is specified")
-
-    try:
-        svc = AgentService(project=args.project, repo_path=args.path, cache_dir=args.cache_dir)
-        result = svc.get_context(target_id=args.target, source_file=args.file)
-        print(json.dumps(result, indent=2, ensure_ascii=False))
-    except Exception as e:
-        err = {"status": "error", "message": str(e)}
-        print(json.dumps(err, indent=2, ensure_ascii=False))
-        sys.exit(1)
+    cmd = ["context", "--path", args.path]
+    if args.target:
+        cmd.extend(["--target", args.target])
+    if args.file:
+        cmd.extend(["--file", args.file])
+    if args.blind:
+        cmd.append("--blind")
+    if args.spec:
+        cmd.extend(["--spec", args.spec])
+    if args.json:
+        cmd.append("--json")
+    return run_proven(cmd)
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

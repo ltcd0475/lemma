@@ -10,8 +10,12 @@ from application.contracts import (
     AnswerResult,
     CurriculumView,
     DocumentSummary,
+    GradingView,
+    KnowledgeGraphView,
     LearningProgress,
     QuestionRequest,
+    QuizView,
+    SourceBriefingView,
 )
 from application.events import ApplicationEvent, EventKind
 
@@ -43,6 +47,42 @@ def mock_facade():
         ApplicationEvent(kind=EventKind.CHUNK, content="Step 1 explanation"),
         ApplicationEvent(kind=EventKind.FINAL, message="Step complete"),
     ]
+    # Mock new workspace endpoints
+    facade.get_section_details.return_value = [
+        {
+            "section": "Định luật 2 Newton",
+            "parent_id": "p1",
+            "seq_id": 0,
+            "page_content": "F = m * a",
+            "main_entities": ["Force"],
+            "anchor_nodes": ["Force"],
+            "curriculum_steps": [],
+            "questions": ["Tại sao gia tốc tỉ lệ nghịch với khối lượng?"],
+            "learned_prerequisites": [],
+            "unlearned_prerequisites": ["Acceleration"],
+        }
+    ]
+    facade.get_graph.return_value = KnowledgeGraphView(
+        nodes=[{"id": "Force", "label": "Force", "learned": False}],
+        edges=[{"source": "Acceleration", "target": "Force", "label": "PREREQUISITE_OF"}],
+    )
+    facade.mark_concepts_learned.return_value = ["Acceleration"]
+    facade.generate_briefing.return_value = SourceBriefingView(
+        synopsis="Tóm tắt cơ học",
+        key_themes=["Lực", "Gia tốc"],
+        podcast_script="Xin chào",
+    )
+    facade.generate_quiz.return_value = QuizView(
+        questions=[{"question": "F = ?", "options": ["ma", "m/a", "a/m", "m+a"], "answer_idx": 0}]
+    )
+    facade.grade_quiz.return_value = GradingView(
+        score=1.0,
+        correct=1,
+        total=1,
+        weak_concepts=[],
+        remediation_instruction="No remediation required.",
+        feedback="Score: 1/1.",
+    )
     return facade
 
 
@@ -250,7 +290,9 @@ def test_chat_endpoint_validation_error(client, mock_facade):
 
 
 def test_ingest_oversized_file_rejected(client):
-    large_content = "A" * (11 * 1024 * 1024)  # 11MB
+    from api.routes.documents import MAX_INGEST_FILE_SIZE
+
+    large_content = "A" * (MAX_INGEST_FILE_SIZE + 1024)
     response = client.post("/api/ingest", json={"file_name": "large.md", "content": large_content})
     assert response.status_code == 413
     assert "exceeds maximum allowed size" in response.json()["detail"]
@@ -272,3 +314,165 @@ def test_delete_document_success(client, mock_facade):
 def test_delete_document_empty_name_error(client):
     response = client.delete("/api/documents/%20")
     assert response.status_code == 400
+
+
+def test_get_sections_graph_briefing_and_mark_learned(client, mock_facade):
+    sec_res = client.get("/api/documents/newton_laws.md/sections")
+    assert sec_res.status_code == 200
+    assert sec_res.json()["sections"][0]["section"] == "Định luật 2 Newton"
+
+    graph_res = client.get("/api/documents/newton_laws.md/graph")
+    assert graph_res.status_code == 200
+    assert graph_res.json()["nodes"][0]["id"] == "Force"
+
+    learn_res = client.post(
+        "/api/documents/newton_laws.md/concepts/learn",
+        json={"user_id": "guest_01", "concept_ids": ["Acceleration"]},
+    )
+    assert learn_res.status_code == 200
+    assert learn_res.json()["marked_concepts"] == ["Acceleration"]
+
+    brief_res = client.get("/api/documents/newton_laws.md/briefing")
+    assert brief_res.status_code == 200
+    assert brief_res.json()["synopsis"] == "Tóm tắt cơ học"
+
+
+def test_quiz_generate_and_grade_endpoints(client, mock_facade):
+    gen_res = client.post(
+        "/api/quiz/generate",
+        json={"user_id": "guest_01", "target_file": "newton_laws.md", "target_section": "Định luật 2 Newton"},
+    )
+    assert gen_res.status_code == 200
+    assert len(gen_res.json()["questions"]) == 1
+
+    grade_res = client.post(
+        "/api/quiz/grade",
+        json={"user_id": "guest_01", "quiz": gen_res.json()["questions"], "answers": {"0": 0}},
+    )
+    assert grade_res.status_code == 200
+    assert grade_res.json()["score"] == 1.0
+
+
+def test_websocket_prerequisite_check_and_dynamic_nudge(client, mock_facade):
+    mock_facade.inspect_prerequisites.return_value = {
+        "target_file": "gnn.md",
+        "target_section": "Message Passing",
+        "concepts": ["Message Passing"],
+        "learned_prerequisites": [],
+        "unlearned_prerequisites": ["Graph Laplacian"],
+    }
+    with client.websocket_connect("/api/ws/session/test_hitl_ws") as websocket:
+        websocket.receive_json()  # CONNECTED
+
+        # Dynamic PING_IDLE anchored on current section
+        websocket.send_json({
+            "type": "PING_IDLE",
+            "payload": {"idleSeconds": 20, "target_file": "newton_laws.md", "target_section": "Định luật 2 Newton"},
+        })
+        nudge = websocket.receive_json()
+        assert nudge["type"] == "PROACTIVE_NUDGE"
+        assert "Định luật 2 Newton" in nudge["payload"]["message"]
+
+        # STREAM_LESSON emits PREREQUISITE_CHECK when mode=auto & unlearned prerequisites exist
+        websocket.send_json({
+            "type": "STREAM_LESSON",
+            "payload": {"target_file": "gnn.md", "target_section": "Message Passing", "prerequisite_mode": "auto"},
+        })
+        check_msg = websocket.receive_json()
+        assert check_msg["type"] == "PREREQUISITE_CHECK"
+        assert check_msg["payload"]["unlearned_prerequisites"] == ["Graph Laplacian"]
+
+        # Sending prerequisite_mode=skip streams actual lesson events
+        websocket.send_json({
+            "type": "STREAM_LESSON",
+            "payload": {"target_file": "gnn.md", "target_section": "Message Passing", "prerequisite_mode": "skip"},
+        })
+        ev1 = websocket.receive_json()
+        ev2 = websocket.receive_json()
+        ev3 = websocket.receive_json()
+        assert [ev1["payload"]["kind"], ev2["payload"]["kind"], ev3["payload"]["kind"]] == ["status", "chunk", "final"]
+
+
+def test_session_get_and_delete_endpoints(client, mock_facade):
+    mock_facade.get_active_session.return_value = {
+        "session_id": "s_123",
+        "file": "newton_laws.md",
+        "section": "Định luật 2 Newton",
+        "status": "WAITING_SOCRATIC",
+        "current_step_idx": 1,
+        "total_steps": 2,
+        "paused_concept": "Force",
+        "pending_question": "Tại sao F tỉ lệ thuận với a?",
+        "restored_messages": [{"agent_name": "concept", "role": "Concept Expert", "content": "Part 1"}],
+    }
+    res = client.get(
+        "/api/documents/newton_laws.md/session",
+        params={"section": "Định luật 2 Newton", "user_id": "u1"},
+    )
+    assert res.status_code == 200
+    data = res.json()
+    assert data["active_session"]["session_id"] == "s_123"
+    assert data["active_session"]["paused_concept"] == "Force"
+
+    del_res = client.delete(
+        "/api/documents/newton_laws.md/session",
+        params={"section": "Định luật 2 Newton", "user_id": "u1"},
+    )
+    assert del_res.status_code == 200
+    assert del_res.json()["status"] == "success"
+    mock_facade.clear_active_session.assert_called_with(
+        user_id="u1",
+        file_name="newton_laws.md",
+        section_name="Định luật 2 Newton",
+    )
+
+
+def test_websocket_socratic_checkpoint_and_resume_lesson(client, mock_facade):
+    mock_facade.stream_lesson.return_value = [
+        ApplicationEvent(kind=EventKind.CHUNK, content="Part 1", agent_name="concept"),
+        ApplicationEvent(
+            kind=EventKind.SOCRATIC_CHECKPOINT,
+            content="Em hiểu bước 1 chưa?",
+            agent_name="concept",
+            payload={"session": {"current_step_idx": 1, "total_steps": 2, "paused_concept": "Force"}},
+        ),
+    ]
+    mock_facade.resume_lesson.return_value = [
+        ApplicationEvent(kind=EventKind.CHUNK, content="Part 2", agent_name="example"),
+        ApplicationEvent(kind=EventKind.FINAL, content="Complete lesson", agent_name="composer"),
+    ]
+
+    with client.websocket_connect("/api/ws/session/test_socratic_ws") as websocket:
+        websocket.receive_json()  # CONNECTED
+
+        websocket.send_json({
+            "type": "STREAM_LESSON",
+            "payload": {
+                "user_id": "u1",
+                "target_file": "newton_laws.md",
+                "target_section": "Định luật 2 Newton",
+                "prerequisite_mode": "skip",
+                "interactive": True,
+            },
+        })
+        ev1 = websocket.receive_json()
+        ev2 = websocket.receive_json()
+        assert ev1["payload"]["kind"] == "chunk"
+        assert ev2["payload"]["kind"] == "socratic_checkpoint"
+        assert ev2["payload"]["content"] == "Em hiểu bước 1 chưa?"
+
+        websocket.send_json({
+            "type": "RESUME_LESSON",
+            "payload": {
+                "user_id": "u1",
+                "target_file": "newton_laws.md",
+                "target_section": "Định luật 2 Newton",
+                "student_reply": "Lực làm vật biến đổi vận tốc theo gia tốc.",
+                "action": "answer",
+            },
+        })
+        rev1 = websocket.receive_json()
+        rev2 = websocket.receive_json()
+        assert rev1["payload"]["kind"] == "chunk"
+        assert rev2["payload"]["kind"] == "final"
+        assert rev2["payload"]["content"] == "Complete lesson"

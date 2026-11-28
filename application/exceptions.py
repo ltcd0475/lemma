@@ -1,9 +1,4 @@
-"""Application-level exceptions safe for presentation adapters.
-
-TODO:
-- Translate database/LLM exceptions into these types inside services.
-- Keep raw provider errors in logs; return safe messages to the UI.
-"""
+"""Application-level exceptions safe for presentation adapters."""
 
 
 class ApplicationError(Exception):

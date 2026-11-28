@@ -1,16 +1,9 @@
-"""Single application facade consumed by Streamlit, CLI, or a future local UI.
+"""Unified application facade for Your Learning."""
 
-TODO migration order:
-1. Construct this facade in ``core.container.Container``.
-2. Change one Streamlit feature at a time to call the facade.
-3. After all direct engine/database access is removed, delete obsolete UI logic.
-4. Keep this facade free from rendering, HTTP, WebSocket, and session-state concerns.
-"""
+from collections.abc import Callable, Iterable, Mapping
+import json
+from typing import Any
 
-from collections.abc import Iterable
-
-from application.assessment_service import AssessmentService
-from application.briefing_service import BriefingService
 from application.contracts import (
     AnswerResult,
     ChatTurnView,
@@ -25,61 +18,694 @@ from application.contracts import (
     QuestionRequest,
     QuizRequest,
     QuizView,
+    ResumeLessonRequest,
     SourceBriefingView,
 )
-from application.events import ApplicationEvent
+from application.events import ApplicationEvent, EventKind
+from application.exceptions import InvalidModeError, OperationFailedError, ValidationError
 from application.ingestion_service import IngestionService
-from application.learning_service import LearningService
-from application.library_service import LibraryService
-from application.qa_service import QAService
+from core.i18n import normalize_lang, tr
+from application.mappers import (
+    map_chat_history,
+    map_knowledge_graph,
+    map_learning_progress,
+    map_runtime_event,
+)
+from runtime.protocols import fallback_slice_markdown_beats, parse_json_list
 
 
 class LearningApplication:
-    """Groups framework-neutral use cases without implementing transport logic."""
+    """Groups framework-neutral use cases without pass-through indirection."""
+
+    ALLOWED_QA_MODES = {"AUTO_QA", "LOCAL_QA", "GLOBAL_QA"}
 
     def __init__(
         self,
         *,
         ingestion: IngestionService,
-        learning: LearningService,
-        qa: QAService,
-        assessment: AssessmentService,
-        library: LibraryService,
-        briefing: BriefingService,
+        runtime_engine: Any,
+        vector_store: Any,
+        graph_store: Any,
+        asset_store: Any = None,
     ):
         self.ingestion = ingestion
-        self.learning = learning
-        self.qa = qa
-        self.assessment = assessment
-        self.library = library
-        self.briefing = briefing
+        self.runtime_engine = runtime_engine
+        self.vector_store = vector_store
+        self.graph_store = graph_store
+        self.asset_store = asset_store
+
+    def get_user_language(self, user_id: str = "guest_01") -> str:
+        clean_uid = str(user_id or "guest_01").strip() or "guest_01"
+        if hasattr(self.graph_store, "get_user_language"):
+            try:
+                return normalize_lang(self.graph_store.get_user_language(clean_uid))
+            except Exception:
+                pass
+        return "vi"
+
+    def resolve_language(self, user_id: str, explicit_language: Any = "") -> str:
+        raw = str(explicit_language or "").strip()
+        if raw:
+            return normalize_lang(raw)
+        return self.get_user_language(user_id)
 
     def ask(self, request: QuestionRequest) -> AnswerResult:
-        return self.qa.ask(request)
+        mode = request.mode.strip().upper()
+        if mode not in self.ALLOWED_QA_MODES:
+            raise InvalidModeError(f"Unsupported QA mode: {request.mode}")
+        if not request.query.strip():
+            raise ValidationError("Question cannot be empty.")
+        if mode == "LOCAL_QA" and (not request.target_file.strip() or not request.target_section.strip()):
+            raise ValidationError("Local QA requires a target file and section.")
+
+        extra_kwargs: dict[str, Any] = {}
+        if request.annotated_image_b64:
+            extra_kwargs["annotated_image_b64"] = request.annotated_image_b64
+        if request.figure_id:
+            extra_kwargs["figure_id"] = request.figure_id
+        if request.widget_state:
+            extra_kwargs["widget_state"] = request.widget_state
+        if request.board_context:
+            extra_kwargs["board_context"] = request.board_context
+        if request.focused_element_id:
+            extra_kwargs["focused_element_id"] = request.focused_element_id
+        lang = self.resolve_language(request.user_id, getattr(request, "language", ""))
+        if lang != "vi":
+            extra_kwargs["language"] = lang
+
+        try:
+            raw = self.runtime_engine.process_action(
+                action_mode=mode,
+                query=request.query,
+                target_file=request.target_file,
+                target_section=request.target_section,
+                user_id=request.user_id,
+                **extra_kwargs,
+            )
+        except Exception as exc:
+            raise OperationFailedError("The question could not be answered.") from exc
+
+        if isinstance(raw, AnswerResult):
+            return raw
+        if isinstance(raw, dict):
+            content = str(raw.get("content", raw.get("answer", "")))
+            metadata = {key: value for key, value in raw.items() if key not in {"content", "answer"}}
+            return AnswerResult(content=content, metadata=metadata)
+        return AnswerResult(content=str(raw))
+
+    def stream_ask(self, request: QuestionRequest, cancel_event: Any = None) -> Iterable[ApplicationEvent]:
+        mode = request.mode.strip().upper()
+        if mode not in self.ALLOWED_QA_MODES:
+            raise InvalidModeError(f"Unsupported QA mode: {request.mode}")
+        if not request.query.strip():
+            raise ValidationError("Question cannot be empty.")
+        if mode == "LOCAL_QA" and (not request.target_file.strip() or not request.target_section.strip()):
+            raise ValidationError("Local QA requires a target file and section.")
+
+        if not hasattr(self.runtime_engine, "stream_qa_action"):
+            res = self.ask(request)
+            if res.content:
+                yield ApplicationEvent(kind=EventKind.TOKEN_DELTA, content=res.content, agent_name="professor")
+            yield ApplicationEvent(kind=EventKind.FINAL, content=res.content, agent_name="professor", payload=res.metadata)
+            return
+
+        lang = self.resolve_language(request.user_id, getattr(request, "language", ""))
+        stream_kwargs: dict[str, Any] = {}
+        if lang != "vi":
+            stream_kwargs["language"] = lang
+
+        yield from self._iter_runtime_events(
+            lambda: self.runtime_engine.stream_qa_action(
+                action_mode=mode,
+                query=request.query,
+                target_file=request.target_file,
+                target_section=request.target_section,
+                user_id=request.user_id,
+                annotated_image_b64=request.annotated_image_b64,
+                figure_id=request.figure_id,
+                widget_state=request.widget_state,
+                board_context=request.board_context,
+                focused_element_id=request.focused_element_id,
+                cancel_event=cancel_event,
+                **stream_kwargs,
+            ),
+            "The question stream could not be completed.",
+        )
 
     def ingest(self, request: IngestDocumentRequest) -> Iterable[ApplicationEvent]:
         return self.ingestion.ingest(request)
 
+    def ingest_fast_start(self, request: IngestDocumentRequest) -> dict[str, Any]:
+        if not request.file_name or not request.file_name.strip():
+            raise ValidationError("Document file_name is required.")
+        if not request.content or not request.content.strip():
+            raise ValidationError("Document content cannot be empty.")
+        return self.ingestion.ingest_fast_start(request)
+
+    def get_ingestion_status(self, file_name: str) -> dict[str, Any]:
+        self._require_file_name(file_name)
+        return self.ingestion.get_ingestion_status(file_name)
+
+    def prioritize_section(
+        self,
+        file_name: str,
+        section_name: str,
+        wait_seconds: float = 0.0,
+    ) -> dict[str, Any]:
+        self._require_file_name(file_name)
+        if not section_name.strip():
+            raise ValidationError("Section name is required.")
+        return self.ingestion.prioritize_section(file_name, section_name, wait_seconds=wait_seconds)
+
+    def _iter_runtime_events(
+        self,
+        stream_factory: Callable[[], Iterable[Any]],
+        error_message: str,
+    ) -> Iterable[ApplicationEvent]:
+        try:
+            for raw in stream_factory():
+                if isinstance(raw, ApplicationEvent):
+                    yield raw
+                elif isinstance(raw, Mapping):
+                    yield map_runtime_event(raw)
+                else:
+                    yield ApplicationEvent(kind=EventKind.CHUNK, content=str(raw))
+        except Exception as exc:
+            yield ApplicationEvent(
+                kind=EventKind.ERROR,
+                message=error_message,
+                payload={"exception_type": type(exc).__name__},
+            )
+
     def stream_lesson(self, request: LessonRequest) -> Iterable[ApplicationEvent]:
-        return self.learning.stream_lesson(request)
+        if not request.target_file.strip() or not request.target_section.strip():
+            raise ValidationError("Lesson delivery requires a target file and section.")
+        if not request.step_data:
+            raise ValidationError("Lesson step data is required.")
+
+        extra_lesson_kwargs: dict[str, Any] = {}
+        if request.cancel_event is not None:
+            extra_lesson_kwargs["cancel_event"] = request.cancel_event
+        lang = self.resolve_language(request.user_id, getattr(request, "language", ""))
+        if lang != "vi":
+            extra_lesson_kwargs["language"] = lang
+
+        return self._iter_runtime_events(
+            lambda: self.runtime_engine.process_action(
+                action_mode="LEARNING",
+                target_file=request.target_file,
+                target_section=request.target_section,
+                step_data=request.step_data,
+                user_id=request.user_id,
+                **extra_lesson_kwargs,
+            ),
+            "The lesson could not be completed.",
+        )
+
+    def resume_lesson(self, request: ResumeLessonRequest) -> Iterable[ApplicationEvent]:
+        if not request.target_file.strip() or not request.target_section.strip():
+            raise ValidationError("Resuming a lesson requires a target file and section.")
+        action = (request.action or "answer").strip().lower()
+        if action not in {"answer", "continue"}:
+            raise ValidationError(f"Unsupported resume action: {request.action}")
+
+        resume_kwargs: dict[str, Any] = {}
+        if request.selected_box is not None:
+            resume_kwargs["selected_box"] = request.selected_box
+        if request.board_answer:
+            resume_kwargs["board_answer"] = request.board_answer
+        if request.cancel_event is not None:
+            resume_kwargs["cancel_event"] = request.cancel_event
+        lang = self.resolve_language(request.user_id, getattr(request, "language", ""))
+        if lang != "vi":
+            resume_kwargs["language"] = lang
+
+        return self._iter_runtime_events(
+            lambda: self.runtime_engine.resume_lesson(
+                user_id=request.user_id,
+                target_file=request.target_file,
+                target_section=request.target_section,
+                student_reply=request.student_reply,
+                action=action,
+                **resume_kwargs,
+            ),
+            "The paused lesson could not be resumed.",
+        )
+
+    def pop_lesson_frame(
+        self,
+        user_id: str,
+        file_name: str,
+        section_name: str,
+        *,
+        resume_after_pop: bool = False,
+        language: str = "",
+        cancel_event: Any = None,
+    ) -> Iterable[ApplicationEvent]:
+        self._require_file_name(file_name)
+        if not section_name.strip():
+            raise ValidationError("Section name is required.")
+
+        lang = self.resolve_language(user_id, language)
+        pop_kwargs: dict[str, Any] = {
+            "user_id": user_id,
+            "target_file": file_name,
+            "target_section": section_name,
+            "resume_after_pop": resume_after_pop,
+            "cancel_event": cancel_event,
+        }
+        if lang != "vi":
+            pop_kwargs["language"] = lang
+
+        return self._iter_runtime_events(
+            lambda: self.runtime_engine.pop_side_frame(**pop_kwargs),
+            "Could not return from the clarification branch.",
+        )
+
+    def trigger_checkpoint_struggle(
+        self,
+        user_id: str,
+        file_name: str,
+        section_name: str,
+        language: str = "",
+    ) -> Iterable[ApplicationEvent]:
+        self._require_file_name(file_name)
+        if not section_name.strip():
+            raise ValidationError("Section name is required.")
+        rt = getattr(self.runtime_engine, "multi_agent_runtime", None)
+        if rt is None or not hasattr(rt, "trigger_checkpoint_struggle"):
+            return []
+        lang = self.resolve_language(user_id, language)
+        kw: dict[str, Any] = {"user_id": user_id, "target_file": file_name, "target_section": section_name}
+        if lang != "vi":
+            kw["language"] = lang
+        return self._iter_runtime_events(
+            lambda: rt.trigger_checkpoint_struggle(**kw),
+            "Could not trigger checkpoint scaffolding.",
+        )
+
+    def observe_scratchpad(
+        self,
+        *,
+        user_id: str,
+        target_file: str,
+        target_section: str,
+        sheet_id: str,
+        items: list[dict[str, Any]] | None = None,
+        annotated_image_b64: str = "",
+        board_context: dict[str, Any] | None = None,
+        language: str = "",
+    ) -> dict[str, Any]:
+        if not hasattr(self.runtime_engine, "observe_student_scratchpad"):
+            return {"board_actions": [], "has_error": False, "summary_hint": ""}
+        lang = self.resolve_language(user_id, language)
+        kw: dict[str, Any] = {
+            "user_id": user_id,
+            "target_file": target_file,
+            "target_section": target_section,
+            "sheet_id": sheet_id,
+            "items": items,
+            "annotated_image_b64": annotated_image_b64,
+            "board_context": board_context,
+        }
+        if lang != "vi":
+            kw["language"] = lang
+        return self.runtime_engine.observe_student_scratchpad(**kw)
+
+    def evaluate_simulation_settled(
+        self,
+        *,
+        user_id: str,
+        target_file: str,
+        target_section: str,
+        widget_id: str,
+        values: dict[str, Any],
+        sim_meta: dict[str, Any] | None = None,
+        sim_card_id: str = "",
+        board_context: dict[str, Any] | None = None,
+        language: str = "",
+    ) -> dict[str, Any] | None:
+        if not hasattr(self.runtime_engine, "evaluate_simulation_critical_point"):
+            return None
+        lang = self.resolve_language(user_id, language)
+        kw: dict[str, Any] = {
+            "user_id": user_id,
+            "target_file": target_file,
+            "target_section": target_section,
+            "widget_id": widget_id,
+            "values": values,
+            "sim_meta": sim_meta,
+            "sim_card_id": sim_card_id,
+            "board_context": board_context,
+        }
+        if lang != "vi":
+            kw["language"] = lang
+        return self.runtime_engine.evaluate_simulation_critical_point(**kw)
+
+    def trigger_sleep_consolidation(
+        self,
+        user_id: str,
+        file_name: str,
+        section_name: str = "",
+        reason: str = "idle",
+    ) -> None:
+        consolidator = getattr(self, "sleep_consolidator", None)
+        if consolidator is None:
+            rt = getattr(self.runtime_engine, "multi_agent_runtime", None)
+            consolidator = getattr(rt, "sleep_consolidator", None)
+        if consolidator is not None and file_name:
+            consolidator.schedule(
+                user_id=user_id,
+                target_file=file_name,
+                current_section=section_name,
+                reason=reason,
+            )
+
+    def get_active_session(self, user_id: str, file_name: str, section_name: str) -> dict[str, Any] | None:
+        self._require_file_name(file_name)
+        if not section_name.strip():
+            raise ValidationError("Section name is required.")
+
+        raw: Any = None
+        if hasattr(self.runtime_engine, "get_active_session"):
+            raw = self.runtime_engine.get_active_session(user_id, file_name, section_name)
+        if not isinstance(raw, dict) and hasattr(self.graph_store, "get_lesson_session"):
+            raw = self.graph_store.get_lesson_session(user_id, file_name, section_name)
+        if not isinstance(raw, dict):
+            return None
+
+        excluded = {"supervisor", "planner", "critic", "composer", "memory", "graph"}
+        restored_messages: list[dict[str, str]] = []
+        restored_board_state: Any = raw.get("board_state")
+        if restored_board_state is None and raw.get("board_state_json"):
+            try:
+                restored_board_state = json.loads(str(raw["board_state_json"]))
+            except Exception:
+                restored_board_state = None
+
+        restored_call_stack: list[dict[str, Any]] = (
+            list(raw.get("call_stack")) if isinstance(raw.get("call_stack"), list) else []
+        )
+        if not restored_call_stack and raw.get("call_stack_json"):
+            try:
+                parsed_cs = json.loads(str(raw["call_stack_json"]))
+                if isinstance(parsed_cs, list):
+                    restored_call_stack = [f for f in parsed_cs if isinstance(f, dict)]
+            except Exception:
+                restored_call_stack = []
+
+        restored_active_frame: dict[str, Any] | None = (
+            raw.get("active_frame") if isinstance(raw.get("active_frame"), dict) else None
+        )
+        if restored_active_frame is None and raw.get("active_frame_json"):
+            try:
+                parsed_af = json.loads(str(raw["active_frame_json"]))
+                if isinstance(parsed_af, dict):
+                    restored_active_frame = parsed_af
+            except Exception:
+                restored_active_frame = None
+
+        bb_raw = raw.get("blackboard_json")
+        if isinstance(bb_raw, str) and bb_raw.strip():
+            try:
+                bb_data = json.loads(bb_raw)
+                if not isinstance(restored_board_state, dict):
+                    art_board = (bb_data.get("artifacts") or {}).get("board_state")
+                    if isinstance(art_board, dict):
+                        restored_board_state = art_board
+                if not restored_call_stack and isinstance(bb_data.get("call_stack"), list):
+                    restored_call_stack = [
+                        {k: v for k, v in f.items() if k != "messages"}
+                        for f in bb_data["call_stack"]
+                        if isinstance(f, dict) and f.get("status", "active") == "active"
+                    ]
+                for msg in bb_data.get("agent_messages", []) or []:
+                    if not isinstance(msg, dict):
+                        continue
+                    agent = str(msg.get("agent_name", "")).strip()
+                    content = str(msg.get("content", "")).strip()
+                    meta = msg.get("metadata") or {}
+                    if (
+                        agent
+                        and agent not in excluded
+                        and content
+                        and meta.get("success") is not False
+                        and not meta.get("error")
+                    ):
+                        restored_messages.append({
+                            "agent_name": agent,
+                            "role": str(msg.get("role", "")),
+                            "content": content,
+                        })
+            except Exception:
+                restored_messages = []
+
+        if restored_active_frame is None and restored_call_stack:
+            restored_active_frame = restored_call_stack[-1]
+
+        target_box = raw.get("target_box")
+        if target_box is None and raw.get("target_box_json"):
+            try:
+                parsed_tb = json.loads(str(raw["target_box_json"]))
+                target_box = parsed_tb if isinstance(parsed_tb, list) else None
+            except Exception:
+                target_box = None
+
+        pending_blank = raw.get("pending_blank")
+        if pending_blank is None and raw.get("pending_blank_json"):
+            try:
+                parsed_pb = json.loads(str(raw["pending_blank_json"]))
+                pending_blank = parsed_pb if isinstance(parsed_pb, dict) else None
+            except Exception:
+                pending_blank = None
+
+        depth_mode = str(raw.get("depth_mode") or "").strip().lower()
+        if not depth_mode and raw.get("step_data_json"):
+            try:
+                sd_obj = json.loads(str(raw["step_data_json"]))
+                if isinstance(sd_obj, dict):
+                    depth_mode = str(sd_obj.get("depth_mode") or "").strip().lower()
+            except Exception:
+                depth_mode = ""
+
+        return {
+            "session_id": str(raw.get("session_id", "")),
+            "file": str(raw.get("file", file_name)),
+            "section": str(raw.get("section", section_name)),
+            "status": str(raw.get("status", "WAITING_SOCRATIC")),
+            "depth_mode": "express" if depth_mode == "express" else "deep",
+            "current_step_idx": int(raw.get("current_step_idx", 1) or 1),
+            "total_steps": int(raw.get("total_steps", 1) or 1),
+            "paused_agent": str(raw.get("paused_agent", "")),
+            "next_agent": str(raw.get("next_agent", "")),
+            "paused_concept": str(raw.get("paused_concept", "")),
+            "pending_question": str(raw.get("pending_question", "")),
+            "target_figure_id": str(raw.get("target_figure_id", "")),
+            "target_hotspot_label": str(raw.get("target_hotspot_label", "")),
+            "target_box": target_box,
+            "board_state": restored_board_state if isinstance(restored_board_state, dict) else None,
+            "pending_blank": pending_blank if isinstance(pending_blank, dict) else None,
+            "call_stack": restored_call_stack,
+            "active_frame": restored_active_frame,
+            "restored_messages": restored_messages,
+        }
+
+    def list_course_stack_state(self, user_id: str, file_name: str) -> dict[str, list[dict[str, Any]]]:
+        """Return completed section handovers and parked/active section sessions for the Course Call-Stack."""
+        self._require_file_name(file_name)
+        clean_uid = user_id.strip() or "guest_01"
+        handovers: list[dict[str, Any]] = []
+        if hasattr(self.graph_store, "list_section_handovers"):
+            try:
+                raw_h = self.graph_store.list_section_handovers(clean_uid, file_name)
+                if isinstance(raw_h, list):
+                    handovers = [dict(h) for h in raw_h if isinstance(h, dict)]
+            except Exception:
+                handovers = []
+
+        parked_sessions: list[dict[str, Any]] = []
+        if hasattr(self.graph_store, "list_lesson_sessions"):
+            try:
+                raw_s = self.graph_store.list_lesson_sessions(clean_uid, file_name)
+                if isinstance(raw_s, list):
+                    for s in raw_s:
+                        if not isinstance(s, dict) or not s.get("section"):
+                            continue
+                        s_depth = str(s.get("depth_mode") or "").strip().lower()
+                        if not s_depth and s.get("step_data_json"):
+                            try:
+                                parsed_sd = json.loads(str(s["step_data_json"]))
+                                if isinstance(parsed_sd, dict):
+                                    s_depth = str(parsed_sd.get("depth_mode") or "").strip().lower()
+                            except Exception:
+                                s_depth = ""
+                        parked_sessions.append({
+                            "section": str(s.get("section") or ""),
+                            "status": str(s.get("status") or "WAITING_SOCRATIC"),
+                            "current_step_idx": int(s.get("current_step_idx", 1) or 1),
+                            "total_steps": int(s.get("total_steps", 2) or 2),
+                            "paused_concept": str(s.get("paused_concept") or ""),
+                            "pending_question": str(s.get("pending_question") or ""),
+                            "depth_mode": "express" if s_depth == "express" else "deep",
+                        })
+            except Exception:
+                parked_sessions = []
+
+        return {"handovers": handovers, "parked_sessions": parked_sessions}
+
+    def clear_active_session(self, user_id: str, file_name: str, section_name: str) -> None:
+        self._require_file_name(file_name)
+        if not section_name.strip():
+            raise ValidationError("Section name is required.")
+        if hasattr(self.runtime_engine, "clear_active_session"):
+            self.runtime_engine.clear_active_session(user_id, file_name, section_name)
+        if hasattr(self.graph_store, "clear_lesson_session"):
+            self.graph_store.clear_lesson_session(user_id, file_name, section_name)
 
     def generate_quiz(self, request: QuizRequest) -> QuizView:
-        return self.assessment.generate_quiz(request)
+        if not request.target_file.strip() or not request.target_section.strip():
+            raise ValidationError("Quiz generation requires a target file and section.")
+        lang = self.resolve_language(request.user_id, getattr(request, "language", ""))
+        try:
+            if lang != "vi":
+                try:
+                    questions, error = self.runtime_engine.get_lesson_quiz(
+                        request.target_file,
+                        request.target_section,
+                        user_id=request.user_id,
+                        language=lang,
+                    )
+                    return QuizView(questions=list(questions or []), error=error)
+                except TypeError:
+                    pass
+            try:
+                questions, error = self.runtime_engine.get_lesson_quiz(
+                    request.target_file,
+                    request.target_section,
+                    user_id=request.user_id,
+                )
+            except TypeError:
+                questions, error = self.runtime_engine.get_lesson_quiz(
+                    request.target_file,
+                    request.target_section,
+                )
+        except Exception as exc:
+            raise OperationFailedError("The quiz could not be generated.") from exc
+        return QuizView(questions=list(questions or []), error=error)
 
     def grade_quiz(self, request: GradeQuizRequest) -> GradingView:
-        return self.assessment.grade_quiz(request)
+        if not request.quiz:
+            raise ValidationError("A quiz is required for grading.")
+        lang = self.resolve_language(request.user_id, getattr(request, "language", ""))
+        try:
+            if lang != "vi":
+                try:
+                    raw = self.runtime_engine.grade_lesson_quiz(
+                        request.quiz,
+                        request.answers,
+                        user_id=request.user_id,
+                        language=lang,
+                    )
+                except TypeError:
+                    raw = self.runtime_engine.grade_lesson_quiz(request.quiz, request.answers, user_id=request.user_id)
+            else:
+                raw = self.runtime_engine.grade_lesson_quiz(request.quiz, request.answers, user_id=request.user_id)
+        except Exception as exc:
+            raise OperationFailedError("The quiz could not be graded.") from exc
+        result = raw.get("grading_result", raw) if isinstance(raw, dict) else {}
+        remediation = raw.get("remediation_plan", {}) if isinstance(raw, dict) else {}
 
-    def generate_briefing(self, file_name: str) -> SourceBriefingView:
-        return self.briefing.generate(file_name)
+        details = list(result.get("details", []) or [])
+        concept_failures: dict[str, str] = {}
+        concept_passes: set[str] = set()
+        for idx, q in enumerate(request.quiz):
+            concept = str(q.get("concept_id") or q.get("concept") or "").strip()
+            if not concept:
+                continue
+            submitted = request.answers.get(str(idx), request.answers.get(idx))
+            is_correct: bool | None = None
+            if idx < len(details) and isinstance(details[idx], dict) and "is_correct" in details[idx]:
+                is_correct = bool(details[idx]["is_correct"])
+            elif submitted is not None and "answer_idx" in q:
+                is_correct = int(submitted) == int(q["answer_idx"])
+            if is_correct is False:
+                concept_failures.setdefault(
+                    concept,
+                    tr(
+                        lang,
+                        f"Cần củng cố từ bài kiểm tra: {str(q.get('question') or '')[:120]}",
+                        f"Needs reinforcement from quiz: {str(q.get('question') or '')[:120]}",
+                    ),
+                )
+            elif is_correct is True:
+                concept_passes.add(concept)
+
+        for wc in result.get("weak_concepts", []) or []:
+            clean_wc = str(wc or "").strip()
+            if clean_wc and not clean_wc.startswith("Question "):
+                concept_failures.setdefault(
+                    clean_wc,
+                    tr(lang, "Chưa nắm vững trong bài kiểm tra chẩn đoán.", "Needs review from diagnostic quiz."),
+                )
+
+        for concept, detail in concept_failures.items():
+            try:
+                if hasattr(self.graph_store, "mark_concept_misconception"):
+                    self.graph_store.mark_concept_misconception(concept, detail, user_id=request.user_id)
+                elif hasattr(self.graph_store, "record_fsrs_review"):
+                    self.graph_store.record_fsrs_review(request.user_id, concept, rating=1)
+            except Exception:
+                pass
+
+        if hasattr(self.graph_store, "record_fsrs_review"):
+            for concept in sorted(concept_passes - set(concept_failures.keys())):
+                try:
+                    self.graph_store.record_fsrs_review(request.user_id, concept, rating=3)
+                except Exception:
+                    pass
+
+        return GradingView(
+            score=float(result.get("score", 0.0) or 0.0),
+            correct=int(result.get("correct_count", 0) or 0),
+            total=int(result.get("total_count", len(request.quiz)) or 0),
+            details=details,
+            weak_concepts=list(result.get("weak_concepts", []) or []),
+            remediation_instruction=str(remediation.get("instruction", "")),
+            feedback=str(result.get("feedback", "")),
+        )
+
+    def generate_briefing(self, file_name: str, language: str = "vi") -> SourceBriefingView:
+        self._require_file_name(file_name)
+        lang = normalize_lang(language)
+        try:
+            if lang != "vi":
+                try:
+                    raw, error = self.runtime_engine.get_source_briefing(file_name, language=lang)
+                except TypeError:
+                    raw, error = self.runtime_engine.get_source_briefing(file_name)
+            else:
+                raw, error = self.runtime_engine.get_source_briefing(file_name)
+        except Exception as exc:
+            raise OperationFailedError("The source briefing could not be generated.") from exc
+        raw = raw or {}
+        return SourceBriefingView(
+            synopsis=str(raw.get("synopsis", "")),
+            key_themes=list(raw.get("key_themes", []) or []),
+            podcast_script=str(raw.get("podcast_script", "")),
+            error=error,
+        )
 
     def list_documents(self) -> list[DocumentSummary]:
-        return self.library.list_documents()
+        return [DocumentSummary(file_name=name) for name in self.vector_store.list_sources()]
 
     def get_curriculum(self, file_name: str) -> CurriculumView:
-        return self.library.get_curriculum(file_name)
+        self._require_file_name(file_name)
+        toc = self.graph_store.get_table_of_contents(file_name) or {}
+        return CurriculumView(file_name=file_name, table_of_contents=toc)
 
     def get_progress(self, user_id: str, file_name: str) -> LearningProgress:
-        return self.library.get_progress(user_id, file_name)
+        self._require_file_name(file_name)
+        return map_learning_progress(self.graph_store.get_file_learning_progress(user_id, file_name))
 
     def get_graph(
         self,
@@ -87,7 +713,13 @@ class LearningApplication:
         file_name: str,
         chapter_name: str | None = None,
     ) -> KnowledgeGraphView:
-        return self.library.get_graph(user_id, file_name, chapter_name)
+        self._require_file_name(file_name)
+        raw = (
+            self.graph_store.get_chapter_visual_graph(user_id, file_name, chapter_name)
+            if chapter_name
+            else self.graph_store.get_global_visual_graph(user_id, file_name)
+        )
+        return map_knowledge_graph(raw)
 
     def get_section_history(
         self,
@@ -96,16 +728,396 @@ class LearningApplication:
         section_name: str,
         limit: int = 50,
     ) -> list[ChatTurnView]:
-        return self.library.get_section_history(user_id, file_name, section_name, limit=limit)
+        self._require_file_name(file_name)
+        if not section_name.strip():
+            raise ValidationError("Section name is required.")
+        return map_chat_history(
+            self.graph_store.get_history_by_section(user_id, file_name, section_name, limit=limit)
+        )
+
+    def get_chat_history(
+        self,
+        user_id: str = "guest_01",
+        file_name: str = "",
+        section_name: str = "",
+        limit: int = 50,
+    ) -> list[ChatTurnView]:
+        if not user_id or not user_id.strip():
+            raise ValidationError("User ID is required.")
+        safe_limit = max(1, min(int(limit or 50), 200))
+        clean_user = user_id.strip()
+        clean_file = file_name.strip()
+        clean_sec = section_name.strip()
+
+        if hasattr(self.graph_store, "get_chat_history"):
+            raw = self.graph_store.get_chat_history(
+                user_id=clean_user,
+                target_file=clean_file,
+                target_section=clean_sec,
+                limit=safe_limit,
+            )
+            return map_chat_history(raw)
+        if clean_file and clean_sec and hasattr(self.graph_store, "get_history_by_section"):
+            return map_chat_history(
+                self.graph_store.get_history_by_section(clean_user, clean_file, clean_sec, limit=safe_limit)
+            )
+        if hasattr(self.graph_store, "get_raw_chat_turns_by_user"):
+            raw_turns = list(self.graph_store.get_raw_chat_turns_by_user(clean_user) or [])
+            return map_chat_history(raw_turns[-safe_limit:])
+        return []
 
     def get_section_questions(self, parent_id: str) -> list[str]:
-        return self.library.get_section_questions(parent_id)
+        if not parent_id.strip():
+            raise ValidationError("Parent section ID is required.")
+        return self.vector_store.get_section_questions(parent_id)
 
     def mark_concept_learned(self, user_id: str, concept_id: str) -> None:
-        self.library.mark_concept_learned(user_id, concept_id)
+        if not concept_id.strip():
+            raise ValidationError("Concept ID is required.")
+        self.graph_store.mark_concept_as_learned(concept_id, user_id)
+
+    def mark_concepts_learned(self, user_id: str, concept_ids: list[str]) -> list[str]:
+        if not user_id.strip():
+            raise ValidationError("User ID is required.")
+        cleaned = [str(cid).strip() for cid in concept_ids if str(cid).strip()]
+        if not cleaned:
+            raise ValidationError("At least one concept ID is required.")
+        for cid in cleaned:
+            self.graph_store.mark_concept_as_learned(cid, user_id)
+        return cleaned
+
+    def inspect_prerequisites(self, user_id: str, file_name: str, section_name: str) -> dict[str, Any]:
+        self._require_file_name(file_name)
+        if not section_name.strip():
+            raise ValidationError("Section name is required.")
+        return self.runtime_engine.inspect_section_prerequisites(user_id, file_name, section_name)
+
+    def get_section_details(
+        self,
+        user_id: str,
+        file_name: str,
+        section_name: str = "",
+    ) -> list[dict[str, Any]]:
+        self._require_file_name(file_name)
+        records = self.vector_store.get_section_exact(file_name, section_name) or []
+        section_records = [
+            rec for rec in records
+            if (rec.get("metadata") or {}).get("type", "section_anchor") != "curriculum_group"
+        ]
+        section_records.sort(key=lambda r: (r.get("metadata") or {}).get("seq_id", 0))
+
+        all_concepts: list[str] = []
+        for rec in section_records:
+            meta = rec.get("metadata") or {}
+            ents = self._split_csv_or_list(meta.get("main_entities"))
+            ancs = self._split_csv_or_list(meta.get("anchor_nodes"))
+            all_concepts.extend(ents or ancs)
+
+        batch_prereqs: dict[str, dict[str, list[str]]] | None = None
+        if all_concepts and hasattr(self.graph_store, "get_batch_prerequisites"):
+            try:
+                batch_prereqs = self.graph_store.get_batch_prerequisites(all_concepts, user_id=user_id)
+            except Exception:
+                batch_prereqs = None
+
+        ordered_toc_sections: list[str] = []
+        if hasattr(self.graph_store, "get_table_of_contents"):
+            try:
+                toc_map = self.graph_store.get_table_of_contents(file_name) or {}
+                if isinstance(toc_map, dict):
+                    for chap_secs in toc_map.values():
+                        if isinstance(chap_secs, list):
+                            for cs in chap_secs:
+                                clean_cs = str(cs or "").strip()
+                                if clean_cs and clean_cs not in ordered_toc_sections:
+                                    ordered_toc_sections.append(clean_cs)
+            except Exception:
+                ordered_toc_sections = []
+
+        stack_state = self.list_course_stack_state(user_id=user_id, file_name=file_name)
+        handovers_by_sec = {
+            str(h.get("from_section") or ""): h
+            for h in stack_state["handovers"]
+            if h.get("from_section")
+        }
+        parked_by_sec = {
+            str(s.get("section") or ""): s
+            for s in stack_state["parked_sessions"]
+            if s.get("section")
+        }
+
+        details: list[dict[str, Any]] = []
+        for idx, rec in enumerate(section_records):
+            meta = rec.get("metadata") or {}
+            sec_title = str(meta.get("section", section_name or "")).strip()
+            parent_id = str(meta.get("parent_id", "")).strip()
+
+            main_entities = self._split_csv_or_list(meta.get("main_entities"))
+            anchor_nodes = self._split_csv_or_list(meta.get("anchor_nodes"))
+
+            curriculum_steps = []
+            if sec_title and hasattr(self.vector_store, "get_curriculum_groups"):
+                try:
+                    curriculum_steps = self.vector_store.get_curriculum_groups(file_name, sec_title)
+                except Exception:
+                    curriculum_steps = []
+
+            questions: list[str] = []
+            if parent_id and hasattr(self.vector_store, "get_section_questions"):
+                try:
+                    questions = self.vector_store.get_section_questions(parent_id)
+                except Exception:
+                    questions = []
+
+            learned_prereqs: list[str] = []
+            unlearned_prereqs: list[str] = []
+            for concept in (main_entities or anchor_nodes):
+                if batch_prereqs is not None:
+                    entry = batch_prereqs.get(concept) or {}
+                    learned_prereqs.extend(entry.get("learned") or [])
+                    unlearned_prereqs.extend(entry.get("unlearned") or [])
+                else:
+                    try:
+                        learned_prereqs.extend(self.graph_store.get_learned_prerequisites(concept, user_id=user_id))
+                        unlearned_prereqs.extend(self.graph_store.get_unlearned_prerequisites(concept, user_id=user_id))
+                    except Exception:
+                        pass
+
+            next_section = ""
+            if sec_title and sec_title in ordered_toc_sections:
+                toc_pos = ordered_toc_sections.index(sec_title)
+                if toc_pos + 1 < len(ordered_toc_sections):
+                    next_section = ordered_toc_sections[toc_pos + 1]
+            if not next_section and idx + 1 < len(section_records):
+                next_section = str((section_records[idx + 1].get("metadata") or {}).get("section") or "").strip()
+
+            bridge_note: dict[str, Any] | None = None
+            if next_section and hasattr(self.graph_store, "get_anticipatory_bridge"):
+                try:
+                    raw_bridge = self.graph_store.get_anticipatory_bridge(user_id, file_name, next_section)
+                    if isinstance(raw_bridge, dict) and raw_bridge.get("bridge_note"):
+                        bridge_note = raw_bridge
+                except Exception:
+                    bridge_note = None
+
+            page_content = str(rec.get("page_content") or "")
+            subsections = parse_json_list(meta.get("subsections_json"))
+            teaching_beats = parse_json_list(meta.get("teaching_beats_json"))
+            if not teaching_beats and page_content:
+                teaching_beats = fallback_slice_markdown_beats(
+                    page_content,
+                    start_page=meta.get("start_page"),
+                    end_page=meta.get("end_page"),
+                )
+
+            learned_set = sorted(set(learned_prereqs))
+            unlearned_set = sorted(set(unlearned_prereqs) - set(learned_set))
+            details.append({
+                "section": sec_title,
+                "chapter": str(meta.get("Chapter") or meta.get("chapter") or ""),
+                "parent_id": parent_id,
+                "seq_id": meta.get("seq_id", 0),
+                "start_page": meta.get("start_page"),
+                "end_page": meta.get("end_page"),
+                "ingestion_status": str(meta.get("ingestion_status") or "ready"),
+                "subsections": subsections,
+                "teaching_beats": teaching_beats,
+                "page_content": page_content,
+                "main_entities": main_entities,
+                "anchor_nodes": anchor_nodes,
+                "curriculum_steps": curriculum_steps,
+                "questions": questions,
+                "figures": parse_json_list(meta.get("visual_figures_json")),
+                "page_images": parse_json_list(meta.get("page_images_json")),
+                "learned_prerequisites": learned_set,
+                "unlearned_prerequisites": unlearned_set,
+                "next_section": next_section,
+                "anticipatory_bridge": bridge_note,
+                "handover": handovers_by_sec.get(sec_title),
+                "parked_session": parked_by_sec.get(sec_title),
+            })
+
+        return details
+
+    def generate_simulation(
+        self,
+        user_id: str,
+        file_name: str,
+        section_name: str,
+        focus: str = "",
+        language: str = "",
+    ) -> dict[str, Any]:
+        self._require_file_name(file_name)
+        if not section_name.strip():
+            raise ValidationError("Section name is required.")
+        lang = self.resolve_language(user_id, language)
+        try:
+            clean_focus = focus.strip()
+            sim_kwargs: dict[str, Any] = {"user_id": user_id}
+            if clean_focus:
+                sim_kwargs["focus"] = clean_focus
+            if lang != "vi":
+                sim_kwargs["language"] = lang
+            try:
+                sim, error = self.runtime_engine.get_section_simulation(
+                    file_name,
+                    section_name,
+                    **sim_kwargs,
+                )
+            except TypeError:
+                sim_kwargs.pop("language", None)
+                sim, error = self.runtime_engine.get_section_simulation(
+                    file_name,
+                    section_name,
+                    **sim_kwargs,
+                )
+        except Exception as exc:
+            raise OperationFailedError("The simulation could not be generated.") from exc
+        if error or not sim:
+            raise OperationFailedError(error or "No simulation returned.")
+        return sim
+
+    @staticmethod
+    def _split_csv_or_list(raw: Any) -> list[str]:
+        if not raw:
+            return []
+        items = raw if isinstance(raw, (list, tuple, set)) else str(raw).split(",")
+        return list(dict.fromkeys(str(item).strip() for item in items if str(item).strip()))
 
     def delete_document(self, file_name: str) -> None:
-        self.library.delete_document(file_name)
+        self._require_file_name(file_name)
+        if hasattr(self.ingestion, "cancel_job"):
+            self.ingestion.cancel_job(file_name)
+        self.vector_store.delete_source(file_name)
+        self.graph_store.delete_source(file_name)
+        self.graph_store.delete_table_of_contents(file_name)
+        if self.asset_store is not None:
+            self.asset_store.delete_document_assets(file_name)
 
     def reset_user(self, user_id: str) -> None:
-        self.library.reset_user(user_id)
+        if not user_id.strip():
+            raise ValidationError("User ID is required.")
+        self.vector_store.delete_user_history(user_id)
+        self.graph_store.reset_user_data(user_id)
+
+    def list_users(self) -> list[dict[str, Any]]:
+        if hasattr(self.graph_store, "list_users"):
+            return list(self.graph_store.list_users() or [])
+        return [
+            {
+                "user_id": "guest_01",
+                "display_name": "Học viên mặc định",
+                "goal": "",
+                "preferred_language": "vi",
+                "due_count": 0,
+            }
+        ]
+
+    def upsert_user(
+        self,
+        user_id: str,
+        display_name: str,
+        goal: str = "",
+        preferred_language: str = "",
+    ) -> dict[str, Any]:
+        clean_uid = user_id.strip()
+        clean_name = display_name.strip()
+        if not clean_uid or not clean_name:
+            raise ValidationError("User ID and display name are required.")
+        lang = normalize_lang(preferred_language or "vi") if preferred_language else ""
+        if hasattr(self.graph_store, "upsert_user"):
+            try:
+                return self.graph_store.upsert_user(
+                    clean_uid,
+                    clean_name,
+                    goal.strip(),
+                    preferred_language=lang,
+                )
+            except TypeError:
+                return self.graph_store.upsert_user(clean_uid, clean_name, goal.strip())
+        return {
+            "user_id": clean_uid,
+            "display_name": clean_name,
+            "goal": goal.strip(),
+            "preferred_language": lang or "vi",
+            "due_count": 0,
+        }
+
+    def set_user_language(self, user_id: str, language: str) -> dict[str, Any]:
+        clean_uid = (user_id or "").strip() or "guest_01"
+        lang = normalize_lang(language)
+        if hasattr(self.graph_store, "set_user_language"):
+            return self.graph_store.set_user_language(clean_uid, lang)
+        return {
+            "user_id": clean_uid,
+            "display_name": clean_uid,
+            "goal": "",
+            "preferred_language": lang,
+            "due_count": 0,
+        }
+
+    def delete_user(self, user_id: str) -> bool:
+        clean_uid = user_id.strip()
+        if not clean_uid:
+            raise ValidationError("User ID is required.")
+        deleted = True
+        if hasattr(self.graph_store, "delete_user"):
+            deleted = bool(self.graph_store.delete_user(clean_uid))
+        else:
+            self.graph_store.reset_user_data(clean_uid)
+        self.vector_store.delete_user_history(clean_uid)
+        return deleted
+
+    def clear_chat_history(self, user_id: str, file_name: str = "", section_name: str = "") -> int:
+        clean_uid = user_id.strip() or "guest_01"
+        deleted_ids: list[str] = []
+        if hasattr(self.graph_store, "delete_chat_history"):
+            deleted_ids = list(
+                self.graph_store.delete_chat_history(
+                    user_id=clean_uid,
+                    target_file=file_name.strip(),
+                    target_section=section_name.strip(),
+                )
+                or []
+            )
+        if deleted_ids and hasattr(self.vector_store, "delete_turns_by_ids"):
+            self.vector_store.delete_turns_by_ids(clean_uid, deleted_ids)
+        return len(deleted_ids)
+
+    def get_due_reviews(self, user_id: str, file_name: str = "", limit: int = 30) -> list[dict[str, Any]]:
+        clean_uid = user_id.strip() or "guest_01"
+        if hasattr(self.graph_store, "get_due_fsrs_cards"):
+            return list(
+                self.graph_store.get_due_fsrs_cards(
+                    user_id=clean_uid,
+                    file_name=file_name.strip(),
+                    limit=limit,
+                )
+                or []
+            )
+        return []
+
+    def submit_fsrs_review(
+        self,
+        user_id: str,
+        concept_id: str,
+        rating: int,
+        file_name: str = "",
+    ) -> dict[str, Any]:
+        clean_uid = user_id.strip() or "guest_01"
+        clean_cid = concept_id.strip()
+        if not clean_cid:
+            raise ValidationError("Concept ID is required.")
+        if int(rating) not in {1, 2, 3, 4}:
+            raise ValidationError("FSRS rating must be between 1 and 4.")
+        if not hasattr(self.graph_store, "record_fsrs_review"):
+            return {"concept_id": clean_cid, "due_count": 0, "boosted_prerequisites": []}
+        result = dict(self.graph_store.record_fsrs_review(clean_uid, clean_cid, int(rating)))
+        remaining = self.get_due_reviews(clean_uid, file_name=file_name, limit=200)
+        result["due_count"] = len(remaining)
+        return result
+
+    @staticmethod
+    def _require_file_name(file_name: str) -> None:
+        if not file_name.strip():
+            raise ValidationError("File name is required.")

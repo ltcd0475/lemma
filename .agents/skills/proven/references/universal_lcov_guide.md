@@ -1,79 +1,26 @@
-# Universal LCOV & Test Runner Guide
+# Polyglot Verification Guide (Python, Rust, TypeScript/JS, Go, Java, C/C++, C#)
 
-Proven's **Universal Engine (Track 2)** uses standard **LCOV (`lcov.info`)** or Go **coverprofile (`coverage.out`)** reports to verify Runtime Proof Gates across any programming language.
-
----
-
-## Cheat Sheet: Generating Coverage Reports by Language
-
-### 1. TypeScript & JavaScript
-
-#### Jest
-```bash
-# Run specific test file with LCOV report
-npx jest tests/my_feature.test.ts --coverage --coverageReporters="lcov"
-# Outputs: coverage/lcov.info
-```
-
-#### Vitest
-```bash
-# Run specific test file with LCOV report
-npx vitest run tests/my_feature.test.ts --coverage --coverage.reporter="lcov"
-# Outputs: coverage/lcov.info
-```
+Proven (`proven`) natively parses and verifies **7 programming language families** in (`src/ast_graph.rs` and `src/mutation_gate.rs`) without requiring external coverage servers or language-specific daemons.
 
 ---
 
-### 2. Go
+## Supported Languages & Test Runners
 
-```bash
-# Run tests with native coverprofile
-go test -coverprofile=coverage.out ./...
-# Outputs: coverage.out
-```
-
----
-
-### 3. Rust
-
-```bash
-# Using cargo-llvm-cov
-cargo llvm-cov --lcov --output-path coverage/lcov.info
-# Outputs: coverage/lcov.info
-```
+| Language | File Extensions | Native Test Runner Invoked by `verify-proof` |
+| :--- | :--- | :--- |
+| **Python** | `.py` | `python -B -m pytest <test_file> -q` |
+| **Rust** | `.rs` | `cargo test --quiet` |
+| **Go** | `.go` | `go test <pkg_dir>` |
+| **JavaScript** | `.js`, `.mjs`, `.cjs` | `node <test_file>` (or `npx --no-install jest <test_file>` for `.test.js`/`.spec.js`) |
+| **TypeScript / JSX** | `.ts`, `.tsx`, `.jsx` | `npx --no-install jest <test_file>` |
+| **Java / C / C++ / C#** | `.java`, `.c`, `.cpp`, `.cc`, `.h`, `.hpp`, `.cs` | Custom runner args via `--pytest-args` or project test harness |
 
 ---
 
-### 4. Python (Universal mode / Pytest)
-
-```bash
-pytest --cov --cov-report=lcov:coverage/lcov.info
-# Outputs: coverage/lcov.info
-```
-
----
-
-### 5. Java (Maven / Gradle)
-
-- **Maven**: `mvn test` with JaCoCo plugin configured -> `target/site/jacoco/jacoco.xml` or lcov.
-- **Gradle**: `gradle test jacocoTestReport`
-
----
-
-## Verifying Proof with Proven
-
-Once the coverage file is generated, the Coding Agent can verify runtime proof immediately:
-
-```bash
-python skills/proven/scripts/verify_runtime_proof.py \
-  --target "FUNC:calculateTotal" \
-  --lcov "coverage/lcov.info"
-```
-
-Or let Proven execute the command and verify in one step:
-
-```bash
-python skills/proven/scripts/verify_runtime_proof.py \
-  --target "FUNC:calculateTotal" \
-  --test-cmd "npx vitest run tests/order.test.ts --coverage --coverage.reporter=lcov"
-```
+## Polyglot AST Parsing & Mutation
+1. **Parallel AST Indexing**: `build_repo_graph_parallel` indexes Python (`def`, `async def`, `class` with multi-line parenthesis/bracket depth tracking) and brace-delimited languages (`fn`, `function`, `func`, TS/JS arrow functions `const f = (...) => {`, TS/JS class methods, `class`, `struct`, and typed Java/C++/C# methods) in parallel using `rayon`.
+2. **Comment & String Masking**: Both single-line comments (`#`, `//`), block comments (`/* ... */`), and string/triple-quoted literals are masked prior to call extraction and operator mutation so comments or string literals are never falsely mutated.
+3. **Polyglot Red Team Mutants**:
+   - `Red1_BoundaryHunter` mutates `>=` <-> `<`, `<=` <-> `>`, `>` <-> `<=`, `<` <-> `>=`, `==` <-> `!=`, and `===` <-> `!==` across all languages.
+   - `Red2_SideEffectNullifier` mutates augmented assignments (`+=` <-> `-=`) and boolean flags (`= True` <-> `= False`, `= true` <-> `= false`).
+   - `Red3_ChaosPoisoner` mutates arithmetic operators (`+` <-> `-`, and `*` -> `//` in Python or `*` -> `/` in brace languages so `//` never creates an unintended comment).

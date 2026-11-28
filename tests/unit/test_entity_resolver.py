@@ -217,3 +217,35 @@ def test_promotion_of_acronym_to_full_name_when_merged():
     assert clusters[0]["canonical_name"] == "Deep Learning"
     assert "DL" in clusters[0]["aliases"]
 
+
+def test_local_fast_embedder_uses_native_fastembed(monkeypatch):
+    from database.structural_db import LocalFastEmbedder
+
+    class FakeArray:
+        def __init__(self, vals):
+            self._vals = vals
+
+        def tolist(self):
+            return list(self._vals)
+
+    calls = []
+
+    class FakeTextEmbedding:
+        def __init__(self, model_name):
+            calls.append(("init", model_name))
+
+        def query_embed(self, text, batch_size=256):
+            calls.append(("query", text, batch_size))
+            return iter([FakeArray([0.1, 0.2])])
+
+        def embed(self, texts, batch_size=256):
+            calls.append(("docs", list(texts), batch_size))
+            return iter([FakeArray([0.3, 0.4]), FakeArray([0.5, 0.6])])
+
+    monkeypatch.setattr("database.structural_db.TextEmbedding", FakeTextEmbedding)
+    embedder = LocalFastEmbedder()
+    assert embedder.embed_query("hello") == [0.1, 0.2]
+    assert embedder.embed_documents(["a", "b"]) == [[0.3, 0.4], [0.5, 0.6]]
+    assert embedder.embed_documents([]) == []
+    assert calls[0] == ("init", LocalFastEmbedder.DEFAULT_MODEL)
+

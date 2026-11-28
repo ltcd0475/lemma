@@ -1,6 +1,7 @@
 """Dependency providers for FastAPI routes."""
 
 from functools import lru_cache
+import threading
 from typing import Optional
 
 from application.facade import LearningApplication
@@ -9,6 +10,7 @@ from core.container import Container
 from runtime.engine import RuntimeEngine
 
 
+_container_lock = threading.Lock()
 _container_instance: Optional[Container] = None
 
 
@@ -16,9 +18,11 @@ def get_container() -> Container:
     """Return initialized Container singleton."""
     global _container_instance
     if _container_instance is None:
-        container = Container()
-        container.config.from_pydantic(settings)
-        _container_instance = container
+        with _container_lock:
+            if _container_instance is None:
+                container = Container()
+                container.config.from_pydantic(settings)
+                _container_instance = container
     return _container_instance
 
 

@@ -1,15 +1,75 @@
 """Anchor Entity Resolution Engine.
 
 Implements Method 1: Anchor-based clustering algorithm for entity deduplication,
-multilingual alignment (EN/VN), and alias harmonization across curriculum sections.
+multilingual alignment (EN/VN), Sibling Contrast Guard, and alias harmonization.
 """
 
 import json
 import math
 import re
+import unicodedata
 from typing import Any, Dict, List, Optional, Set, Tuple
 
 from core.schemas import Concept, ConceptExtract
+from runtime.protocols import coerce_text_content
+
+
+_SIBLING_ANTONYM_PAIRS: Tuple[Tuple[str, str], ...] = (
+    ("forward", "backward"),
+    ("forward", "reverse"),
+    ("local", "global"),
+    ("pointwise", "uniform"),
+    ("discrete", "continuous"),
+    ("primal", "dual"),
+    ("supervised", "unsupervised"),
+    ("semi", "self"),
+    ("convex", "nonconvex"),
+    ("linear", "nonlinear"),
+    ("parametric", "nonparametric"),
+    ("deterministic", "stochastic"),
+    ("batch", "stochastic"),
+    ("batch", "minibatch"),
+    ("online", "offline"),
+    ("hard", "soft"),
+    ("underfitting", "overfitting"),
+    ("encoder", "decoder"),
+    ("bfs", "dfs"),
+    ("breadth", "depth"),
+    ("mae", "mse"),
+    ("ridge", "lasso"),
+    ("left", "right"),
+    ("upper", "lower"),
+    ("inner", "outer"),
+    ("max", "min"),
+    ("maximum", "minimum"),
+    ("positive", "negative"),
+    ("explicit", "implicit"),
+    ("synchronous", "asynchronous"),
+    ("centralized", "decentralized"),
+)
+
+_GENERIC_TAIL_TOKENS: Set[str] = {
+    "algorithm", "method", "theorem", "rule", "law", "function", "model",
+    "concept", "technique", "process", "approach", "architecture", "framework",
+    "problem", "operator", "property", "principle", "equation", "formula",
+    "optimization", "elimination", "regularization", "propagation", "learning",
+    "thuat", "toan", "phuong", "phap", "dinh", "ly", "mo", "hinh", "khai", "niem",
+}
+
+_SPECIALIZATION_MODIFIERS: Set[str] = {
+    "jordan", "stochastic", "minibatch", "mini", "batch", "momentum", "nesterov",
+    "accelerated", "adam", "convolutional", "recurrent", "graph", "variational",
+    "bidirectional", "wasserstein", "masked", "multihead", "multi", "sparse",
+    "kernel", "cross", "relative", "conditional", "marginal", "joint", "weighted",
+    "regularized", "proximal", "conjugate", "coordinate", "natural", "projected",
+    "quasi", "generalized", "fast", "dual", "orthogonal", "unitary", "symmetric",
+    "hermitian", "hierarchical", "residual", "seidel", "jacobi", "kutta", "maruyama",
+}
+
+_ROMAN_TO_DIGIT = {"i": "1", "ii": "2", "iii": "3", "iv": "4", "v": "5"}
+_ORDINAL_TO_DIGIT = {
+    "1st": "1", "first": "1", "2nd": "2", "second": "2", "3rd": "3", "third": "3",
+}
 
 
 def compute_cosine_similarity(vec1: List[float], vec2: List[float]) -> float:
@@ -25,21 +85,16 @@ def compute_cosine_similarity(vec1: List[float], vec2: List[float]) -> float:
 
 
 def is_acronym_match(short_name: str, long_name: str) -> bool:
-    """Check if short_name is an acronym abbreviation of long_name.
-
-    Example: 'CNN' or 'C.N.N.' matches 'Convolutional Neural Network'.
-    """
+    """Check if short_name is an acronym abbreviation of long_name."""
     s_raw = short_name.strip()
     l_raw = long_name.strip()
     if not s_raw or not l_raw or len(s_raw) >= len(l_raw):
         return False
 
-    # Normalize short name by stripping punctuation/dots
     s = re.sub(r"[^A-Za-z0-9]", "", s_raw).upper()
     if not s or len(s) > 8:
         return False
 
-    # Extract uppercase initials of words
     words = re.findall(r"[A-Za-z0-9]+", l_raw)
     if not words or len(words) < len(s):
         return False
@@ -48,7 +103,6 @@ def is_acronym_match(short_name: str, long_name: str) -> bool:
     if s == initials:
         return True
 
-    # Check excluding common grammatical stopwords
     stopwords = {"and", "of", "the", "in", "for", "with", "to", "a", "an"}
     sig_words = [w for w in words if w.lower() not in stopwords]
     if sig_words:
@@ -56,16 +110,112 @@ def is_acronym_match(short_name: str, long_name: str) -> bool:
         if s == sig_initials:
             return True
 
-    # Check hyphenated words or common compound structures
     alt_initials = "".join(w[0].upper() for w in words[: len(s)])
     return s == alt_initials
 
 
-class AnchorEntityResolver:
-    """Anchor-based entity resolution engine implementing Method 1 clustering.
+def _fold_ascii(text: str) -> str:
+    nfkd = unicodedata.normalize("NFKD", text.replace("đ", "d").replace("Đ", "D"))
+    return "".join(ch for ch in nfkd if not unicodedata.combining(ch))
 
-    Harmonizes entity duplicates, acronyms, and multilingual variants into canonical graph nodes.
-    """
+
+def _tokenize_contrast(text: str) -> List[str]:
+    folded = _fold_ascii(text).lower()
+    folded = re.sub(r"\bmini[-\s]+batch\b", "minibatch", folded)
+    return re.findall(r"[a-z0-9]+", folded)
+
+
+def _extract_designators(text: str) -> Set[str]:
+    folded = _fold_ascii(text).lower()
+    designators: Set[str] = set()
+
+    for m in re.finditer(r"\bl[-\s]?(0|1|2|p|inf|∞)\b", folded):
+        designators.add(f"norm_{m.group(1)}")
+    for m in re.finditer(r"\b([1234]|n)d\b", folded):
+        designators.add(f"dim_{m.group(1)}d")
+    for m in re.finditer(r"\bv([0-9]+)\b", folded):
+        designators.add(f"ver_{m.group(1)}")
+    for m in re.finditer(r"\b(?:type|loai|tier|order|phase|stage|kind|cap|bac)[-\s]*(i|ii|iii|iv|v|[1-5])\b", folded):
+        val = m.group(1)
+        designators.add(f"type_{_ROMAN_TO_DIGIT.get(val, val)}")
+    for tok in _tokenize_contrast(folded):
+        if tok in _ORDINAL_TO_DIGIT:
+            designators.add(f"ord_{_ORDINAL_TO_DIGIT[tok]}")
+        elif tok.isdigit():
+            designators.add(f"num_{tok}")
+    return designators
+
+
+def _stem_core_token(tok: str) -> str:
+    if tok in {"gaussian", "gauss"}:
+        return "gauss"
+    return tok
+
+
+def has_sibling_contrast(name_a: str, name_b: str) -> bool:
+    """Return True when two concept names are contrasting sibling variants that MUST NOT auto-merge."""
+    a = str(name_a or "").strip()
+    b = str(name_b or "").strip()
+    if not a or not b or a.lower() == b.lower():
+        return False
+
+    if is_acronym_match(a, b) or is_acronym_match(b, a):
+        return False
+
+    des_a = _extract_designators(a)
+    des_b = _extract_designators(b)
+    if des_a and des_b and des_a != des_b:
+        return True
+
+    toks_a_list = _tokenize_contrast(a)
+    toks_b_list = _tokenize_contrast(b)
+    toks_a = set(toks_a_list)
+    toks_b = set(toks_b_list)
+
+    if ("minibatch" in toks_a or "stochastic" in toks_a) and "batch" in toks_a:
+        toks_a.discard("batch")
+    if ("minibatch" in toks_b or "stochastic" in toks_b) and "batch" in toks_b:
+        toks_b.discard("batch")
+
+    for p1, p2 in _SIBLING_ANTONYM_PAIRS:
+        if (p1 in toks_a and p2 in toks_b and p2 not in toks_a and p1 not in toks_b) or (
+            p2 in toks_a and p1 in toks_b and p1 not in toks_a and p2 not in toks_b
+        ):
+            return True
+
+    core_a = {_stem_core_token(t) for t in toks_a_list if _stem_core_token(t) not in _GENERIC_TAIL_TOKENS}
+    core_b = {_stem_core_token(t) for t in toks_b_list if _stem_core_token(t) not in _GENERIC_TAIL_TOKENS}
+    if not core_a or not core_b:
+        return False
+
+    shared = core_a & core_b
+    if not shared:
+        return False
+
+    sym_diff = core_a ^ core_b
+    if sym_diff & _SPECIALIZATION_MODIFIERS:
+        return True
+
+    short_c, long_c = (core_a, core_b) if len(core_a) <= len(core_b) else (core_b, core_a)
+    extra = long_c - short_c
+    if short_c < long_c and extra and ("-" in a or "-" in b) and all(t.isascii() for t in extra):
+        return True
+
+    return False
+
+
+def _pick_vietnamese_label(canonical_name: str, explicit_label: str, aliases: List[str]) -> str:
+    if explicit_label and explicit_label.strip():
+        return explicit_label.strip()
+    for alias in aliases:
+        clean = str(alias or "").strip()
+        if clean and any(ord(ch) > 127 for ch in clean):
+            return clean
+    return canonical_name
+
+
+class AnchorEntityResolver:
+    """Anchor-based entity resolution engine implementing Method 1 clustering."""
 
     def __init__(
         self,
@@ -93,11 +243,9 @@ class AnchorEntityResolver:
             self.embed_model = vector_store.embed_model
         else:
             try:
-                from langchain_community.embeddings.fastembed import FastEmbedEmbeddings
+                from database.structural_db import LocalFastEmbedder
 
-                self.embed_model = FastEmbedEmbeddings(
-                    model_name="sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2"
-                )
+                self.embed_model = LocalFastEmbedder()
             except Exception:
                 self.embed_model = None
 
@@ -116,7 +264,6 @@ class AnchorEntityResolver:
             except Exception as e:
                 print(f"[AnchorEntityResolver] Embedding model query error: {e}. Using deterministic fallback.")
 
-        # Deterministic character-ngram hashing fallback (128 dimensions)
         return self._fallback_embedding(clean_text)
 
     def _fallback_embedding(self, text: str, dim: int = 128) -> List[float]:
@@ -134,17 +281,20 @@ class AnchorEntityResolver:
         return vec
 
     def _normalize_entity_dict(self, entity: Any) -> Dict[str, Any]:
-        """Normalize entity representation into a standard dictionary."""
+        """Normalize entity representation into a standard dictionary preserving bilingual labels."""
         if isinstance(entity, ConceptExtract):
             canonical = entity.name_en.strip()
             aliases = []
+            display_label = ""
             if entity.name_vn:
-                aliases.append(entity.name_vn.strip())
+                display_label = entity.name_vn.strip()
+                aliases.append(display_label)
             if entity.acronym:
                 aliases.append(entity.acronym.strip())
             return {
                 "name": canonical,
                 "canonical_name": canonical,
+                "display_label": display_label or canonical,
                 "aliases": aliases,
                 "type": "concept",
                 "description": entity.context_snippet,
@@ -152,24 +302,38 @@ class AnchorEntityResolver:
             }
         elif isinstance(entity, Concept):
             canonical = entity.canonical_name or entity.name or entity.id or ""
+            aliases = list(entity.aliases)
+            if entity.display_label and entity.display_label not in aliases and entity.display_label != canonical:
+                aliases.append(entity.display_label)
             return {
                 "name": canonical,
                 "canonical_name": canonical,
-                "aliases": list(entity.aliases),
+                "display_label": _pick_vietnamese_label(canonical, entity.display_label or "", aliases),
+                "aliases": aliases,
                 "type": entity.type,
                 "description": entity.description,
                 "source_locators": list(entity.source_locators),
             }
         elif isinstance(entity, dict):
-            name = str(entity.get("name") or entity.get("canonical_name") or entity.get("id") or "").strip()
+            name = str(
+                entity.get("canonical_name") or entity.get("name_en") or entity.get("name") or entity.get("id") or ""
+            ).strip()
             canonical = str(entity.get("canonical_name") or name).strip()
-            aliases = entity.get("aliases", [])
-            if not isinstance(aliases, list):
-                aliases = [str(aliases)]
+            raw_aliases = entity.get("aliases", [])
+            if not isinstance(raw_aliases, list):
+                raw_aliases = [str(raw_aliases)]
+            aliases = [str(a).strip() for a in raw_aliases if str(a).strip()]
+            raw_vn = str(entity.get("display_label") or entity.get("name_vn") or "").strip()
+            if raw_vn and raw_vn.lower() != canonical.lower() and raw_vn not in aliases:
+                aliases.append(raw_vn)
+            orig_name = str(entity.get("name") or "").strip()
+            if orig_name and orig_name.lower() != canonical.lower() and orig_name not in aliases:
+                aliases.append(orig_name)
             return {
-                "name": name,
+                "name": canonical,
                 "canonical_name": canonical,
-                "aliases": [str(a).strip() for a in aliases if str(a).strip()],
+                "display_label": _pick_vietnamese_label(canonical, raw_vn, aliases),
+                "aliases": aliases,
                 "type": str(entity.get("type", "concept")),
                 "description": str(entity.get("description", "")),
                 "source_locators": list(entity.get("source_locators", [])),
@@ -179,6 +343,7 @@ class AnchorEntityResolver:
             return {
                 "name": name_str,
                 "canonical_name": name_str,
+                "display_label": name_str,
                 "aliases": [],
                 "type": "concept",
                 "description": "",
@@ -190,16 +355,7 @@ class AnchorEntityResolver:
         entities: List[Dict[str, Any]],
         existing_anchors: List[Dict[str, Any]],
     ) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]], List[Dict[str, Any]], Dict[str, str]]:
-        """Step 0: Pre-filter candidate entities against existing graph anchors.
-
-        Rules:
-        - Cosine >= 0.92: Auto-absorbs into existing node aliases.
-        - 0.80 <= Cosine < 0.92: Marks existing node as candidate anchor for LLM arbitration.
-        - Cosine < 0.80: Retained as unassigned entity candidate.
-
-        Returns:
-            Tuple of (unresolved_entities, candidate_anchors, updated_existing_anchors, name_map)
-        """
+        """Step 0: Pre-filter candidate entities against existing graph anchors with Sibling Contrast Guard."""
         unresolved_entities: List[Dict[str, Any]] = []
         candidate_anchors_set: Dict[str, Dict[str, Any]] = {}
         name_map: Dict[str, str] = {}
@@ -207,7 +363,6 @@ class AnchorEntityResolver:
         if not existing_anchors:
             return entities, [], existing_anchors, name_map
 
-        # Pre-compute embeddings for existing anchors
         anchor_embeddings = [
             (
                 anchor,
@@ -227,11 +382,11 @@ class AnchorEntityResolver:
             best_anchor: Optional[Dict[str, Any]] = None
 
             for anchor, anchor_vec in anchor_embeddings:
+                anchor_name = anchor.get("canonical_name", "")
+                if has_sibling_contrast(ent_name, anchor_name):
+                    continue
                 sim = compute_cosine_similarity(ent_vec, anchor_vec)
-                # Check acronym match
-                if is_acronym_match(ent_name, anchor.get("canonical_name", "")) or is_acronym_match(
-                    anchor.get("canonical_name", ""), ent_name
-                ):
+                if is_acronym_match(ent_name, anchor_name) or is_acronym_match(anchor_name, ent_name):
                     sim = max(sim, 0.95)
 
                 if sim > best_sim:
@@ -239,7 +394,6 @@ class AnchorEntityResolver:
                     best_anchor = anchor
 
             if best_sim >= self.auto_absorb_threshold and best_anchor is not None:
-                # Auto-absorb into existing node aliases
                 canonical_name = best_anchor.get("canonical_name", "")
                 name_map[ent_name] = canonical_name
                 if ent.get("name"):
@@ -247,7 +401,6 @@ class AnchorEntityResolver:
                 for a in ent.get("aliases", []):
                     name_map[a] = canonical_name
 
-                # Add aliases
                 alias_set = set(best_anchor.get("aliases", []))
                 if ent_name != canonical_name:
                     alias_set.add(ent_name)
@@ -255,14 +408,19 @@ class AnchorEntityResolver:
                     alias_set.add(a)
                 best_anchor["aliases"] = [a for a in alias_set if a != canonical_name]
 
-                # Merge source locators
+                ent_label = str(ent.get("display_label") or "").strip()
+                best_anchor["display_label"] = _pick_vietnamese_label(
+                    canonical_name,
+                    str(best_anchor.get("display_label") or "") or ent_label,
+                    best_anchor["aliases"],
+                )
+
                 locs = set(best_anchor.get("source_locators", []))
                 for loc in ent.get("source_locators", []):
                     locs.add(loc)
                 best_anchor["source_locators"] = list(locs)
 
             elif best_sim >= self.candidate_anchor_threshold and best_anchor is not None:
-                # Mark as candidate anchor for LLM arbitration
                 anchor_id = best_anchor.get("canonical_name", "")
                 candidate_anchors_set[anchor_id] = best_anchor
                 unresolved_entities.append(ent)
@@ -291,11 +449,13 @@ class AnchorEntityResolver:
             "Task: Determine which entities refer to the exact same academic concept "
             "(including English canonical name, Vietnamese translations, and abbreviations/acronyms).\n"
             "Group equivalent mentions into a canonical concept with:\n"
-            "- 'canonical_name': Canonical English name (e.g. 'Convolutional Neural Network')\n"
-            "- 'aliases': List of alternative names, Vietnamese equivalents, and acronyms (e.g. ['CNN', 'Mạng nơ-ron tích chập'])\n"
+            "- 'canonical_name': Canonical singular Academic English name (e.g. 'Convolutional Neural Network')\n"
+            "- 'display_label': Concise friendly Vietnamese label (e.g. 'Mạng nơ-ron tích chập')\n"
+            "- 'aliases': List of alternative names, Vietnamese equivalents, and acronyms (e.g. ['CNN'])\n"
             "- 'type': Category string (e.g. 'architecture', 'algorithm', 'concept')\n"
             "- 'description': One-sentence definition\n"
-            "Distinct concepts MUST NOT be merged.\n\n"
+            "CRITICAL: Contrasting siblings (e.g., L1 vs L2, 1D vs 2D, Gauss vs Gauss-Jordan, Forward vs Backward, "
+            "Gradient Descent vs Stochastic Gradient Descent) MUST NOT be merged.\n\n"
             f"Candidate Entities:\n{json.dumps(batch, ensure_ascii=False)}\n\n"
             f"Candidate Anchors:\n{json.dumps(candidate_anchors, ensure_ascii=False)}\n\n"
             "Return strictly a raw JSON array of resolved canonical entities."
@@ -308,9 +468,8 @@ class AnchorEntityResolver:
                 or self.llm_service
             )
             response = target_llm.invoke(prompt)
-            content = getattr(response, "content", str(response)).strip()
+            content = coerce_text_content(response).strip()
 
-            # Extract JSON block
             if "```json" in content:
                 content = content.split("```json")[1].split("```")[0].strip()
             elif "```" in content:
@@ -329,15 +488,15 @@ class AnchorEntityResolver:
         batch: List[Dict[str, Any]],
         candidate_anchors: List[Dict[str, Any]],
     ) -> List[Dict[str, Any]]:
-        """Heuristic fallback for clustering synonyms, acronyms, and aliases without live LLM."""
+        """Heuristic clustering for synonyms and acronyms respecting Sibling Contrast Guard."""
         clusters: List[Dict[str, Any]] = []
 
-        # Start with candidate anchors
         for anchor in candidate_anchors:
             c_name = anchor.get("canonical_name", "")
             aliases = [a for a in anchor.get("aliases", []) if a.lower() != c_name.lower()]
             clusters.append({
                 "canonical_name": c_name,
+                "display_label": _pick_vietnamese_label(c_name, str(anchor.get("display_label") or ""), aliases),
                 "aliases": list(dict.fromkeys(aliases)),
                 "type": anchor.get("type", "concept"),
                 "description": anchor.get("description", ""),
@@ -346,33 +505,30 @@ class AnchorEntityResolver:
 
         for ent in batch:
             ent_name = ent.get("canonical_name") or ent.get("name", "")
+            ent_label = str(ent.get("display_label") or ent.get("name_vn") or "").strip()
             merged = False
 
             for cluster in clusters:
                 c_name = cluster["canonical_name"]
                 c_aliases = cluster["aliases"]
 
-                # Check exact name or alias match
+                if has_sibling_contrast(ent_name, c_name):
+                    continue
+
                 if ent_name.lower() == c_name.lower() or any(ent_name.lower() == a.lower() for a in c_aliases):
                     merged = True
-                # Check acronym match
                 elif is_acronym_match(c_name, ent_name):
-                    # c_name was an acronym (e.g. CNN), ent_name is full name (Convolutional Neural Network)
-                    # Promote ent_name to canonical_name!
                     merged = True
                     cluster["canonical_name"] = ent_name
                     if c_name not in cluster["aliases"] and c_name.lower() != ent_name.lower():
                         cluster["aliases"].append(c_name)
                     c_name = ent_name
                 elif is_acronym_match(ent_name, c_name):
-                    # ent_name is acronym (e.g. CNN), c_name is already full name
                     merged = True
                     if ent_name not in cluster["aliases"] and ent_name.lower() != c_name.lower():
                         cluster["aliases"].append(ent_name)
-                # Check high lexical similarity
                 elif len(ent_name) > 4 and len(c_name) > 4 and (ent_name.lower() in c_name.lower() or c_name.lower() in ent_name.lower()):
                     merged = True
-                    # Prefer longer name as canonical
                     if len(ent_name) > len(c_name):
                         cluster["canonical_name"] = ent_name
                         if c_name not in cluster["aliases"]:
@@ -385,9 +541,12 @@ class AnchorEntityResolver:
                     for a in ent.get("aliases", []):
                         if a not in cluster["aliases"] and a != c_name:
                             cluster["aliases"].append(a)
-                    # Deduplicate and ensure canonical_name is not in aliases
                     cluster["aliases"] = [a for a in dict.fromkeys(cluster["aliases"]) if a.lower() != cluster["canonical_name"].lower()]
-                    # Merge source locators
+                    cluster["display_label"] = _pick_vietnamese_label(
+                        cluster["canonical_name"],
+                        str(cluster.get("display_label") or "") if cluster.get("display_label") != cluster["canonical_name"] else ent_label,
+                        cluster["aliases"],
+                    )
                     for loc in ent.get("source_locators", []):
                         if loc not in cluster["source_locators"]:
                             cluster["source_locators"].append(loc)
@@ -396,9 +555,12 @@ class AnchorEntityResolver:
             if not merged:
                 canonical = ent_name
                 aliases = list(ent.get("aliases", []))
-                # Promote full name if canonical is an acronym or an alias is longer and not an acronym
                 for a in list(aliases):
-                    if len(a) > len(canonical) and (is_acronym_match(canonical, a) or not is_acronym_match(a, canonical)):
+                    if (
+                        len(a) > len(canonical)
+                        and not has_sibling_contrast(canonical, a)
+                        and (is_acronym_match(canonical, a) or (not is_acronym_match(a, canonical) and not any(ord(ch) > 127 for ch in a)))
+                    ):
                         aliases.append(canonical)
                         canonical = a
                         aliases.remove(a)
@@ -407,6 +569,7 @@ class AnchorEntityResolver:
                 clean_aliases = [a for a in dict.fromkeys(aliases) if a.lower() != canonical.lower()]
                 clusters.append({
                     "canonical_name": canonical,
+                    "display_label": _pick_vietnamese_label(canonical, ent_label, clean_aliases),
                     "aliases": clean_aliases,
                     "type": ent.get("type", "concept"),
                     "description": ent.get("description", ""),
@@ -421,16 +584,11 @@ class AnchorEntityResolver:
         candidate_anchors: List[Dict[str, Any]],
         batch_size: Optional[int] = None,
     ) -> Tuple[List[Dict[str, Any]], Dict[str, str]]:
-        """Divide-and-conquer batch resolution with Cosine feedback loop.
-
-        Divides entities into batches of 15-20, resolves them into canonical anchors,
-        and applies a Cosine feedback loop (>= 0.90) to absorb remaining items.
-        """
+        """Divide-and-conquer batch resolution with guarded Cosine feedback loop."""
         bsize = batch_size or self.batch_size
         canonical_anchors: List[Dict[str, Any]] = list(candidate_anchors)
         name_map: Dict[str, str] = {}
 
-        # Initialize name_map for candidate anchors
         for anchor in candidate_anchors:
             c_name = anchor.get("canonical_name", "")
             for a in anchor.get("aliases", []):
@@ -439,40 +597,50 @@ class AnchorEntityResolver:
         remaining = list(unresolved_entities)
 
         while remaining:
-            # 1. Take batch of 15-20 items
             batch = remaining[:bsize]
             remaining = remaining[bsize:]
 
-            # 2. Resolve batch with LLM (or heuristic)
             resolved_clusters = self._resolve_batch_with_llm(batch, canonical_anchors)
 
-            # 3. Update canonical anchors list
             for cluster in resolved_clusters:
                 c_name = cluster.get("canonical_name", "").strip()
                 if not c_name:
                     continue
 
-                # Record mappings
                 name_map[c_name] = c_name
                 for a in cluster.get("aliases", []):
                     name_map[a] = c_name
 
-                # Check if already present in canonical_anchors
                 existing = next(
-                    (ca for ca in canonical_anchors if ca.get("canonical_name", "").lower() == c_name.lower()),
+                    (
+                        ca
+                        for ca in canonical_anchors
+                        if ca.get("canonical_name", "").lower() == c_name.lower()
+                        and not has_sibling_contrast(ca.get("canonical_name", ""), c_name)
+                    ),
                     None,
                 )
                 if existing:
                     existing_aliases = set(existing.get("aliases", []))
                     existing_aliases.update(cluster.get("aliases", []))
                     existing["aliases"] = [a for a in existing_aliases if a.lower() != c_name.lower()]
+                    existing["display_label"] = _pick_vietnamese_label(
+                        c_name,
+                        str(existing.get("display_label") or cluster.get("display_label") or ""),
+                        existing["aliases"],
+                    )
                     for loc in cluster.get("source_locators", []):
                         if loc not in existing.setdefault("source_locators", []):
                             existing["source_locators"].append(loc)
                 else:
+                    c_aliases = list(cluster.get("aliases", []))
+                    cluster["display_label"] = _pick_vietnamese_label(
+                        c_name,
+                        str(cluster.get("display_label") or cluster.get("name_vn") or ""),
+                        c_aliases,
+                    )
                     canonical_anchors.append(cluster)
 
-            # 4. Cosine Feedback Loop: Scan remaining items against updated anchors
             if remaining and canonical_anchors:
                 anchor_vectors = [
                     (
@@ -491,12 +659,14 @@ class AnchorEntityResolver:
                     absorbed = False
 
                     for anchor, a_vec in anchor_vectors:
+                        canonical_target = anchor.get("canonical_name", "")
+                        if has_sibling_contrast(item_name, canonical_target):
+                            continue
                         sim = compute_cosine_similarity(item_vec, a_vec)
-                        if is_acronym_match(item_name, anchor.get("canonical_name", "")):
+                        if is_acronym_match(item_name, canonical_target):
                             sim = max(sim, 0.95)
 
                         if sim >= self.feedback_loop_threshold:
-                            canonical_target = anchor.get("canonical_name", "")
                             name_map[item_name] = canonical_target
                             if item.get("name"):
                                 name_map[item["name"]] = canonical_target
@@ -509,6 +679,11 @@ class AnchorEntityResolver:
                             for a in item.get("aliases", []):
                                 if a not in aliases and a.lower() != canonical_target.lower():
                                     aliases.append(a)
+                            anchor["display_label"] = _pick_vietnamese_label(
+                                canonical_target,
+                                str(anchor.get("display_label") or item.get("display_label") or ""),
+                                aliases,
+                            )
 
                             for loc in item.get("source_locators", []):
                                 if loc not in anchor.setdefault("source_locators", []):
@@ -524,6 +699,32 @@ class AnchorEntityResolver:
 
         return canonical_anchors, name_map
 
+    @staticmethod
+    def _augment_versus_edges(
+        final_nodes: List[Dict[str, Any]],
+        resolved_edges: List[Dict[str, Any]],
+    ) -> List[Dict[str, Any]]:
+        """Add VERSUS differentiation links between unlinked sibling concepts in the same section."""
+        existing_pairs: Set[Tuple[str, str]] = {
+            tuple(sorted([e["source"], e["target"]]))
+            for e in resolved_edges
+            if e.get("source") and e.get("target")
+        }
+        names = [n["canonical_name"] for n in final_nodes if n.get("canonical_name")]
+        augmented = list(resolved_edges)
+        for i in range(len(names)):
+            for j in range(i + 1, len(names)):
+                a, b = names[i], names[j]
+                if tuple(sorted([a, b])) in existing_pairs:
+                    continue
+                if has_sibling_contrast(a, b):
+                    stems_a = {_stem_core_token(t) for t in _tokenize_contrast(a)} - {"type", "loai", "with", "from", "that", "this"}
+                    stems_b = {_stem_core_token(t) for t in _tokenize_contrast(b)} - {"type", "loai", "with", "from", "that", "this"}
+                    if any(len(t) >= 4 for t in (stems_a & stems_b)):
+                        augmented.append({"source": a, "target": b, "relation": "VERSUS"})
+                        existing_pairs.add(tuple(sorted([a, b])))
+        return augmented
+
     def resolve_section_entities(
         self,
         nodes: List[Dict[str, Any]],
@@ -531,54 +732,32 @@ class AnchorEntityResolver:
         source_locator: str = "",
         existing_anchors: Optional[List[Dict[str, Any]]] = None,
     ) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]], Dict[str, str]]:
-        """Run full anchor entity resolution pipeline on a section's nodes and edges.
-
-        Step 0: Pre-filter against Qdrant/Graph index.
-        Step 1: Divide-and-conquer batch resolution + Cosine feedback loop.
-        Step 2: Remap knowledge graph edges to canonical node IDs.
-        """
+        """Run full anchor entity resolution pipeline on a section's nodes and edges."""
         normalized_nodes = [self._normalize_entity_dict(n) for n in nodes]
+        anchors_pool = self._get_anchors_pool(existing_anchors)
 
-        if existing_anchors is None:
-            anchors_pool: List[Dict[str, Any]] = []
-            if self.graph_store and hasattr(self.graph_store, "get_all_concepts"):
-                try:
-                    anchors_pool.extend(self.graph_store.get_all_concepts())
-                except Exception as e:
-                    print(f"[AnchorEntityResolver] Graph store fetch error: {e}")
-            for acc in self._accumulated_anchors:
-                if not any(ea.get("canonical_name", "").lower() == acc.get("canonical_name", "").lower() for ea in anchors_pool):
-                    anchors_pool.append(acc)
-        else:
-            anchors_pool = list(existing_anchors)
-
-        # Step 0: Pre-filter against existing anchors
         unresolved, candidate_anchors, updated_anchors, name_map = self.pre_filter_with_existing_graph(
             entities=normalized_nodes,
             existing_anchors=anchors_pool,
         )
 
-        # Step 1: Batch resolution
         resolved_anchors, batch_map = self.resolve_batch_anchors(
             unresolved_entities=unresolved,
             candidate_anchors=candidate_anchors,
         )
         name_map.update(batch_map)
 
-        # Identify anchors from Step 0 that absorbed entities in this section
         absorbed_anchors = [
             anchor
             for anchor in updated_anchors
             if anchor.get("canonical_name") in name_map.values()
         ]
 
-        # Combine resolved anchors and absorbed anchors for this section
         all_section_anchors = list(resolved_anchors)
         for abs_anchor in absorbed_anchors:
             if not any(a.get("canonical_name", "").lower() == abs_anchor.get("canonical_name", "").lower() for a in all_section_anchors):
                 all_section_anchors.append(abs_anchor)
 
-        # Format final nodes
         final_nodes: List[Dict[str, Any]] = []
         seen_canonical: Set[str] = set()
 
@@ -593,21 +772,54 @@ class AnchorEntityResolver:
                 locators.append(source_locator)
 
             aliases = [a for a in anchor.get("aliases", []) if a.lower() != c_name.lower()]
+            clean_aliases = list(dict.fromkeys(aliases))
+            display_label = _pick_vietnamese_label(
+                c_name,
+                str(anchor.get("display_label") or anchor.get("name_vn") or ""),
+                clean_aliases,
+            )
             final_nodes.append({
                 "name": c_name,
                 "canonical_name": c_name,
-                "aliases": list(dict.fromkeys(aliases)),
+                "display_label": display_label,
+                "aliases": clean_aliases,
                 "type": anchor.get("type", "concept"),
                 "description": anchor.get("description", ""),
                 "source_locators": locators,
             })
 
-        # Update accumulated anchor cache
         for fn in final_nodes:
             if not any(acc.get("canonical_name", "").lower() == fn["canonical_name"].lower() for acc in self._accumulated_anchors):
                 self._accumulated_anchors.append(fn)
 
-        # Helper for case-insensitive and stripped lookup in name_map
+        resolved_edges = self._remap_edges(edges, name_map)
+        resolved_edges = self._augment_versus_edges(final_nodes, resolved_edges)
+        return final_nodes, resolved_edges, name_map
+
+    def _get_anchors_pool(
+        self, existing_anchors: Optional[List[Dict[str, Any]]] = None
+    ) -> List[Dict[str, Any]]:
+        if existing_anchors is not None:
+            return list(existing_anchors)
+        anchors_pool: List[Dict[str, Any]] = []
+        if self.graph_store and hasattr(self.graph_store, "get_all_concepts"):
+            try:
+                anchors_pool.extend(self.graph_store.get_all_concepts())
+            except Exception as e:
+                print(f"[AnchorEntityResolver] Graph store fetch error: {e}")
+        for acc in self._accumulated_anchors:
+            if not any(
+                ea.get("canonical_name", "").lower() == acc.get("canonical_name", "").lower()
+                for ea in anchors_pool
+            ):
+                anchors_pool.append(acc)
+        return anchors_pool
+
+    @staticmethod
+    def _remap_edges(
+        edges: List[Dict[str, Any]],
+        name_map: Dict[str, str],
+    ) -> List[Dict[str, Any]]:
         lower_name_map = {k.lower(): v for k, v in name_map.items()}
 
         def get_canonical_target(name: str) -> str:
@@ -618,27 +830,193 @@ class AnchorEntityResolver:
                 return lower_name_map[clean.lower()]
             return clean
 
-        # Step 2: Remap Edges using name_map
         resolved_edges: List[Dict[str, Any]] = []
         seen_edges: Set[Tuple[str, str, str]] = set()
-
         for e in edges:
             raw_src = str(e.get("source", "")).strip()
             raw_tgt = str(e.get("target", "")).strip()
             rel = str(e.get("relation", "RELATES_TO")).strip().upper().replace(" ", "_")
-
             src = get_canonical_target(raw_src)
             tgt = get_canonical_target(raw_tgt)
-
-            # Prevent self-loops and empty entities
             if src and tgt and src != tgt:
                 edge_key = (src, tgt, rel)
                 if edge_key not in seen_edges:
                     seen_edges.add(edge_key)
-                    resolved_edges.append({
-                        "source": src,
-                        "target": tgt,
-                        "relation": rel,
-                    })
+                    resolved_edges.append({"source": src, "target": tgt, "relation": rel})
+        return resolved_edges
 
-        return final_nodes, resolved_edges, name_map
+    def resolve_section_fast_and_collect_deferred(
+        self,
+        nodes: List[Dict[str, Any]],
+        edges: List[Dict[str, Any]],
+        source_locator: str = "",
+        existing_anchors: Optional[List[Dict[str, Any]]] = None,
+    ) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]], Dict[str, str], List[Dict[str, Any]]]:
+        """Fast 0ms Cosine + Acronym + Heuristic resolution; collects ambiguous items for chapter-end LLM batch."""
+        normalized_nodes = [self._normalize_entity_dict(n) for n in nodes]
+        if source_locator:
+            for item in normalized_nodes:
+                if source_locator not in item["source_locators"]:
+                    item["source_locators"].append(source_locator)
+
+        anchors_pool = self._get_anchors_pool(existing_anchors)
+        unresolved, candidate_anchors, updated_anchors, name_map = self.pre_filter_with_existing_graph(
+            entities=normalized_nodes,
+            existing_anchors=anchors_pool,
+        )
+
+        heuristic_clusters = self._heuristic_batch_resolution(unresolved, candidate_anchors)
+        for cluster in heuristic_clusters:
+            c_name = cluster.get("canonical_name", "").strip()
+            if not c_name:
+                continue
+            name_map[c_name] = c_name
+            for a in cluster.get("aliases", []):
+                name_map[a] = c_name
+
+        absorbed_anchors = [
+            anchor for anchor in updated_anchors if anchor.get("canonical_name") in name_map.values()
+        ]
+        combined = list(heuristic_clusters)
+        for abs_anchor in absorbed_anchors:
+            if not any(
+                a.get("canonical_name", "").lower() == abs_anchor.get("canonical_name", "").lower()
+                for a in combined
+            ):
+                combined.append(abs_anchor)
+
+        final_nodes: List[Dict[str, Any]] = []
+        seen_canonical: Set[str] = set()
+        for anchor in combined:
+            c_name = anchor.get("canonical_name", "").strip()
+            if not c_name or c_name in seen_canonical:
+                continue
+            seen_canonical.add(c_name)
+            locators = list(anchor.get("source_locators", []))
+            if source_locator and source_locator not in locators:
+                locators.append(source_locator)
+            aliases = [a for a in anchor.get("aliases", []) if a.lower() != c_name.lower()]
+            clean_aliases = list(dict.fromkeys(aliases))
+            display_label = _pick_vietnamese_label(
+                c_name,
+                str(anchor.get("display_label") or anchor.get("name_vn") or ""),
+                clean_aliases,
+            )
+            final_nodes.append({
+                "name": c_name,
+                "canonical_name": c_name,
+                "display_label": display_label,
+                "aliases": clean_aliases,
+                "type": anchor.get("type", "concept"),
+                "description": anchor.get("description", ""),
+                "source_locators": locators,
+            })
+
+        for fn in final_nodes:
+            if not any(
+                acc.get("canonical_name", "").lower() == fn["canonical_name"].lower()
+                for acc in self._accumulated_anchors
+            ):
+                self._accumulated_anchors.append(fn)
+
+        resolved_edges = self._remap_edges(edges, name_map)
+        resolved_edges = self._augment_versus_edges(final_nodes, resolved_edges)
+        deferred: List[Dict[str, Any]] = []
+        if self.llm_service is not None and unresolved and (candidate_anchors or len(unresolved) >= 2):
+            deferred = list(unresolved)
+
+        return final_nodes, resolved_edges, name_map, deferred
+
+    def flush_chapter_deferred(
+        self,
+        deferred_entities: List[Dict[str, Any]],
+        *,
+        file_name: str = "",
+        chapter_name: str = "",
+        anchor_section_title: str = "",
+    ) -> Dict[str, str]:
+        """Run at most 1 batched LLM arbitration call for all ambiguous candidates in a Chapter."""
+        if not deferred_entities or self.llm_service is None:
+            return {}
+
+        deduped: List[Dict[str, Any]] = []
+        seen_keys: Set[str] = set()
+        for ent in deferred_entities:
+            norm = self._normalize_entity_dict(ent)
+            key = (norm.get("canonical_name") or norm.get("name", "")).lower()
+            if key and key not in seen_keys:
+                seen_keys.add(key)
+                deduped.append(norm)
+
+        if not deduped:
+            return {}
+
+        anchors_pool = self._get_anchors_pool(None)
+        unresolved, candidate_anchors, _, name_map = self.pre_filter_with_existing_graph(
+            entities=deduped,
+            existing_anchors=anchors_pool,
+        )
+        if not unresolved or (not candidate_anchors and len(unresolved) < 2):
+            return name_map
+
+        batch_cap = max(self.batch_size, 25)
+        resolved_clusters = self._resolve_batch_with_llm(unresolved[:batch_cap], candidate_anchors)
+
+        merged_nodes: List[Dict[str, Any]] = []
+        for cluster in resolved_clusters:
+            c_name = str(cluster.get("canonical_name") or "").strip()
+            if not c_name:
+                continue
+            aliases = [
+                str(a).strip()
+                for a in (cluster.get("aliases") or [])
+                if str(a).strip() and str(a).strip().lower() != c_name.lower()
+            ]
+            clean_aliases = list(dict.fromkeys(aliases))
+            name_map[c_name] = c_name
+            for a in clean_aliases:
+                name_map[a] = c_name
+            display_label = _pick_vietnamese_label(
+                c_name,
+                str(cluster.get("display_label") or cluster.get("name_vn") or ""),
+                clean_aliases,
+            )
+            node_dict = {
+                "name": c_name,
+                "canonical_name": c_name,
+                "display_label": display_label,
+                "aliases": clean_aliases,
+                "type": str(cluster.get("type") or "concept"),
+                "description": str(cluster.get("description") or ""),
+                "source_locators": list(cluster.get("source_locators") or []),
+            }
+            merged_nodes.append(node_dict)
+            existing = next(
+                (acc for acc in self._accumulated_anchors if acc.get("canonical_name", "").lower() == c_name.lower()),
+                None,
+            )
+            if existing is not None:
+                alias_set = set(existing.get("aliases", [])) | set(node_dict["aliases"])
+                existing["aliases"] = [a for a in alias_set if a.lower() != c_name.lower()]
+                existing["display_label"] = _pick_vietnamese_label(
+                    c_name,
+                    str(existing.get("display_label") or display_label),
+                    existing["aliases"],
+                )
+            else:
+                self._accumulated_anchors.append(node_dict)
+
+        if merged_nodes and self.graph_store and file_name and hasattr(self.graph_store, "save_knowledge_graph"):
+            try:
+                self.graph_store.save_knowledge_graph(
+                    nodes=merged_nodes,
+                    edges=[],
+                    file_name=file_name,
+                    chapter_name=chapter_name or "Chapter",
+                    section_title=anchor_section_title or (chapter_name or "Chapter"),
+                    main_entities=[],
+                )
+            except Exception as exc:
+                print(f"[AnchorEntityResolver] Chapter deferred sync error: {exc}")
+
+        return name_map

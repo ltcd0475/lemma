@@ -1,5 +1,8 @@
 #!/usr/bin/env python3
-"""Installer script to link or copy the SoftGNN Advisor Skill to Antigravity, Claude Code, or local workspace."""
+"""
+Cross-Agent Skill Installer for Proven.
+Installs the skill folder into Claude Code, Cursor/Codex/Windsurf, OpenClaw, or local project directories.
+"""
 
 import argparse
 import os
@@ -7,64 +10,91 @@ import shutil
 import sys
 from pathlib import Path
 
-if sys.platform == 'win32':
-    sys.stdout.reconfigure(encoding='utf-8', errors='replace')
-    sys.stderr.reconfigure(encoding='utf-8', errors='replace')
+SKILL_NAME = "proven"
+
+AGENT_TARGETS = {
+    "claude": Path.home() / ".claude" / "skills" / SKILL_NAME,
+    "openclaw": Path.home() / ".openclaw" / "skills" / SKILL_NAME,
+    "cursor": Path.cwd() / ".agents" / "skills" / SKILL_NAME,
+    "codex": Path.cwd() / ".agents" / "skills" / SKILL_NAME,
+    "windsurf": Path.cwd() / ".windsurf" / "skills" / SKILL_NAME,
+}
+
+
+def get_skill_source_dir() -> Path:
+    script_dir = Path(__file__).resolve().parent
+    skill_dir = script_dir.parent
+    if not (skill_dir / "SKILL.md").exists():
+        print(f"Error: SKILL.md not found in {skill_dir}", file=sys.stderr)
+        sys.exit(1)
+    return skill_dir
+
+
+def install_to_target(skill_source: Path, target: str, use_symlink: bool = False) -> None:
+    targets_to_install = (
+        list(AGENT_TARGETS.items())
+        if target == "all"
+        else [(target, AGENT_TARGETS[target])]
+    )
+
+    installed_paths: set[str] = set()
+    source_resolved = skill_source.resolve()
+
+    for name, dest in targets_to_install:
+        dest_resolved = dest.resolve()
+        dest_str = str(dest_resolved)
+        if dest_str in installed_paths:
+            continue
+        installed_paths.add(dest_str)
+
+        if dest_resolved == source_resolved:
+            print(f"[{name}] Source and destination are identical ({dest}); skipping self-copy.")
+            continue
+
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        if dest.exists() or dest.is_symlink():
+            if dest.is_symlink() or dest.is_file():
+                dest.unlink()
+            else:
+                shutil.rmtree(dest)
+
+        if use_symlink:
+            try:
+                os.symlink(skill_source, dest, target_is_directory=True)
+                print(f"[{name}] Symlinked skill -> {dest}")
+                continue
+            except OSError as e:
+                print(f"[{name}] Symlink failed ({e}), falling back to copy...")
+
+        shutil.copytree(
+            skill_source,
+            dest,
+            ignore=shutil.ignore_patterns("__pycache__", "*.pyc", ".DS_Store"),
+        )
+        print(f"[{name}] Installed skill -> {dest}")
 
 
 def main():
-    parser = argparse.ArgumentParser(description="Install SoftGNN Advisor Skill to AI agent environments")
+    parser = argparse.ArgumentParser(
+        description="Install Proven skill into coding agent directories."
+    )
     parser.add_argument(
         "--target",
-        choices=["antigravity", "claude-code", "cursor", "all"],
+        choices=["claude", "openclaw", "cursor", "codex", "windsurf", "all"],
         default="all",
-        help="Target agent environment",
+        help="Target agent platform to install the skill into (default: all)",
     )
     parser.add_argument(
         "--symlink",
         action="store_true",
-        help="Use symlink instead of copying (recommended for active development)",
+        help="Create a symbolic link instead of copying files (useful for development)",
     )
     args = parser.parse_args()
 
-    skill_source = Path(__file__).resolve().parent.parent
-    user_home = Path.home()
-
-    destinations = {}
-    if args.target in ("antigravity", "all"):
-        destinations["Antigravity"] = user_home / ".gemini" / "config" / "skills" / "proven"
-        # Also alias for softgnn-advisor backward compatibility
-        destinations["Antigravity (Compat Alias)"] = user_home / ".gemini" / "config" / "skills" / "softgnn-advisor"
-    if args.target in ("claude-code", "all"):
-        destinations["Claude Code"] = user_home / ".claude" / "skills" / "proven"
-    if args.target in ("cursor", "all"):
-        destinations["Cursor / Local (.agents)"] = Path(".agents") / "skills" / "proven"
-
-    print(f"[INSTALL] Installing Proven Skill from: {skill_source}")
-
-    for name, dest in destinations.items():
-        try:
-            dest.parent.mkdir(parents=True, exist_ok=True)
-            if dest.exists() or dest.is_symlink():
-                if dest.is_symlink() or dest.is_file():
-                    dest.unlink()
-                else:
-                    shutil.rmtree(dest)
-
-            if args.symlink:
-                try:
-                    dest.symlink_to(skill_source, target_is_directory=True)
-                    print(f"  [OK] [Symlinked] {name}: {dest}")
-                    continue
-                except OSError:
-                    print(f"  [WARN] Symlink failed (requires admin on Windows). Falling back to copy...")
-
-            shutil.copytree(skill_source, dest)
-            print(f"  [OK] [Copied] {name}: {dest}")
-        except Exception as e:
-            print(f"  [ERROR] Failed to install for {name}: {e}")
-
-    print("\n[SUCCESS] Installation complete! Coding Agents will now detect the 'softgnn-advisor' skill automatically.")
+    skill_source = get_skill_source_dir()
+    print(f"Installing Proven skill from: {skill_source}")
+    install_to_target(skill_source, args.target, use_symlink=args.symlink)
+    print("\nDone! Your coding agent will now auto-discover Proven.")
 
 
 if __name__ == "__main__":

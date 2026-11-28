@@ -213,3 +213,84 @@ def test_neo4j_manager_get_all_concepts():
     assert concepts[0]["canonical_name"] == "Convolutional Neural Network"
     assert concepts[0]["aliases"] == ["CNN"]
 
+
+def test_neo4j_socratic_session_and_misconception_lifecycle():
+    # 1. Offline fallback mode verifies state persists via in-memory stores cleanly
+    offline = Neo4jManager.__new__(Neo4jManager)
+    offline.is_connected = False
+    offline.driver = None
+
+    offline.mark_concept_misconception("Backprop", "Confused chain rule sign", user_id="u1")
+    assert offline._misconceptions_store()[("u1", "Backprop")] == "Confused chain rule sign"
+
+    offline.save_lesson_session(
+        user_id="u1",
+        file_name="dl.md",
+        section_title="Sec 1",
+        session_data={
+            "session_id": "s1",
+            "status": "WAITING_SOCRATIC",
+            "current_step_idx": 1,
+            "total_steps": 2,
+            "pending_question": "Why chain rule?",
+            "blackboard_json": "{}",
+        },
+        paused_concept="Backprop",
+    )
+    loaded = offline.get_lesson_session("u1", "dl.md", "Sec 1")
+    assert loaded is not None
+    assert loaded["paused_concept"] == "Backprop"
+    assert loaded["pending_question"] == "Why chain rule?"
+
+    offline.mark_concept_as_learned("Backprop", user_id="u1")
+    assert ("u1", "Backprop") not in offline._misconceptions_store()
+
+    offline.clear_lesson_session("u1", "dl.md", "Sec 1")
+    assert offline.get_lesson_session("u1", "dl.md", "Sec 1") is None
+
+    # 2. Online mock driver verifies Cypher statements & 4-state _fetch_visual_graph fields
+    online = Neo4jManager.__new__(Neo4jManager)
+    online.is_connected = True
+    online.driver = MagicMock()
+    mock_session = MagicMock()
+    online.driver.session.return_value.__enter__.return_value = mock_session
+
+    online.mark_concept_misconception("Backprop", "Sign error", user_id="u1")
+    online.save_lesson_session(
+        user_id="u1",
+        file_name="dl.md",
+        section_title="Sec 1",
+        session_data={"session_id": "s2", "status": "WAITING_SOCRATIC", "pending_question": "Q?"},
+        paused_concept="Backprop",
+    )
+    online.mark_concept_as_learned("Backprop", user_id="u1")
+    queries = [call.args[0] for call in mock_session.run.call_args_list]
+    assert any("MERGE (u)-[m:HAS_MISCONCEPTION]->(c)" in q for q in queries)
+    assert any("MERGE (u)-[:ACTIVE_SESSION]->(s)" in q for q in queries)
+    assert any("MERGE (s)-[:PAUSED_AT]->(c)" in q for q in queries)
+    assert any("DELETE m" in q and "MERGE (u)-[r:HAS_LEARNED]->(c)" in q for q in queries)
+
+    mock_session.run.return_value = [
+        {
+            "id": "Backprop",
+            "description": "Backward pass",
+            "type": "algorithm",
+            "is_main": True,
+            "canonical_name": "Backpropagation",
+            "aliases": ["Backprop"],
+            "learned": False,
+            "has_misconception": True,
+            "misconception_detail": "Sign error",
+            "is_paused_target": True,
+            "paused_question": "Why gradient flows backwards?",
+            "relations": [],
+        }
+    ]
+    graph = online.get_global_visual_graph("u1", "dl.md")
+    assert len(graph["nodes"]) == 1
+    node = graph["nodes"][0]
+    assert node["has_misconception"] is True
+    assert node["misconception_detail"] == "Sign error"
+    assert node["is_paused_target"] is True
+    assert node["paused_question"] == "Why gradient flows backwards?"
+

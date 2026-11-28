@@ -5,9 +5,11 @@ from application.events import ApplicationEvent, EventKind
 
 _EVENT_ALIASES = {
     "status": EventKind.STATUS, "agent_start": EventKind.AGENT_START,
-    "token": EventKind.CHUNK, "chunk": EventKind.CHUNK,
-    "agent_end": EventKind.AGENT_END, "final": EventKind.FINAL,
-    "error": EventKind.ERROR, "trace": EventKind.TRACE,
+    "token": EventKind.CHUNK, "token_delta": EventKind.TOKEN_DELTA, "chunk": EventKind.CHUNK,
+    "agent_end": EventKind.AGENT_END, "visual_action": EventKind.VISUAL_ACTION,
+    "board_action": EventKind.BOARD_ACTION,
+    "socratic_checkpoint": EventKind.SOCRATIC_CHECKPOINT,
+    "final": EventKind.FINAL, "error": EventKind.ERROR, "trace": EventKind.TRACE,
 }
 
 def map_runtime_event(raw: Mapping[str, Any]) -> ApplicationEvent:
@@ -34,5 +36,30 @@ def map_knowledge_graph(raw: Mapping[str, Any] | None) -> KnowledgeGraphView:
     return KnowledgeGraphView(nodes=list(data.get("nodes", []) or []), edges=list(data.get("edges", []) or []))
 
 def map_chat_history(raw: list[Mapping[str, Any]] | None) -> list[ChatTurnView]:
-    """Normalize section history records."""
-    return [ChatTurnView(query=str(x.get("query", "")), answer=str(x.get("answer", ""))) for x in (raw or [])]
+    """Normalize chat & lecture history records."""
+    out: list[ChatTurnView] = []
+    for x in raw or []:
+        query = str(x.get("query", "") or "")
+        answer = str(x.get("answer", x.get("raw_answer", "")) or "")
+        summary = str(x.get("summary", "") or "")
+        raw_ts = x.get("timestamp")
+        ts: int | None = None
+        if raw_ts is not None:
+            try:
+                ts = int(raw_ts)
+            except (TypeError, ValueError):
+                ts = None
+        is_lecture = bool(x.get("is_lecture")) or summary.startswith("[LECTURE]")
+        out.append(
+            ChatTurnView(
+                query=query,
+                answer=answer,
+                id=str(x.get("id", "") or ""),
+                summary=summary,
+                file=str(x.get("file", "") or ""),
+                section=str(x.get("section", "") or ""),
+                timestamp=ts,
+                is_lecture=is_lecture,
+            )
+        )
+    return out

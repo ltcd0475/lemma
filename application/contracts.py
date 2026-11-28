@@ -1,8 +1,4 @@
-"""Typed requests and responses shared by every presentation adapter.
-
-These contracts intentionally contain no Streamlit, database, or LangChain types.
-They form the stable boundary between presentation code and use-case services.
-"""
+"""Typed requests and responses shared by presentation adapters."""
 
 from dataclasses import dataclass, field
 from typing import Any
@@ -22,6 +18,31 @@ class LessonRequest:
     target_file: str
     target_section: str
     step_data: dict[str, Any] = field(default_factory=dict)
+    language: str = "vi"
+    cancel_event: Any = None
+
+
+@dataclass(frozen=True)
+class ResumeLessonRequest:
+    user_id: str
+    target_file: str
+    target_section: str
+    student_reply: str = ""
+    action: str = "answer"
+    selected_box: list[int] | None = None
+    board_answer: str = ""
+    language: str = "vi"
+    cancel_event: Any = None
+
+
+@dataclass(frozen=True)
+class PopFrameRequest:
+    user_id: str
+    target_file: str
+    target_section: str
+    resume_lesson: bool = False
+    language: str = "vi"
+    cancel_event: Any = None
 
 
 @dataclass(frozen=True)
@@ -31,6 +52,12 @@ class QuestionRequest:
     mode: str
     target_file: str = ""
     target_section: str = ""
+    annotated_image_b64: str = ""
+    figure_id: str = ""
+    widget_state: dict[str, Any] = field(default_factory=dict)
+    board_context: dict[str, Any] = field(default_factory=dict)
+    focused_element_id: str = ""
+    language: str = "vi"
 
 
 @dataclass(frozen=True)
@@ -38,6 +65,7 @@ class QuizRequest:
     user_id: str
     target_file: str
     target_section: str
+    language: str = "vi"
 
 
 @dataclass(frozen=True)
@@ -45,6 +73,7 @@ class GradeQuizRequest:
     user_id: str
     quiz: list[dict[str, Any]]
     answers: dict[str, int]
+    language: str = "vi"
 
 
 @dataclass(frozen=True)
@@ -81,6 +110,12 @@ class KnowledgeGraphView:
 class ChatTurnView:
     query: str
     answer: str
+    id: str = ""
+    summary: str = ""
+    file: str = ""
+    section: str = ""
+    timestamp: int | None = None
+    is_lecture: bool = False
 
 
 @dataclass(frozen=True)
@@ -95,6 +130,9 @@ class GradingView:
     correct: int
     total: int
     details: list[dict[str, Any]] = field(default_factory=list)
+    weak_concepts: list[str] = field(default_factory=list)
+    remediation_instruction: str = ""
+    feedback: str = ""
 
 
 @dataclass(frozen=True)

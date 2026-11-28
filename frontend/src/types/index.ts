@@ -3,21 +3,436 @@ export interface DocumentSummary {
   table_of_contents: Record<string, string[]>;
 }
 
+export interface DocumentProgress {
+  total: number;
+  learned: number;
+  percent: number;
+}
+
+export type DepthMode = "deep" | "express";
+
+export type BeatArchetype =
+  | "intuition"
+  | "definition_formula"
+  | "derivation_proof"
+  | "worked_example"
+  | "algorithm_trace"
+  | "comparison"
+  | "synthesis";
+
+export interface TeachingBeatInfo {
+  beat_id: string;
+  title: string;
+  title_en?: string;
+  archetype?: BeatArchetype | string;
+  start_anchor?: string;
+  markdown?: string;
+  start_page?: number | null;
+  end_page?: number | null;
+  needs_simulation?: boolean;
+}
+
+export interface SectionHandoverData {
+  from_section: string;
+  file?: string;
+  key_formulas?: string[];
+  student_insights?: string[];
+  unresolved_notes?: string[];
+  summary_text: string;
+}
+
+export interface ParkedSectionSession {
+  section: string;
+  status: string;
+  current_step_idx: number;
+  total_steps: number;
+  paused_concept?: string;
+  pending_question?: string;
+  depth_mode?: DepthMode;
+}
+
 export interface DocumentDetails {
   file_name: string;
   table_of_contents: Record<string, string[]>;
-  progress: {
-    total: number;
-    learned: number;
-    percent: number;
-  };
+  progress: DocumentProgress;
+  handovers?: SectionHandoverData[];
+  parked_sessions?: ParkedSectionSession[];
+}
+
+export interface SubSectionItem {
+  sub_id: string;
+  title: string;
+  start_page?: number;
+  end_page?: number;
+  raw_text?: string;
+  markdown?: string;
+}
+
+export interface IngestionStatusData {
+  file_name: string;
+  status: "idle" | "processing" | "completed" | "error" | "cancelled";
+  completed: number;
+  total: number;
+  percent: number;
+  sections?: Record<string, "pending" | "processing" | "ready" | "error">;
+  active_section?: string;
+  error?: string | null;
+}
+
+export interface CurriculumStepItem {
+  step_id?: string;
+  step_title?: string;
+  content_focus?: string;
+  required_agents?: string[];
+  seq_id?: number;
+}
+
+export interface VisualHotspot {
+  id: string;
+  label: string;
+  box_2d: number[];
+}
+
+export interface VisualFigure {
+  figure_id: string;
+  title: string;
+  caption?: string;
+  image_url: string;
+  page_number?: number;
+  box_2d?: number[];
+  hotspots?: VisualHotspot[];
+}
+
+export interface PageImageItem {
+  page_number: number;
+  image_url: string;
+}
+
+export interface VisualActionPayload {
+  action: "open_figure" | "spotlight" | "draw_arrow" | "compare_regions" | "clear";
+  figure_id?: string;
+  box_2d?: number[];
+  from_box?: number[];
+  to_box?: number[];
+  student_box?: number[];
+  correct_box?: number[];
+  label?: string;
+}
+
+export interface PedagogicalBeatItem {
+  beat_id: string;
+  markdown_chunk: string;
+  speech_text?: string;
+  visual_action?: VisualActionPayload | null;
+  board_action?: BoardActionItem | null;
+}
+
+export type BoardOpType =
+  | "new_sheet"
+  | "write_eq"
+  | "transform_eq"
+  | "add_node"
+  | "connect"
+  | "trace_step"
+  | "emphasize"
+  | "strike_out"
+  | "note"
+  | "fill_blank"
+  | "pin_excerpt"
+  | "pin_figure"
+  | "pin_simulation";
+
+export interface BoardActionItem {
+  op: BoardOpType | "trace_table";
+  id: string;
+  sheet_id?: string;
+  sheet_kind?: "teacher" | "side" | "student";
+  title?: string;
+  insert_after?: string;
+  step_no?: number | null;
+  narration?: string;
+  latex?: string;
+  from_id?: string;
+  focus?: string;
+  note?: string;
+  reason?: string;
+  label?: string;
+  concept_id?: string;
+  to_id?: string;
+  row?: number | null;
+  col?: number | null;
+  table_id?: string;
+  headers?: string[];
+  row_values?: string[];
+  rows?: string[][];
+  target_id?: string;
+  style?: string;
+  color?: string;
+  tone?: string;
+  text?: string;
+  prompt_latex?: string;
+  blank_placeholder?: string;
+  expected?: string;
+  choices?: string[];
+  hint?: string;
+  markdown?: string;
+  section_ref?: string;
+  page_number?: number | null;
+  source_kind?: "ai" | "student";
+  figure_id?: string;
+  image_url?: string;
+  crop_box?: number[] | null;
+  caption?: string;
+  visual_action?: VisualActionPayload | null;
+  annotations?: BoardActionItem[];
+  struck_out?: boolean;
+  strike_reason?: string;
+  filled_value?: string;
+  filled_correct?: boolean;
+  simulation_id?: string;
+  simulation?: InteractiveSimulationData | null;
+  preset_params?: Record<string, number> | null;
+  challenge?: Record<string, unknown> | null;
+}
+
+export interface BoardSheetItem {
+  sheet_id: string;
+  title: string;
+  sheet_kind?: "teacher" | "side" | "student";
+  items: BoardActionItem[];
+}
+
+export interface BoardStateData {
+  active_sheet_id: string;
+  sheets: BoardSheetItem[];
+}
+
+export interface BoardSnapshotData {
+  boardState: BoardStateData;
+  activeTab: "scratchpad" | "simulation" | "graph" | "quiz";
+  visualAction?: VisualActionPayload | null;
+  capturedAtLabel?: string;
+}
+
+export interface LessonSummaryCardData {
+  section: string;
+  mastered_concepts: string[];
+  unresolved_concepts: string[];
+  sheets_count: number;
+  handover_digest?: SectionHandoverData;
+  depth_mode?: DepthMode;
+  next_section?: string;
+  sub_id?: string;
+  sub_title?: string;
+  stage_idx?: number;
+  total_stages?: number;
+  next_sub_title?: string;
+}
+
+export interface SimulationParameterItem {
+  name: string;
+  label: string;
+  min_val: number;
+  max_val: number;
+  default_val: number;
+  step: number;
+  unit?: string;
+}
+
+export interface InteractiveSimulationData {
+  simulation_id: string;
+  title: string;
+  concept_id?: string;
+  description?: string;
+  html_code: string;
+  parameters?: SimulationParameterItem[];
+  teacher_preset?: Record<string, number>;
+  challenge_prompt?: string;
+  target_param?: string;
+  target_value?: number | null;
+  target_tolerance?: number;
+}
+
+export interface SectionDetail {
+  section: string;
+  chapter?: string;
+  parent_id: string;
+  seq_id: number;
+  start_page?: number | null;
+  end_page?: number | null;
+  ingestion_status?: "pending" | "processing" | "ready" | "error";
+  subsections?: SubSectionItem[];
+  teaching_beats?: TeachingBeatInfo[];
+  page_content: string;
+  main_entities: string[];
+  anchor_nodes: string[];
+  curriculum_steps: CurriculumStepItem[];
+  questions: string[];
+  figures?: VisualFigure[];
+  page_images?: PageImageItem[];
+  learned_prerequisites: string[];
+  unlearned_prerequisites: string[];
+  next_section?: string;
+  anticipatory_bridge?: {
+    from_section?: string;
+    target_section?: string;
+    bridge_note?: string;
+  } | null;
+  handover?: SectionHandoverData | null;
+  parked_session?: ParkedSectionSession | null;
+}
+
+export interface GraphNodeItem {
+  id: string;
+  label: string;
+  display_label?: string;
+  title?: string;
+  type?: string;
+  learned: boolean;
+  is_main?: boolean;
+  canonical_name?: string;
+  aliases?: string[];
+  has_misconception?: boolean;
+  misconception_detail?: string;
+  is_paused_target?: boolean;
+  paused_question?: string;
+  retrievability?: number | null;
+  next_review_ms?: number | null;
+}
+
+export interface PedagogicalStackFrameInfo {
+  frame_id: string;
+  depth: number;
+  frame_type: "course" | "main" | "section" | "side";
+  topic: string;
+  focused_element_id?: string;
+  parent_sheet_id?: string;
+  board_sheet_id?: string;
+  compacted_summary?: string;
+  return_digest?: string;
+  status?: "active" | "popped";
+}
+
+export interface RestoredAgentMessage {
+  agent_name: string;
+  role?: string;
+  content: string;
+}
+
+export interface ActiveLessonSession {
+  session_id?: string;
+  file: string;
+  section: string;
+  status: string;
+  depth_mode?: DepthMode;
+  current_step_idx: number;
+  total_steps: number;
+  paused_agent?: string;
+  next_agent?: string;
+  paused_concept?: string;
+  pending_question: string;
+  target_figure_id?: string;
+  target_hotspot_label?: string;
+  target_box?: number[] | null;
+  board_state?: BoardStateData | null;
+  pending_blank?: BoardActionItem | null;
+  call_stack?: PedagogicalStackFrameInfo[];
+  active_frame?: PedagogicalStackFrameInfo | null;
+  restored_messages?: RestoredAgentMessage[];
+}
+
+export interface GraphEdgeItem {
+  source: string;
+  target: string;
+  label: string;
+}
+
+export interface KnowledgeGraphData {
+  file_name: string;
+  nodes: GraphNodeItem[];
+  edges: GraphEdgeItem[];
+}
+
+export interface QuizQuestionItem {
+  question: string;
+  options: string[];
+  answer_idx: number;
+  explanation: string;
+  concept_id?: string;
+  difficulty?: "easy" | "medium" | "hard";
+}
+
+export interface GradingResultData {
+  score: number;
+  correct: number;
+  total: number;
+  details: Array<Record<string, unknown>>;
+  weak_concepts: string[];
+  remediation_instruction: string;
+  feedback: string;
+}
+
+export interface SourceBriefingData {
+  file_name: string;
+  synopsis: string;
+  key_themes: string[];
+  podcast_script: string;
+  error?: string | null;
+}
+
+export interface PrerequisiteCheckPayload {
+  target_file: string;
+  target_section: string;
+  concepts: string[];
+  learned_prerequisites: string[];
+  unlearned_prerequisites: string[];
 }
 
 export interface HealthComponentStatus {
-  status: "connected" | "error";
+  status: "connected" | "local_disk" | "error";
   details?: string;
   response?: string;
   error?: string;
+}
+
+export interface UserProfileItem {
+  user_id: string;
+  display_name: string;
+  goal?: string;
+  preferred_language?: "vi" | "en";
+  created_at?: number | null;
+  cognitive_profile?: Record<string, unknown>;
+  due_count?: number;
+  learned_count?: number;
+}
+
+export interface FsrsDueCardItem {
+  concept_id: string;
+  label: string;
+  display_label?: string;
+  canonical_name: string;
+  description?: string;
+  source_file?: string;
+  section?: string;
+  retrievability: number;
+  stability: number;
+  difficulty: number;
+  reps: number;
+  lapses: number;
+  next_review_ms: number;
+  has_misconception?: boolean;
+  misconception_detail?: string;
+  prerequisites?: string[];
+  interval_previews?: Record<string, string>;
+}
+
+export interface FsrsReviewResponse {
+  status?: string;
+  concept_id: string;
+  retrievability?: number;
+  due_count: number;
+  boosted_prerequisites?: string[];
+  interval_previews?: Record<string, string>;
 }
 
 export interface HealthStatus {
@@ -29,16 +444,65 @@ export interface HealthStatus {
   };
 }
 
+export interface ChatHistoryTurnItem {
+  id: string;
+  query: string;
+  answer: string;
+  summary?: string;
+  file?: string;
+  section?: string;
+  timestamp?: number | null;
+  is_lecture?: boolean;
+}
+
 export interface ChatMessage {
   id: string;
   role: "user" | "assistant" | "tutor";
   content: string;
   timestamp: string;
-  mode?: "GLOBAL_QA" | "LOCAL_QA" | "LEARNING";
+  mode?: "AUTO_QA" | "GLOBAL_QA" | "LOCAL_QA" | "LEARNING";
   metadata?: {
     sources?: string[];
+    scope_tier?: "section" | "document" | "library";
+    scope_label?: string;
+    matched_sections?: string[];
+    verified_concepts?: string[];
+    agent_name?: string;
+    visual_beats?: PedagogicalBeatItem[];
+    visual_actions?: VisualActionPayload[];
+    board_actions?: BoardActionItem[];
+    board_snapshot?: BoardSnapshotData | null;
+    is_streaming?: boolean;
+    is_summary_card?: boolean;
+    summary_card?: LessonSummaryCardData;
+    full_notes?: string;
+    simulation?: InteractiveSimulationData;
+    is_return_digest?: boolean;
+    return_digest?: string;
+    frame_type?: "course" | "main" | "section" | "side";
+    frame_tier?: "course" | "section" | "side";
+    delegated_from_section?: string;
+    section_scope?: string;
+    session?: ActiveLessonSession;
+    board_state?: BoardStateData;
+    stack_event?: string;
     [key: string]: unknown;
   };
+}
+
+export interface TutorSuggestionChip {
+  id: string;
+  label: string;
+  kind: "chat" | "action";
+  prompt?: string;
+  action?:
+    | "reopen_pop"
+    | "start_lesson"
+    | "hint_checkpoint"
+    | "pop_stack"
+    | "open_fsrs"
+    | "open_quiz"
+    | "open_simulation";
 }
 
 export interface ProactiveNudge {
