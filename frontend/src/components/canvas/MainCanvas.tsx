@@ -52,6 +52,16 @@ const SimulationSandbox = React.lazy(() =>
 
 export type OmniBoardTab = "scratchpad" | "simulation" | "graph" | "quiz";
 
+import {
+  ArrowLeft as CourseBackIcon,
+  FileText as CourseDocIcon,
+  Layers as CourseLayersIcon,
+  Loader2 as CourseLoaderIcon,
+  Plus as CoursePlusIcon,
+  X as CourseRemoveIcon,
+} from "lucide-react";
+import { CourseHubGrid } from "./CourseHubGrid";
+
 interface MainCanvasProps {
   documentDetails: DocumentDetails | null;
   sections: SectionDetail[];
@@ -117,6 +127,17 @@ interface MainCanvasProps {
   depthMode?: DepthMode;
   onDepthModeChange?: (mode: DepthMode) => void;
   activeSession?: ActiveLessonSession | null;
+  courses?: import("../../types").CourseWorkspaceItem[];
+  selectedCourseId?: string;
+  selectedDocument?: string;
+  onOpenCourse?: (courseId: string, preferredDocId?: string) => void;
+  onBackToCourseHub?: () => void;
+  onOpenCourseUpload?: (mode: "create_course" | "add_to_course", courseId?: string) => void;
+  onRenameCourse?: (courseId: string, newTitle: string) => Promise<void> | void;
+  onDeleteCourse?: (courseId: string) => Promise<void> | void;
+  onSelectCourseDoc?: (docId: string) => void;
+  onRemoveCourseDoc?: (docId: string) => Promise<void> | void;
+  onOpenCourseFsrs?: (courseId: string) => void;
   activeSubsectionIdx?: number;
   completedSubKeys?: string[];
   onSelectSubsection?: (section: string, subIdx: number) => void;
@@ -195,6 +216,17 @@ export const MainCanvas: React.FC<MainCanvasProps> = ({
   depthMode = "deep",
   onDepthModeChange,
   activeSession = null,
+  courses = [],
+  selectedCourseId = "",
+  selectedDocument = "",
+  onOpenCourse,
+  onBackToCourseHub,
+  onOpenCourseUpload,
+  onRenameCourse,
+  onDeleteCourse,
+  onSelectCourseDoc,
+  onRemoveCourseDoc,
+  onOpenCourseFsrs,
   activeSubsectionIdx = 0,
   completedSubKeys = [],
   onSelectSubsection,
@@ -216,6 +248,7 @@ export const MainCanvas: React.FC<MainCanvasProps> = ({
   const [revealedFsrsConceptId, setRevealedFsrsConceptId] = useState<string | null>(null);
   const [isSubmittingFsrs, setIsSubmittingFsrs] = useState(false);
   const [fsrsFeedbackNotice, setFsrsFeedbackNotice] = useState<string | null>(null);
+  const [confirmRemoveDocId, setConfirmRemoveDocId] = useState<string | null>(null);
 
   const effectiveQuizSubMode = quizSubMode ?? localQuizSubMode;
   const setEffectiveQuizSubMode = (mode: "quiz" | "fsrs") => {
@@ -303,8 +336,131 @@ export const MainCanvas: React.FC<MainCanvasProps> = ({
     },
   ];
 
+  const activeCourse = courses.find((c) => c.course_id === selectedCourseId) || null;
+  if (!selectedCourseId && onOpenCourse && onOpenCourseUpload) {
+    return (
+      <CourseHubGrid
+        courses={courses}
+        onOpenCourse={onOpenCourse}
+        onOpenUploadModal={onOpenCourseUpload}
+        onRenameCourse={onRenameCourse || (async () => {})}
+        onDeleteCourse={onDeleteCourse || (async () => {})}
+        onOpenCourseFsrs={onOpenCourseFsrs}
+      />
+    );
+  }
+
   return (
     <div className="flex flex-col h-full bg-white">
+      {/* Space 2 Course Workspace Navigation & Multi-File Switcher */}
+      {selectedCourseId && (
+        <div className="px-3.5 py-2 border-b border-[#E2E7F0] bg-[#FAFBFD] flex flex-wrap items-center justify-between gap-2 shrink-0">
+          <div className="flex items-center gap-2 min-w-0">
+            {onBackToCourseHub && (
+              <button
+                type="button"
+                onClick={onBackToCourseHub}
+                className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-white hover:bg-[#EFF6FF] border border-[#E2E7F0] hover:border-[#BFDBFE] text-xs font-semibold text-[#0B0D12] hover:text-[#1D4ED8] whitespace-nowrap transition-colors shrink-0"
+              >
+                <CourseBackIcon className="w-3.5 h-3.5" strokeWidth={1.9} />
+                <span>{tx("Các môn", "Courses")}</span>
+              </button>
+            )}
+            <div className="flex items-center gap-1.5 min-w-0">
+              <CourseLayersIcon className="w-3.5 h-3.5 text-[#1D4ED8] shrink-0" strokeWidth={1.85} />
+              <span
+                className="text-xs font-bold text-[#0B0D12] truncate max-w-[180px] sm:max-w-[260px]"
+                title={activeCourse?.title || selectedDocument}
+              >
+                {activeCourse?.title || selectedDocument}
+              </span>
+            </div>
+          </div>
+
+          <div className="flex items-center gap-1.5 overflow-x-auto max-w-full [scrollbar-width:none] [&::-webkit-scrollbar]:hidden">
+            {(activeCourse?.documents || []).map((doc) => {
+              const isActiveDoc = doc.doc_id === selectedDocument;
+              const isBusyDoc =
+                doc.ingestion_status === "processing" || doc.ingestion_status === "queued";
+              const isConfirmRem = confirmRemoveDocId === doc.doc_id;
+              return (
+                <div
+                  key={doc.doc_id}
+                  className={`inline-flex items-center rounded-lg border text-xs shrink-0 transition-colors ${
+                    isActiveDoc
+                      ? "bg-[#0B0D12] text-white border-[#0B0D12] font-semibold"
+                      : "bg-white text-[#4B5565] hover:text-[#0B0D12] border-[#E2E7F0] hover:border-[#CBD5E1]"
+                  }`}
+                >
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setConfirmRemoveDocId(null);
+                      onSelectCourseDoc?.(doc.doc_id);
+                    }}
+                    title={doc.original_filename || doc.display_name}
+                    className="inline-flex items-center gap-1.5 px-2.5 py-1 max-w-[190px]"
+                  >
+                    {isBusyDoc ? (
+                      <CourseLoaderIcon className="w-3 h-3 animate-spin shrink-0" />
+                    ) : (
+                      <CourseDocIcon className="w-3 h-3 shrink-0" strokeWidth={1.75} />
+                    )}
+                    <span className="truncate">{doc.display_name}</span>
+                  </button>
+                  {onRemoveCourseDoc && !isConfirmRem && (
+                    <button
+                      type="button"
+                      onClick={() => setConfirmRemoveDocId(doc.doc_id)}
+                      title={tx("Xóa file khỏi môn này", "Remove file from course")}
+                      className={`pr-1.5 pl-0.5 py-1 transition-colors ${
+                        isActiveDoc
+                          ? "text-white/70 hover:text-white"
+                          : "text-[#94A3B8] hover:text-[#BE123C]"
+                      }`}
+                    >
+                      <CourseRemoveIcon className="w-3 h-3" strokeWidth={1.9} />
+                    </button>
+                  )}
+                  {onRemoveCourseDoc && isConfirmRem && (
+                    <span className="inline-flex items-center gap-1 pr-1.5 pl-1 border-l border-[#E2E7F0]">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setConfirmRemoveDocId(null);
+                          void onRemoveCourseDoc(doc.doc_id);
+                        }}
+                        className="px-1.5 py-0.5 rounded bg-[#BE123C] text-white text-[10px] font-semibold"
+                      >
+                        {tx("Xóa", "Del")}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setConfirmRemoveDocId(null)}
+                        className="px-1 py-0.5 rounded bg-white text-[#4B5565] text-[10px]"
+                      >
+                        {tx("Hủy", "No")}
+                      </button>
+                    </span>
+                  )}
+                </div>
+              );
+            })}
+
+            {onOpenCourseUpload && (
+              <button
+                type="button"
+                onClick={() => onOpenCourseUpload("add_to_course", selectedCourseId)}
+                className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border border-dashed border-[#CBD5E1] hover:border-[#1D4ED8] bg-white hover:bg-[#EFF6FF] text-xs font-medium text-[#1D4ED8] whitespace-nowrap shrink-0 transition-colors"
+              >
+                <CoursePlusIcon className="w-3 h-3" strokeWidth={2} />
+                <span>{tx("Thêm file", "Add file")}</span>
+              </button>
+            )}
+          </div>
+        </div>
+      )}
+
       {/* Omni-Board Top Surface Switcher & Lesson Actions */}
       <div className="flex flex-wrap items-center justify-between gap-2 px-3.5 py-2.5 border-b border-[#E2E7F0]">
         <nav aria-label={tx("Chế độ bảng", "Workspace Mode")} className="flex flex-wrap items-center gap-1.5">
@@ -496,6 +652,39 @@ export const MainCanvas: React.FC<MainCanvasProps> = ({
 
         {/* SURFACE 1: LIVE UNIFIED WHITEBOARD SCRATCHPAD */}
         {displayedTab === "scratchpad" && (
+          activeCourse && activeCourse.documents.length === 0 ? (
+            <div className="flex-1 min-h-0 flex items-center justify-center p-6 bg-[#FAFBFD]">
+              <div className="max-w-md w-full rounded-2xl bg-white border border-[#E2E7F0] p-7 text-center space-y-3.5 shadow-[0_1px_2px_rgba(11,13,18,0.03)]">
+                <div className="w-11 h-11 rounded-xl bg-[#EFF6FF] border border-[#BFDBFE] text-[#1D4ED8] flex items-center justify-center mx-auto">
+                  <CourseDocIcon className="w-5 h-5" strokeWidth={1.75} />
+                </div>
+                <div className="space-y-1">
+                  <h3 className="text-sm font-bold text-[#0B0D12]">
+                    {tx(
+                      `Workspace "${activeCourse.title}" chưa có tài liệu`,
+                      `"${activeCourse.title}" workspace has no files yet`
+                    )}
+                  </h3>
+                  <p className="text-xs text-[#4B5565] leading-relaxed">
+                    {tx(
+                      "Thêm giáo trình, slide bài giảng hoặc ghi chú (.pdf, .md, .docx, .pptx) vào môn này để hệ thống tự dựng Mục lục, Knowledge Graph và Bảng nháp.",
+                      "Add textbooks, slides, or notes (.pdf, .md, .docx, .pptx) to this course to build its curriculum outline, Knowledge Graph, and Chalkboard."
+                    )}
+                  </p>
+                </div>
+                {onOpenCourseUpload && (
+                  <button
+                    type="button"
+                    onClick={() => onOpenCourseUpload("add_to_course", selectedCourseId)}
+                    className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-[#0B0D12] hover:bg-[#1D4ED8] text-white text-xs font-semibold transition-colors"
+                  >
+                    <CoursePlusIcon className="w-3.5 h-3.5" strokeWidth={2} />
+                    <span>{tx("Nạp tài liệu vào môn này", "Add files to this course")}</span>
+                  </button>
+                )}
+              </div>
+            </div>
+          ) : (
           <div className="flex flex-col flex-1 min-h-0">
             {activeSubsections.length >= 2 && !timeTravelSnapshot && (
               <div className="px-3.5 py-2 border-b border-[#E2E7F0] bg-[#FAFBFD] flex items-center gap-1.5 overflow-x-auto shrink-0">
@@ -656,6 +845,7 @@ export const MainCanvas: React.FC<MainCanvasProps> = ({
               />
             </div>
           </div>
+          )
         )}
 
         {/* SURFACE 2: STANDALONE SIMULATION VIEW */}

@@ -10,6 +10,9 @@ class IngestDocumentRequest:
     file_name: str
     user_id: str = "local_user"
     file_bytes: bytes | None = None
+    course_id: str = ""
+    course_title: str = ""
+    display_name: str = ""
 
 
 @dataclass(frozen=True)
@@ -58,6 +61,7 @@ class QuestionRequest:
     board_context: dict[str, Any] = field(default_factory=dict)
     focused_element_id: str = ""
     language: str = "vi"
+    course_id: str = ""
 
 
 @dataclass(frozen=True)

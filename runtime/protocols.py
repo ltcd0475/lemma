@@ -46,6 +46,73 @@ def has_whole_doc_intent(query: str) -> bool:
     )
 
 
+def has_cross_course_intent(query: str) -> bool:
+    """Detect whether the learner asks to compare or search across multiple courses / the whole library."""
+    low = str(query or "").lower()
+    return any(
+        kw in low
+        for kw in (
+            "các môn",
+            "giữa các môn",
+            "môn khác",
+            "tất cả môn",
+            "tất cả các môn",
+            "toàn bộ kho",
+            "across courses",
+            "other course",
+            "compare courses",
+            "all courses",
+        )
+    )
+
+
+def has_workspace_wide_intent(query: str) -> bool:
+    """Detect whether the learner asks across multiple files inside the active Course Workspace."""
+    low = str(query or "").lower()
+    return any(
+        kw in low
+        for kw in (
+            "cả môn",
+            "toàn môn",
+            "toàn bộ môn",
+            "các file trong môn",
+            "file khác trong môn",
+            "file còn lại",
+            "tài liệu khác trong môn",
+            "giữa các file",
+            "slide và sách",
+            "whole course",
+            "across workspace",
+            "other file in course",
+        )
+    )
+
+
+def has_course_nav_intent(query: str) -> bool:
+    """Detect explicit natural-language intent to open/switch into a Course Workspace from Sảnh chính."""
+    low = str(query or "").lower().strip()
+    if not low:
+        return False
+    return any(
+        kw in low
+        for kw in (
+            "vào môn",
+            "mở môn",
+            "chọn môn",
+            "chuyển sang môn",
+            "học môn",
+            "bắt đầu môn",
+            "bắt đầu học môn",
+            "vào lớp",
+            "open course",
+            "enter course",
+            "switch to course",
+            "go to course",
+            "study course",
+        )
+    )
+
+
 def has_exercise_intent(query: str) -> bool:
     """Detect whether the learner asks for an interactive practice problem or drill."""
     low = str(query or "").lower()

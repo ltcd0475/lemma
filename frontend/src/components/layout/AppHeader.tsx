@@ -18,7 +18,12 @@ import {
   Users,
   X,
 } from "lucide-react";
-import type { DocumentSummary, HealthStatus, UserProfileItem } from "../../types";
+import type {
+  CourseWorkspaceItem,
+  DocumentSummary,
+  HealthStatus,
+  UserProfileItem,
+} from "../../types";
 import { deleteDocument, uploadDocument } from "../../services/api";
 import { useI18n, type AppLanguage } from "../../i18n";
 
@@ -36,6 +41,10 @@ interface AppHeaderProps {
   onDeleteUser: (userId: string) => Promise<void> | void;
   onResetUser: (userId: string) => Promise<void> | void;
   onSelectLanguage?: (language: AppLanguage) => void;
+  courses?: CourseWorkspaceItem[];
+  selectedCourseId?: string;
+  onSelectCourse?: (courseId: string, preferredDocId?: string) => void;
+  onOpenUploadModal?: (mode: "create_course" | "add_to_course", courseId?: string) => void;
 }
 
 export const AppHeader: React.FC<AppHeaderProps> = ({
@@ -52,6 +61,10 @@ export const AppHeader: React.FC<AppHeaderProps> = ({
   onDeleteUser,
   onResetUser,
   onSelectLanguage,
+  courses = [],
+  selectedCourseId = "",
+  onSelectCourse,
+  onOpenUploadModal,
 }) => {
   const { lang, setLang, tx } = useI18n();
   const [isUploadOpen, setIsUploadOpen] = useState(false);
@@ -228,49 +241,110 @@ export const AppHeader: React.FC<AppHeaderProps> = ({
             </span>
           </div>
 
-          {/* Document Selector & Upload Controls */}
+          {/* Course / Document Selector & Upload Controls */}
           <div className="flex items-center gap-2 min-w-0">
-            <div className="flex items-center gap-1.5 min-w-0 bg-[#F8FAFC] px-2.5 py-1.5 rounded-lg border border-[#E2E7F0]">
-              <BookOpen className="w-3.5 h-3.5 text-[#4B5565] shrink-0" strokeWidth={1.75} />
-              <select
-                id="document-selector"
-                name="document_selector"
-                value={selectedDocument}
-                onChange={(e) => {
-                  setConfirmDeleteDoc(null);
-                  onSelectDocument(e.target.value);
-                }}
-                aria-label={tx("Chọn tài liệu học tập", "Select study document")}
-                className="bg-transparent text-xs font-medium text-[#0B0D12] focus:outline-none cursor-pointer pr-1 min-w-0 max-w-[140px] sm:max-w-[190px] lg:max-w-[240px]"
-              >
-                {documents.length === 0 ? (
-                  <option value="" className="bg-white text-[#697586]">
-                    {tx("Chưa có tài liệu nào", "No documents uploaded")}
-                  </option>
-                ) : (
-                  documents.map((doc) => (
-                    <option key={doc.file_name} value={doc.file_name} className="bg-white text-[#0B0D12]">
-                      {doc.file_name}
-                    </option>
-                  ))
+            {onSelectCourse ? (
+              <>
+                {selectedCourseId && (
+                  <button
+                    type="button"
+                    onClick={() => onSelectCourse("")}
+                    title={tx("Quay lại Sảnh chính", "Back to Course Hub")}
+                    className="hidden sm:inline-flex items-center gap-1 px-2 py-1 rounded-lg bg-[#F8FAFC] hover:bg-[#EFF6FF] border border-[#E2E7F0] text-[11px] font-medium text-[#0B0D12] hover:text-[#1D4ED8] whitespace-nowrap transition-colors"
+                  >
+                    <Layers className="w-3.5 h-3.5 text-[#1D4ED8]" strokeWidth={1.75} />
+                    <span>{tx("Sảnh chính", "Hub")}</span>
+                  </button>
                 )}
-              </select>
-            </div>
+                <div className="flex items-center gap-1.5 min-w-0 bg-[#F8FAFC] px-2.5 py-1.5 rounded-lg border border-[#E2E7F0]">
+                  <BookOpen className="w-3.5 h-3.5 text-[#4B5565] shrink-0" strokeWidth={1.75} />
+                  <select
+                    id="course-selector"
+                    name="course_selector"
+                    value={selectedCourseId}
+                    onChange={(e) => {
+                      setConfirmDeleteDoc(null);
+                      onSelectCourse(e.target.value);
+                    }}
+                    aria-label={tx("Chọn môn học", "Select course workspace")}
+                    className="bg-transparent text-xs font-medium text-[#0B0D12] focus:outline-none cursor-pointer pr-1 min-w-0 max-w-[160px] sm:max-w-[220px]"
+                  >
+                    <option value="" className="bg-white text-[#4B5565]">
+                      {tx("Sảnh chính · Tất cả môn học", "Course Hub · All courses")}
+                    </option>
+                    {courses.map((course) => (
+                      <option key={course.course_id} value={course.course_id} className="bg-white text-[#0B0D12]">
+                        {course.title} ({course.doc_count})
+                      </option>
+                    ))}
+                  </select>
+                </div>
 
-            <button
-              type="button"
-              onClick={() => setIsUploadOpen(true)}
-              title={tx(
-                "Tải tài liệu mới (.md, .txt, .pdf, .pptx, .ppt, .docx)",
-                "Upload new document (.md, .txt, .pdf, .pptx, .ppt, .docx)"
-              )}
-              className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-[#0B0D12] hover:bg-[#1D4ED8] text-white text-[11px] font-medium whitespace-nowrap transition-all duration-150 ease-[cubic-bezier(0.16,1,0.3,1)] active:scale-[0.985]"
-            >
-              <Plus className="w-3.5 h-3.5" strokeWidth={2} />
-              <span className="hidden sm:inline">{tx("Tài liệu", "Upload")}</span>
-            </button>
+                <button
+                  type="button"
+                  onClick={() =>
+                    onOpenUploadModal
+                      ? onOpenUploadModal(selectedCourseId ? "add_to_course" : "create_course", selectedCourseId)
+                      : setIsUploadOpen(true)
+                  }
+                  title={
+                    selectedCourseId
+                      ? tx("Thêm tài liệu vào môn đang học", "Add files to active course")
+                      : tx("Tạo môn học mới & Nạp tài liệu", "Create course & upload files")
+                  }
+                  className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-[#0B0D12] hover:bg-[#1D4ED8] text-white text-[11px] font-medium whitespace-nowrap transition-all duration-150 active:scale-[0.985]"
+                >
+                  <Plus className="w-3.5 h-3.5" strokeWidth={2} />
+                  <span className="hidden sm:inline">
+                    {selectedCourseId ? tx("Thêm file", "Add file") : tx("Tạo môn", "New course")}
+                  </span>
+                </button>
+              </>
+            ) : (
+              <>
+                <div className="flex items-center gap-1.5 min-w-0 bg-[#F8FAFC] px-2.5 py-1.5 rounded-lg border border-[#E2E7F0]">
+                  <BookOpen className="w-3.5 h-3.5 text-[#4B5565] shrink-0" strokeWidth={1.75} />
+                  <select
+                    id="document-selector"
+                    name="document_selector"
+                    value={selectedDocument}
+                    onChange={(e) => {
+                      setConfirmDeleteDoc(null);
+                      onSelectDocument(e.target.value);
+                    }}
+                    aria-label={tx("Chọn tài liệu học tập", "Select study document")}
+                    className="bg-transparent text-xs font-medium text-[#0B0D12] focus:outline-none cursor-pointer pr-1 min-w-0 max-w-[140px] sm:max-w-[190px] lg:max-w-[240px]"
+                  >
+                    {documents.length === 0 ? (
+                      <option value="" className="bg-white text-[#697586]">
+                        {tx("Chưa có tài liệu nào", "No documents uploaded")}
+                      </option>
+                    ) : (
+                      documents.map((doc) => (
+                        <option key={doc.file_name} value={doc.file_name} className="bg-white text-[#0B0D12]">
+                          {doc.file_name}
+                        </option>
+                      ))
+                    )}
+                  </select>
+                </div>
 
-            {selectedDocument && !isConfirmingDelete && (
+                <button
+                  type="button"
+                  onClick={() => setIsUploadOpen(true)}
+                  title={tx(
+                    "Tải tài liệu mới (.md, .txt, .pdf, .pptx, .ppt, .docx)",
+                    "Upload new document (.md, .txt, .pdf, .pptx, .ppt, .docx)"
+                  )}
+                  className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-[#0B0D12] hover:bg-[#1D4ED8] text-white text-[11px] font-medium whitespace-nowrap transition-all duration-150 ease-[cubic-bezier(0.16,1,0.3,1)] active:scale-[0.985]"
+                >
+                  <Plus className="w-3.5 h-3.5" strokeWidth={2} />
+                  <span className="hidden sm:inline">{tx("Tài liệu", "Upload")}</span>
+                </button>
+              </>
+            )}
+
+            {!onSelectCourse && selectedDocument && !isConfirmingDelete && (
               <button
                 type="button"
                 onClick={() => setConfirmDeleteDoc(selectedDocument)}
@@ -282,7 +356,7 @@ export const AppHeader: React.FC<AppHeaderProps> = ({
               </button>
             )}
 
-            {isConfirmingDelete && (
+            {!onSelectCourse && isConfirmingDelete && (
               <div className="flex items-center gap-1 pl-1 border-l border-[#E2E7F0]">
                 <button
                   type="button"

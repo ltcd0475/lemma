@@ -14,10 +14,13 @@ from runtime.protocols import (
     clean_think_tags,
     coerce_text_content,
     extract_professor_directives,
+    has_course_nav_intent,
+    has_cross_course_intent,
     has_cross_doc_intent,
     has_exercise_intent,
     has_remediation_intent,
     has_whole_doc_intent,
+    has_workspace_wide_intent,
     normalize_board_action,
     parse_json_list,
     parse_json_object,
@@ -642,6 +645,7 @@ class SupportAgent:
         allow_escalate: bool = False,
         current_scope_tier: str = "section",
         is_course_trunk: bool = False,
+        is_global_hub: bool = False,
         language: str = "vi",
     ) -> dict:
         ui_lang = normalize_lang(language)
@@ -649,6 +653,8 @@ class SupportAgent:
         lang_rule = tutor_language_rule(ui_lang, allow_query_override=True, effective_lang=eff_lang)
         lang_word = "English" if eff_lang == "en" else "Vietnamese"
 
+        if is_global_hub:
+            is_course_trunk = True
         if is_course_trunk:
             board_context = None
             focused_element_id = ""
@@ -671,13 +677,21 @@ class SupportAgent:
             if allow_escalate
             else ""
         )
-        course_trunk_instruction = (
-            f"\n        [COURSE TRUNK MODE — {tr(eff_lang, 'MẠCH CHÍNH TOÀN MÔN', 'COURSE TRUNK OVERVIEW')}]: You are on Frame 0 (Course Trunk), NOT inside a section chalkboard Pop. "
-            "Do NOT start a section lecture, return empty \"board_actions\": [], and NEVER mention `#blank_step_...` or ask the learner to fill blanks on the board. "
-            f"Reply concisely in {lang_word} (2-3 sentences for greetings, summarizing completed/parked sections and inviting cross-chapter Q&A or reopening the Section Pop)."
-            if is_course_trunk
-            else ""
-        )
+        if is_global_hub:
+            course_trunk_instruction = (
+                f"\n        [GLOBAL STUDY ADVISOR — {tr(eff_lang, 'SẢNH CHÍNH ĐA MÔN', 'LEVEL 0 COURSE HUB')}]: "
+                "You are the cross-course Global Study Advisor at Sảnh chính, NOT inside any single course or section chalkboard. "
+                "Use [GLOBAL COURSE CATALOG & PROGRESS DIGEST] and cross-course excerpts in [MACRO CONTEXT] to compare courses, recommend study order, and cite readable `Course Title · File Name` labels. "
+                f"Return empty \"board_actions\": [], never mention `#blank_step_...`, and reply concisely in {lang_word}."
+            )
+        elif is_course_trunk:
+            course_trunk_instruction = (
+                f"\n        [COURSE TRUNK MODE — {tr(eff_lang, 'MẠCH CHÍNH TOÀN MÔN', 'COURSE TRUNK OVERVIEW')}]: You are on Frame 0 (Course Trunk), NOT inside a section chalkboard Pop. "
+                "Do NOT start a section lecture, return empty \"board_actions\": [], and NEVER mention `#blank_step_...` or ask the learner to fill blanks on the board. "
+                f"Synthesize across all files in this Course Workspace when present, summarize completed/parked sections, and reply concisely in {lang_word}."
+            )
+        else:
+            course_trunk_instruction = ""
         exercise_instruction = ""
         if is_scratch_review:
             exercise_instruction = (
@@ -937,6 +951,7 @@ class RuntimeEngine:
         focused_element_id: str = "",
         language: str = "",
         cancel_event: Any = None,
+        course_id: str = "",
     ):
         """
         - Reason: Unified entry point for all UI interactions.
@@ -1129,7 +1144,7 @@ class RuntimeEngine:
                     if not side_res.get("error"):
                         return side_res
 
-            # 1-3. Fetch 3-tier Auto-Scoped Hybrid Memory, Anchor Context, and Neo4j Graph Context
+            # 1-3. Fetch 4-tier Auto-Scoped Hybrid Memory, Anchor Context, and Neo4j Graph Context
             ctx = self._resolve_auto_qa_context(
                 action_mode=action_mode,
                 query=query,
@@ -1137,6 +1152,7 @@ class RuntimeEngine:
                 target_section=target_section,
                 user_id=user_id,
                 language=resolved_lang,
+                course_id=course_id,
             )
             semantic_mem = ctx["semantic_memory"]
             recent_mem = ctx["recent_history"]
@@ -1146,11 +1162,14 @@ class RuntimeEngine:
             section_figures = ctx["section_figures"]
             graph_data = ctx["graph_data"]
 
-            is_course_trunk = not str(target_section or "").strip()
+            is_global_hub = bool(ctx.get("is_global_hub"))
+            is_course_trunk = is_global_hub or not str(target_section or "").strip()
             if is_course_trunk:
                 board_context = None
                 focused_element_id = ""
             extra_qa_kwargs: Dict[str, Any] = {"is_course_trunk": is_course_trunk, "language": resolved_lang}
+            if is_global_hub:
+                extra_qa_kwargs["is_global_hub"] = True
             if annotated_image_b64:
                 extra_qa_kwargs["annotated_image_b64"] = annotated_image_b64
             if figure_id:
@@ -1167,17 +1186,31 @@ class RuntimeEngine:
             allow_esc = action_mode == "AUTO_QA" and ctx.get("scope_tier") in {"section", "document"}
 
             # 4. Hybrid Routing Phase 1
-            route_res = self.support_agent.route_and_answer(
-                query=query,
-                semantic_memory=semantic_mem,
-                recent_history=recent_mem,
-                graph_context=graph_data,
-                macro_context=macro_context,
-                micro_context=micro_context,
-                allow_escalate=allow_esc,
-                current_scope_tier=ctx.get("scope_tier", "section"),
-                **extra_qa_kwargs,
-            )
+            try:
+                route_res = self.support_agent.route_and_answer(
+                    query=query,
+                    semantic_memory=semantic_mem,
+                    recent_history=recent_mem,
+                    graph_context=graph_data,
+                    macro_context=macro_context,
+                    micro_context=micro_context,
+                    allow_escalate=allow_esc,
+                    current_scope_tier=ctx.get("scope_tier", "section"),
+                    **extra_qa_kwargs,
+                )
+            except TypeError:
+                extra_qa_kwargs.pop("is_global_hub", None)
+                route_res = self.support_agent.route_and_answer(
+                    query=query,
+                    semantic_memory=semantic_mem,
+                    recent_history=recent_mem,
+                    graph_context=graph_data,
+                    macro_context=macro_context,
+                    micro_context=micro_context,
+                    allow_escalate=allow_esc,
+                    current_scope_tier=ctx.get("scope_tier", "section"),
+                    **extra_qa_kwargs,
+                )
 
             if allow_esc and isinstance(route_res, dict) and route_res.get("action") == "escalate_global":
                 next_force = (
@@ -1193,6 +1226,7 @@ class RuntimeEngine:
                     user_id=user_id,
                     force_tier=next_force,
                     language=resolved_lang,
+                    course_id=course_id,
                 )
                 semantic_mem = ctx["semantic_memory"]
                 recent_mem = ctx["recent_history"]
@@ -1270,9 +1304,24 @@ class RuntimeEngine:
                     except Exception as exc:
                         print(f"[!] Failed to sync verified concept '{concept_id}': {exc}")
 
-            # 5. Summarize and Save Memory (Course Trunk Frame 0 for global/document scope; Section Frame 1 for local)
-            is_course_scope = ctx.get("scope_tier") in {"document", "library"} or not target_section
-            persisted_section = "" if is_course_scope else target_section
+            # 5. Summarize and Save Memory (Global Hub Level 0 / Course Trunk Level 1 / Section Pop Level 2)
+            resolved_cid = str(ctx.get("course_id") or "").strip()
+            eff_file = str(ctx.get("effective_file") or target_file or "").strip()
+            is_global_hub = bool(ctx.get("is_global_hub"))
+            is_course_scope = (not is_global_hub) and (ctx.get("scope_tier") in {"document", "library"} or not target_section)
+            if is_global_hub:
+                persisted_file = ""
+                persisted_section = ""
+                frame_tier = "global"
+            elif is_course_scope:
+                persisted_file = f"course::{resolved_cid}" if resolved_cid else eff_file
+                persisted_section = ""
+                frame_tier = "course"
+            else:
+                persisted_file = eff_file
+                persisted_section = target_section
+                frame_tier = "section"
+
             turn_id = str(uuid.uuid4())
             self._persist_qa_turn(
                 user_id=user_id,
@@ -1280,20 +1329,25 @@ class RuntimeEngine:
                 query=query,
                 answer=answer,
                 concept_ids=list(dict.fromkeys([*anchor_nodes, *verified_concepts])),
-                target_file=target_file,
+                target_file=persisted_file,
                 target_section=persisted_section,
             )
 
-            if verified_concepts or visual_actions or board_actions or action_mode in {"AUTO_QA", "GLOBAL_QA"}:
+            if verified_concepts or visual_actions or board_actions or is_global_hub or action_mode in {"AUTO_QA", "GLOBAL_QA"}:
                 payload: Dict[str, Any] = {
                     "answer": answer,
-                    "sources": ctx.get("sources") or ([target_file] if target_file else []),
+                    "sources": ctx.get("sources") or ([eff_file] if eff_file else []),
+                    "source_labels": ctx.get("source_labels", {}),
+                    "matched_courses": ctx.get("matched_courses", []),
+                    "course_id": resolved_cid,
                     "anchor_nodes": anchor_nodes,
                     "scope_tier": ctx.get("scope_tier", "section"),
                     "scope_label": ctx.get("scope_label", ""),
                     "matched_sections": ctx.get("matched_sections", []),
-                    "frame_tier": "course" if is_course_scope else "section",
+                    "frame_tier": frame_tier,
                 }
+                if ctx.get("navigate_to"):
+                    payload["navigate_to"] = ctx["navigate_to"]
                 if is_course_scope and target_section:
                     payload["delegated_from_section"] = target_section
                 if verified_concepts:
@@ -1564,47 +1618,351 @@ class RuntimeEngine:
             figures.extend(parse_json_list(meta.get("visual_figures_json")))
         return "\n---\n".join(macro_parts), sorted(anchors), figures
 
-    def _build_course_trunk_digest(self, user_id: str, target_file: str, language: str = "vi") -> str:
-        if not target_file or self.graph_db is None:
+    def _resolve_course_context_meta(self, *, course_id: str = "", target_file: str = "") -> Dict[str, Any]:
+        clean_cid = str(course_id or "").strip()
+        clean_file = str(target_file or "").strip()
+        course_obj: Optional[Dict[str, Any]] = None
+        if clean_cid and self.graph_db is not None and hasattr(self.graph_db, "get_course"):
+            try:
+                course_obj = self.graph_db.get_course(clean_cid)
+            except Exception:
+                course_obj = None
+        elif clean_file and self.graph_db is not None and hasattr(self.graph_db, "find_course_by_doc"):
+            try:
+                course_obj = self.graph_db.find_course_by_doc(clean_file)
+            except Exception:
+                course_obj = None
+
+        doc_names: Dict[str, str] = {}
+        if isinstance(course_obj, dict) and course_obj.get("course_id"):
+            cid = str(course_obj.get("course_id") or "")
+            c_title = str(course_obj.get("title") or "").strip()
+            raw_docs = [d for d in (course_obj.get("documents") or []) if isinstance(d, dict) and d.get("doc_id")]
+            doc_ids = [str(d["doc_id"]) for d in raw_docs]
+            for d in raw_docs:
+                did = str(d["doc_id"])
+                doc_names[did] = str(d.get("display_name") or did).strip()
+            return {
+                "course_id": cid,
+                "course_title": c_title,
+                "doc_ids": doc_ids,
+                "doc_names": doc_names,
+            }
+
+        fallback_docs = [clean_file] if clean_file else []
+        return {
+            "course_id": clean_cid,
+            "course_title": "",
+            "doc_ids": fallback_docs,
+            "doc_names": ({clean_file: clean_file} if clean_file else {}),
+        }
+
+    def _format_source_label(self, doc_id: str) -> str:
+        clean = str(doc_id or "").strip()
+        if not clean:
+            return ""
+        if self.graph_db is not None and hasattr(self.graph_db, "format_source_label"):
+            try:
+                lbl = str(self.graph_db.format_source_label(clean) or "").strip()
+                if lbl:
+                    return lbl
+            except Exception:
+                pass
+        return clean
+
+    def _collect_course_badges(self, doc_ids: List[str]) -> tuple[Dict[str, str], List[Dict[str, str]]]:
+        source_labels: Dict[str, str] = {}
+        matched_courses: List[Dict[str, str]] = []
+        seen_cids = set()
+        for did in doc_ids:
+            clean = str(did or "").strip()
+            if not clean:
+                continue
+            source_labels[clean] = self._format_source_label(clean)
+            if self.graph_db is not None and hasattr(self.graph_db, "find_course_by_doc"):
+                try:
+                    c = self.graph_db.find_course_by_doc(clean)
+                except Exception:
+                    c = None
+                if isinstance(c, dict) and c.get("course_id"):
+                    cid = str(c["course_id"])
+                    if cid not in seen_cids:
+                        seen_cids.add(cid)
+                        doc_entry = next(
+                            (d for d in (c.get("documents") or []) if isinstance(d, dict) and d.get("doc_id") == clean),
+                            {},
+                        )
+                        matched_courses.append({
+                            "course_id": cid,
+                            "title": str(c.get("title") or clean),
+                            "doc_id": clean,
+                            "display_name": str(doc_entry.get("display_name") or source_labels[clean]),
+                        })
+        return source_labels, matched_courses
+
+    def _probe_across_files(self, query: str, doc_ids: List[str], *, limit: int = 5) -> List[Dict[str, Any]]:
+        clean_docs = [str(d or "").strip() for d in (doc_ids or []) if str(d or "").strip()]
+        if not clean_docs:
+            return []
+        if len(clean_docs) == 1:
+            did = clean_docs[0]
+            hits = self._probe_sections_fast(query, target_file=did, limit=limit)
+            if not hits and self.vector_db is not None and hasattr(self.vector_db, "search_candidates_and_fetch_parent"):
+                try:
+                    hits = self.vector_db.search_candidates_and_fetch_parent(
+                        query=query,
+                        llm_service=self.llm_service,
+                        target_file=did,
+                    ) or []
+                except Exception:
+                    hits = []
+            out: List[Dict[str, Any]] = []
+            for h in (hits or []):
+                if not isinstance(h, dict):
+                    continue
+                hc = dict(h)
+                if not str(hc.get("source") or (hc.get("metadata") or {}).get("source") or "").strip():
+                    hc["source"] = did
+                out.append(hc)
+            return out
+
+        collected: List[Dict[str, Any]] = []
+        seen = set()
+        per_file = max(2, min(4, limit))
+        for did in clean_docs:
+            f_hits = self._probe_sections_fast(query, target_file=did, limit=per_file)
+            if not f_hits and self.vector_db is not None and hasattr(self.vector_db, "search_candidates_and_fetch_parent"):
+                try:
+                    f_hits = self.vector_db.search_candidates_and_fetch_parent(
+                        query=query,
+                        llm_service=self.llm_service,
+                        target_file=did,
+                    ) or []
+                except Exception:
+                    f_hits = []
+            for h in (f_hits or []):
+                if not isinstance(h, dict):
+                    continue
+                hc = dict(h)
+                meta = hc.get("metadata") or {}
+                src = str(hc.get("source") or meta.get("source") or did).strip() or did
+                sec = str(hc.get("section") or meta.get("section") or "").strip()
+                txt = str(hc.get("page_content") or "").strip()
+                sig = (src, sec, txt[:80])
+                if sig in seen:
+                    continue
+                seen.add(sig)
+                hc["source"] = src
+                collected.append(hc)
+        collected.sort(key=lambda item: float(item.get("score", 0.0) or 0.0), reverse=True)
+        return collected[:limit]
+
+    @staticmethod
+    def _detect_course_navigation(query: str, courses: List[Dict[str, Any]]) -> Optional[Dict[str, str]]:
+        if not has_course_nav_intent(query) or not courses:
+            return None
+        q_norm = re.sub(r"[^\w\s]", " ", str(query or "").lower()).strip()
+        stop_words = {
+            "vào", "mở", "chọn", "chuyển", "sang", "học", "bắt", "đầu", "lớp", "môn", "nhé", "đi", "thầy", "giúp", "em",
+            "open", "enter", "switch", "to", "go", "study", "course", "the", "a",
+        }
+        q_tokens = {tok for tok in q_norm.split() if tok and tok not in stop_words}
+
+        best_score = 0.0
+        best_course: Optional[Dict[str, Any]] = None
+        for c in courses:
+            if not isinstance(c, dict):
+                continue
+            title = str(c.get("title") or "").strip()
+            if not title:
+                continue
+            t_norm = re.sub(r"[^\w\s]", " ", title.lower()).strip()
+            if not t_norm:
+                continue
+            if t_norm in q_norm:
+                score = 10.0 + len(t_norm) * 0.01
+            else:
+                t_tokens = {tok for tok in t_norm.split() if tok and tok not in {"môn", "course"}}
+                if not t_tokens or not q_tokens:
+                    continue
+                overlap = len(q_tokens & t_tokens) / max(len(t_tokens), 1)
+                score = overlap if overlap >= 0.6 else 0.0
+            if score > best_score:
+                best_score = score
+                best_course = c
+        if best_course is None:
+            return None
+        docs = [d for d in (best_course.get("documents") or []) if isinstance(d, dict) and d.get("doc_id")]
+        first_doc = str(docs[0]["doc_id"]) if docs else ""
+        return {
+            "course_id": str(best_course.get("course_id") or ""),
+            "title": str(best_course.get("title") or ""),
+            "doc_id": first_doc,
+        }
+
+    def _build_global_hub_digest(self, user_id: str, language: str = "vi") -> tuple[str, List[Dict[str, Any]]]:
+        lang = normalize_lang(language)
+        if self.graph_db is None or not hasattr(self.graph_db, "list_courses"):
+            return "", []
+        try:
+            courses = list(self.graph_db.list_courses() or [])
+        except Exception:
+            courses = []
+        if not courses:
+            return (
+                tr(
+                    lang,
+                    "[GLOBAL COURSE CATALOG & PROGRESS DIGEST]\nHiện tại kho học liệu chưa có môn học nào. Học viên có thể nhấn '+ Tạo môn học' ở bảng bên phải.",
+                    "[GLOBAL COURSE CATALOG & PROGRESS DIGEST]\nNo Course Workspaces exist yet. Encourage the learner to click '+ Create course' on the right.",
+                ),
+                [],
+            )
+
+        lines: List[str] = [
+            tr(
+                lang,
+                "[GLOBAL COURSE CATALOG & PROGRESS DIGEST — Danh sách Môn học hiện có]",
+                "[GLOBAL COURSE CATALOG & PROGRESS DIGEST — Active Course Workspaces]",
+            )
+        ]
+        for idx, c in enumerate(courses[:20], 1):
+            cid = str(c.get("course_id") or "")
+            title = str(c.get("title") or cid or "Môn học")
+            docs = [d for d in (c.get("documents") or []) if isinstance(d, dict) and d.get("doc_id")]
+            doc_ids = [str(d["doc_id"]) for d in docs]
+            doc_labels = [str(d.get("display_name") or self._format_source_label(str(d["doc_id"]))) for d in docs]
+            pct = 0.0
+            learned = 0
+            total = 0
+            if doc_ids and hasattr(self.graph_db, "get_multi_file_learning_progress"):
+                try:
+                    p = self.graph_db.get_multi_file_learning_progress(user_id, doc_ids) or {}
+                    pct = float(p.get("percent", 0.0) or 0.0)
+                    learned = int(p.get("learned", 0) or 0)
+                    total = int(p.get("total", 0) or 0)
+                except Exception:
+                    pass
+            due_cnt = 0
+            if doc_ids and hasattr(self.graph_db, "get_due_fsrs_cards"):
+                try:
+                    due_cnt = len(self.graph_db.get_due_fsrs_cards(user_id, allowed_files=doc_ids, limit=100) or [])
+                except Exception:
+                    due_cnt = 0
+            files_str = ", ".join(doc_labels[:4]) if doc_labels else tr(lang, "Chưa có file", "Empty workspace")
+            if len(doc_labels) > 4:
+                files_str += f" (+{len(doc_labels) - 4})"
+            lines.append(
+                f"{idx}. **{title}** (ID: `{cid}`, {len(doc_ids)} file: {files_str}) — "
+                + tr(
+                    lang,
+                    f"Tiến độ: {learned}/{total} khái niệm ({pct:.0f}%), Thẻ FSRS cần ôn: {due_cnt}",
+                    f"Mastery: {learned}/{total} concepts ({pct:.0f}%), FSRS due: {due_cnt}",
+                )
+            )
+        return "\n".join(lines), courses
+
+    def _build_course_trunk_digest(
+        self,
+        user_id: str,
+        target_file: str,
+        language: str = "vi",
+        course_id: str = "",
+    ) -> str:
+        if (not target_file and not course_id) or self.graph_db is None:
             return ""
         lang = normalize_lang(language)
+        cmeta = self._resolve_course_context_meta(course_id=course_id, target_file=target_file)
+        doc_ids = cmeta["doc_ids"]
+        c_title = cmeta["course_title"]
+        doc_names = cmeta["doc_names"]
         parts: List[str] = []
-        if hasattr(self.graph_db, "list_lesson_sessions"):
-            try:
-                parked = self.graph_db.list_lesson_sessions(user_id, target_file) or []
-                if isinstance(parked, list) and parked:
-                    p_lines = [
+
+        if c_title:
+            if not doc_ids:
+                return tr(
+                    lang,
+                    f"[Môn học Workspace: {c_title}]\nMôn học này vừa được tạo và hiện chưa có file tài liệu nào. Hãy nhắc học viên nhấn '+ Thêm file' ở bảng bên phải để nạp bài giảng/giáo trình vào môn.",
+                    f"[Course Workspace: {c_title}]\nThis workspace has no files yet. Invite the learner to click '+ Add files' on the right panel.",
+                )
+            file_lines: List[str] = []
+            for did in doc_ids:
+                disp = doc_names.get(did) or self._format_source_label(did)
+                toc_str = ""
+                if hasattr(self.graph_db, "get_table_of_contents"):
+                    try:
+                        toc = self.graph_db.get_table_of_contents(did) or {}
+                        chaps = [str(k) for k in list(toc.keys())[:4]]
+                        if chaps:
+                            toc_str = " · " + ", ".join(chaps)
+                    except Exception:
+                        pass
+                file_lines.append(f"- {disp}{toc_str}")
+            parts.append(
+                f"[{tr(lang, 'Workspace Môn học', 'Course Workspace')}: {c_title} ({len(doc_ids)} file)]\n"
+                + "\n".join(file_lines)
+            )
+            if hasattr(self.graph_db, "get_multi_file_learning_progress"):
+                try:
+                    prog = self.graph_db.get_multi_file_learning_progress(user_id, doc_ids) or {}
+                    due_n = (
+                        len(self.graph_db.get_due_fsrs_cards(user_id, allowed_files=doc_ids, limit=100) or [])
+                        if hasattr(self.graph_db, "get_due_fsrs_cards")
+                        else 0
+                    )
+                    parts.append(
                         tr(
                             lang,
-                            f"- Pop đang mở/tạm dừng: {p.get('section')} (Chặng {p.get('current_step_idx', 1)}/{p.get('total_steps', 2)})",
-                            f"- Open/paused Pop: {p.get('section')} (Beat {p.get('current_step_idx', 1)}/{p.get('total_steps', 2)})",
+                            f"[Tổng quan tiến độ Môn học]: {prog.get('learned', 0)}/{prog.get('total', 0)} khái niệm ({float(prog.get('percent', 0.0) or 0.0):.0f}%), Thẻ FSRS cần ôn: {due_n}",
+                            f"[Course Progress Summary]: {prog.get('learned', 0)}/{prog.get('total', 0)} concepts ({float(prog.get('percent', 0.0) or 0.0):.0f}%), FSRS due: {due_n}",
                         )
-                        for p in parked[:3]
-                        if isinstance(p, dict) and p.get("section")
-                    ]
-                    if p_lines:
-                        hdr = tr(lang, "[Trạng thái Pop mục đang học dở]", "[Active/Paused Section Pop State]")
-                        parts.append(f"{hdr}\n" + "\n".join(p_lines))
-            except Exception:
-                pass
+                    )
+                except Exception:
+                    pass
+
+        if hasattr(self.graph_db, "list_lesson_sessions"):
+            p_lines: List[str] = []
+            for did in doc_ids:
+                disp = doc_names.get(did) or self._format_source_label(did)
+                try:
+                    parked = self.graph_db.list_lesson_sessions(user_id, did) or []
+                    if isinstance(parked, list):
+                        for p in parked[:3]:
+                            if isinstance(p, dict) and p.get("section"):
+                                prefix = f"{disp} · " if len(doc_ids) > 1 else ""
+                                p_lines.append(
+                                    tr(
+                                        lang,
+                                        f"- Pop đang mở/tạm dừng: {prefix}{p.get('section')} (Chặng {p.get('current_step_idx', 1)}/{p.get('total_steps', 2)})",
+                                        f"- Open/paused Pop: {prefix}{p.get('section')} (Beat {p.get('current_step_idx', 1)}/{p.get('total_steps', 2)})",
+                                    )
+                                )
+                except Exception:
+                    pass
+            if p_lines:
+                hdr = tr(lang, "[Trạng thái Pop mục đang học dở]", "[Active/Paused Section Pop State]")
+                parts.append(f"{hdr}\n" + "\n".join(p_lines[:6]))
+
         if hasattr(self.graph_db, "list_section_handovers"):
-            try:
-                handovers = self.graph_db.list_section_handovers(user_id, target_file) or []
-                if isinstance(handovers, list) and handovers:
-                    ho_lines = [
-                        f"- {h.get('from_section')}: {str(h.get('summary_text') or '')[:200]}"
-                        for h in handovers[-6:]
-                        if isinstance(h, dict) and h.get("from_section")
-                    ]
-                    if ho_lines:
-                        hdr = tr(
-                            lang,
-                            "[Tóm tắt các mục đã hoàn thành trên Mạch chính]",
-                            "[Completed Sections Handover on Course Trunk]",
-                        )
-                        parts.append(f"{hdr}\n" + "\n".join(ho_lines))
-            except Exception:
-                pass
+            ho_lines: List[str] = []
+            for did in doc_ids:
+                disp = doc_names.get(did) or self._format_source_label(did)
+                try:
+                    handovers = self.graph_db.list_section_handovers(user_id, did) or []
+                    if isinstance(handovers, list):
+                        for h in handovers[-5:]:
+                            if isinstance(h, dict) and h.get("from_section"):
+                                prefix = f"{disp} · " if len(doc_ids) > 1 else ""
+                                ho_lines.append(f"- {prefix}{h.get('from_section')}: {str(h.get('summary_text') or '')[:200]}")
+                except Exception:
+                    pass
+            if ho_lines:
+                hdr = tr(
+                    lang,
+                    "[Tóm tắt các mục đã hoàn thành trên Mạch chính]",
+                    "[Completed Sections Handover on Course Trunk]",
+                )
+                parts.append(f"{hdr}\n" + "\n".join(ho_lines[-8:]))
+
         return "\n\n".join(parts)
 
     def _resolve_auto_qa_context(
@@ -1617,40 +1975,71 @@ class RuntimeEngine:
         user_id: str,
         force_tier: Optional[str] = None,
         language: str = "vi",
+        course_id: str = "",
     ) -> Dict[str, Any]:
-        """Resolve context along a 3-tier ladder: section -> active document -> full library."""
+        """Resolve context along a 4-tier ladder: section -> course workspace (multi-file) -> full library / Level 0 hub."""
         lang = normalize_lang(language)
-        if action_mode == "GLOBAL_QA" and force_tier is None:
+        course_meta = self._resolve_course_context_meta(course_id=course_id, target_file=target_file)
+        resolved_cid = course_meta["course_id"]
+        course_title = course_meta["course_title"]
+        course_doc_ids = list(course_meta["doc_ids"])
+        eff_file = str(target_file or (course_doc_ids[0] if course_doc_ids else "") or "").strip()
+        is_global_hub = (not resolved_cid and not eff_file and not str(target_section or "").strip())
+
+        def _fetch_scoped_history() -> List[Dict[str, Any]]:
+            if self.graph_db is None or not hasattr(self.graph_db, "get_recent_history"):
+                return []
+            try:
+                if is_global_hub:
+                    return list(self.graph_db.get_recent_history(user_id, limit=5, global_only=True) or [])
+                if resolved_cid:
+                    allowed = [f"course::{resolved_cid}", *course_doc_ids]
+                    return list(self.graph_db.get_recent_history(user_id, limit=5, allowed_files=allowed) or [])
+                if eff_file:
+                    return list(self.graph_db.get_recent_history(user_id, limit=5, allowed_files=[eff_file]) or [])
+                return list(self.graph_db.get_recent_history(user_id, limit=5) or [])
+            except TypeError:
+                return list(self.graph_db.get_recent_history(user_id, limit=5) or [])
+
+        cross_course = has_cross_doc_intent(query) or has_cross_course_intent(query)
+        workspace_wide = has_whole_doc_intent(query) or has_workspace_wide_intent(query)
+
+        if action_mode == "GLOBAL_QA" and force_tier is None and not is_global_hub and len(course_doc_ids) <= 1 and eff_file and not cross_course:
             ctx = self._retrieve_qa_context(
                 action_mode="GLOBAL_QA",
                 query=query,
-                target_file=target_file,
+                target_file=eff_file,
                 target_section=target_section,
                 user_id=user_id,
             )
-            trunk_digest = self._build_course_trunk_digest(user_id, target_file, language=lang)
+            ctx["recent_history"] = _fetch_scoped_history()
+            trunk_digest = self._build_course_trunk_digest(user_id, eff_file, language=lang, course_id=resolved_cid)
             if trunk_digest:
                 ctx["macro_context"] = (
                     f"{trunk_digest}\n---\n{ctx['macro_context']}"
                     if ctx.get("macro_context")
                     else trunk_digest
                 )
-            ctx["scope_tier"] = "document" if target_file else "library"
-            ctx["scope_label"] = (
-                tr(lang, f"Toàn tài liệu: {target_file}", f"Whole document: {target_file}")
-                if target_file
-                else tr(lang, "Đa tài liệu", "All documents")
-            )
-            ctx["sources"] = [target_file] if target_file else []
+            display_scope = course_title or self._format_source_label(eff_file) or eff_file
+            ctx["scope_tier"] = "document"
+            ctx["scope_label"] = tr(lang, f"Toàn môn: {display_scope}", f"Whole course: {display_scope}")
+            ctx["sources"] = course_doc_ids or [eff_file]
+            src_labels, matched_courses = self._collect_course_badges(ctx["sources"])
+            ctx["source_labels"] = src_labels
+            ctx["matched_courses"] = matched_courses
             ctx["matched_sections"] = []
+            ctx["course_id"] = resolved_cid
+            ctx["effective_file"] = eff_file
+            ctx["is_global_hub"] = False
+            ctx["navigate_to"] = None
             return ctx
 
         semantic_mem = self.vector_db.search_semantic_memory(user_id, query, limit=5)
-        recent_mem = self.graph_db.get_recent_history(user_id, limit=5)
+        recent_mem = _fetch_scoped_history()
 
-        if force_tier == "all_docs" or not target_file or (force_tier is None and has_cross_doc_intent(query)):
+        if force_tier == "all_docs" or is_global_hub or (force_tier is None and action_mode != "LOCAL_QA" and cross_course):
             tier = "library"
-        elif force_tier == "file" or not target_section:
+        elif force_tier == "file" or not str(target_section or "").strip():
             tier = "document"
         else:
             tier = "section"
@@ -1660,27 +2049,37 @@ class RuntimeEngine:
         anchors: set[str] = set()
         section_figures: List[Dict[str, Any]] = []
         matched_sections: List[str] = []
-        sources: List[str] = [target_file] if target_file else []
+        sources: List[str] = list(course_doc_ids) if tier == "document" else ([eff_file] if eff_file else [])
         scope_label = ""
+        navigate_to: Optional[Dict[str, str]] = None
+        matched_courses_extra: List[Dict[str, str]] = []
 
         if tier == "section":
-            sec_text, sec_anchors, sec_figs = self._collect_section_exact(target_file, target_section)
+            sec_text, sec_anchors, sec_figs = self._collect_section_exact(eff_file, target_section)
             if action_mode == "LOCAL_QA" and not sec_text:
                 ctx = self._retrieve_qa_context(
                     action_mode="LOCAL_QA",
                     query=query,
-                    target_file=target_file,
+                    target_file=eff_file,
                     target_section=target_section,
                     user_id=user_id,
                 )
+                ctx["recent_history"] = recent_mem
                 ctx["scope_tier"] = "section"
                 ctx["scope_label"] = (
                     tr(lang, f"Mục hiện tại: {target_section}", f"Current section: {target_section}")
                     if target_section
                     else tr(lang, "Mục hiện tại", "Current section")
                 )
-                ctx["sources"] = [target_file] if target_file else []
+                ctx["sources"] = [eff_file] if eff_file else []
+                src_labels, matched_courses = self._collect_course_badges(ctx["sources"])
+                ctx["source_labels"] = src_labels
+                ctx["matched_courses"] = matched_courses
                 ctx["matched_sections"] = []
+                ctx["course_id"] = resolved_cid
+                ctx["effective_file"] = eff_file
+                ctx["is_global_hub"] = False
+                ctx["navigate_to"] = None
                 return ctx
 
             if sec_text:
@@ -1694,65 +2093,106 @@ class RuntimeEngine:
             )
 
             if action_mode == "AUTO_QA":
-                hits = self._probe_sections_fast(query, target_file=target_file, limit=4)
+                hits = self._probe_across_files(query, course_doc_ids or [eff_file], limit=5)
                 foreign_hits = [
                     h for h in hits
-                    if str(h.get("section") or "").strip()
-                    and str(h.get("section") or "").strip() != target_section
+                    if (
+                        str(h.get("source") or (h.get("metadata") or {}).get("source") or eff_file).strip() != eff_file
+                        or (
+                            str(h.get("section") or "").strip()
+                            and str(h.get("section") or "").strip() != target_section
+                        )
+                    )
                 ]
-                threshold = 0.45 if has_whole_doc_intent(query) else 0.72
+                threshold = 0.45 if workspace_wide else 0.72
                 strong_foreign = [h for h in foreign_hits if float(h.get("score", 0.0) or 0.0) >= threshold][:2]
                 if strong_foreign:
                     tier = "document"
+                    hit_sources: List[str] = [eff_file] if eff_file else []
                     for fh in strong_foreign:
+                        fmeta = fh.get("metadata") or {}
+                        fsrc = str(fh.get("source") or fmeta.get("source") or eff_file).strip()
                         fsec = str(fh.get("section") or "").strip()
                         ftext = str(fh.get("page_content") or "").strip()
-                        fmeta = fh.get("metadata") or {}
+                        disp_lbl = self._format_source_label(fsrc)
                         if ftext:
-                            macro_parts.append(f"[Mục mở rộng: {fsec}]\n{ftext[:2500]}")
+                            hdr = f"{disp_lbl} · {fsec}" if fsrc != eff_file and disp_lbl else (fsec or disp_lbl)
+                            macro_parts.append(f"[Mở rộng trong môn — {hdr}]\n{ftext[:2500]}")
                         mk = str(fmeta.get("matched_knowledge") or "").strip()
                         if mk:
                             micro_parts.append(mk)
                         anchors.update(_parse_concept_list(fmeta.get("main_entities") or fmeta.get("anchor_nodes")))
                         if fsec and fsec not in matched_sections:
                             matched_sections.append(fsec)
+                        if fsrc and fsrc not in hit_sources:
+                            hit_sources.append(fsrc)
+                    sources = hit_sources
                     scope_label = tr(
                         lang,
-                        f"Mở rộng: {', '.join(matched_sections[:2])}",
-                        f"Expanded: {', '.join(matched_sections[:2])}",
+                        f"Mở rộng trong môn: {', '.join(matched_sections[:2])}",
+                        f"Course expanded: {', '.join(matched_sections[:2])}",
                     )
+                elif not sec_text:
+                    max_ws_score = max((float(h.get("score", 0.0) or 0.0) for h in hits), default=0.0)
+                    if max_ws_score < 0.45:
+                        lib_probe = self._probe_sections_fast(query, target_file="", limit=4)
+                        course_set = set(course_doc_ids)
+                        ext = [
+                            h for h in lib_probe
+                            if isinstance(h, dict)
+                            and str(h.get("source") or (h.get("metadata") or {}).get("source") or "").strip() not in course_set
+                            and float(h.get("score", 0.0) or 0.0) >= 0.58
+                        ]
+                        if ext:
+                            tier = "library"
 
         if tier == "document":
-            if target_section and not macro_parts:
-                sec_text, sec_anchors, sec_figs = self._collect_section_exact(target_file, target_section)
+            if target_section and not macro_parts and eff_file:
+                sec_text, sec_anchors, sec_figs = self._collect_section_exact(eff_file, target_section)
                 if sec_text:
                     macro_parts.append(f"[Mục đang học: {target_section}]\n{sec_text[:2000]}")
                 anchors.update(sec_anchors)
                 section_figures.extend(sec_figs)
 
-            hits = self._probe_sections_fast(query, target_file=target_file, limit=4)
-            if not hits and hasattr(self.vector_db, "search_candidates_and_fetch_parent"):
-                hits = self.vector_db.search_candidates_and_fetch_parent(
-                    query=query,
-                    llm_service=self.llm_service,
-                    target_file=target_file,
-                ) or []
-            hits = [h for h in hits if isinstance(h, dict)]
+            hits = self._probe_across_files(query, course_doc_ids, limit=5) if course_doc_ids else []
             extra_hits = [
                 h for h in hits
                 if not target_section
+                or str(h.get("source") or (h.get("metadata") or {}).get("source") or eff_file).strip() != eff_file
                 or str((h.get("section") or (h.get("metadata") or {}).get("section") or "")).strip() != target_section
             ]
-            if force_tier == "file" and not extra_hits:
+            chosen = extra_hits[:3] if extra_hits else hits[:3]
+            in_course_max = max((float(h.get("score", 0.0) or 0.0) for h in chosen), default=0.0)
+
+            escalated_to_library = False
+            if action_mode == "AUTO_QA":
+                if force_tier == "file" and not extra_hits:
+                    escalated_to_library = True
+                elif not chosen or in_course_max < 0.45:
+                    lib_probe = self._probe_sections_fast(query, target_file="", limit=4)
+                    course_set = set(course_doc_ids)
+                    ext = [
+                        h for h in lib_probe
+                        if isinstance(h, dict)
+                        and str(h.get("source") or (h.get("metadata") or {}).get("source") or "").strip() not in course_set
+                        and float(h.get("score", 0.0) or 0.0) >= 0.58
+                    ]
+                    if ext:
+                        escalated_to_library = True
+
+            if escalated_to_library:
                 tier = "library"
             else:
-                chosen = extra_hits[:2] if extra_hits else hits[:2]
+                doc_sources: List[str] = []
                 for dh in chosen:
                     dmeta = dh.get("metadata") or {}
+                    dsrc = str(dh.get("source") or dmeta.get("source") or eff_file).strip()
                     dsec = str(dh.get("section") or dmeta.get("section") or "").strip()
                     dtext = str(dh.get("page_content") or "").strip()
+                    disp_lbl = self._format_source_label(dsrc) if dsrc else ""
                     if dtext:
-                        macro_parts.append(f"[{dsec or target_file}]\n{dtext[:2500]}")
+                        hdr = f"{disp_lbl} · {dsec}" if (disp_lbl and dsec and disp_lbl != dsec) else (dsec or disp_lbl or course_title or eff_file)
+                        macro_parts.append(f"[{hdr}]\n{dtext[:2500]}")
                     mk = str(dmeta.get("matched_knowledge") or "").strip()
                     if mk:
                         micro_parts.append(mk)
@@ -1760,13 +2200,36 @@ class RuntimeEngine:
                     section_figures.extend(parse_json_list(dmeta.get("visual_figures_json")))
                     if dsec and dsec not in matched_sections:
                         matched_sections.append(dsec)
-                scope_label = (
-                    tr(lang, f"Mở rộng: {', '.join(matched_sections[:2])}", f"Expanded: {', '.join(matched_sections[:2])}")
-                    if matched_sections
-                    else tr(lang, f"Toàn tài liệu: {target_file}", f"Whole document: {target_file}")
-                )
+                    if dsrc and dsrc not in doc_sources:
+                        doc_sources.append(dsrc)
+                if doc_sources:
+                    sources = doc_sources
+                elif course_doc_ids:
+                    sources = list(course_doc_ids)
+                base_title = course_title or self._format_source_label(eff_file) or eff_file
+                if matched_sections and target_section:
+                    scope_label = tr(
+                        lang,
+                        f"Mở rộng trong môn: {', '.join(matched_sections[:2])}",
+                        f"Course expanded: {', '.join(matched_sections[:2])}",
+                    )
+                else:
+                    scope_label = tr(lang, f"Workspace môn: {base_title}", f"Course workspace: {base_title}")
 
         if tier == "library":
+            catalog_digest = ""
+            catalog_courses: List[Dict[str, Any]] = []
+            if is_global_hub:
+                catalog_digest, catalog_courses = self._build_global_hub_digest(user_id, language=lang)
+                navigate_to = self._detect_course_navigation(query, catalog_courses)
+                if navigate_to and navigate_to.get("course_id"):
+                    matched_courses_extra.append({
+                        "course_id": navigate_to["course_id"],
+                        "title": navigate_to["title"],
+                        "doc_id": navigate_to.get("doc_id", ""),
+                        "display_name": navigate_to["title"],
+                    })
+
             lib_hits = self._probe_sections_fast(query, target_file="", limit=5)
             if not lib_hits and hasattr(self.vector_db, "search_candidates_and_fetch_parent"):
                 lib_hits = self.vector_db.search_candidates_and_fetch_parent(
@@ -1776,13 +2239,15 @@ class RuntimeEngine:
                 ) or []
             lib_hits = [h for h in lib_hits if isinstance(h, dict)]
             lib_sources: List[str] = []
-            for lh in lib_hits[:3]:
+            lib_labels: List[str] = []
+            for lh in lib_hits[:4]:
                 lmeta = lh.get("metadata") or {}
                 lsrc = str(lh.get("source") or lmeta.get("source") or "").strip()
                 lsec = str(lh.get("section") or lmeta.get("section") or "").strip()
                 ltext = str(lh.get("page_content") or "").strip()
+                readable = self._format_source_label(lsrc) if lsrc else ""
                 if ltext:
-                    hdr = f"{lsrc} · {lsec}" if lsrc and lsec else (lsrc or lsec or tr(lang, "Thư viện", "Library"))
+                    hdr = f"{readable} · {lsec}" if readable and lsec else (readable or lsec or tr(lang, "Kho học liệu", "Library"))
                     macro_parts.append(f"[{hdr}]\n{ltext[:2200]}")
                 mk = str(lmeta.get("matched_knowledge") or "").strip()
                 if mk:
@@ -1790,25 +2255,34 @@ class RuntimeEngine:
                 anchors.update(_parse_concept_list(lmeta.get("main_entities") or lmeta.get("anchor_nodes")))
                 if lsrc and lsrc not in lib_sources:
                     lib_sources.append(lsrc)
+                if readable and readable not in lib_labels:
+                    lib_labels.append(readable)
                 if lsec and lsec not in matched_sections:
                     matched_sections.append(lsec)
+            if is_global_hub and catalog_digest:
+                macro_parts.insert(0, catalog_digest)
             if lib_sources:
                 sources = lib_sources
-                scope_label = tr(
-                    lang,
-                    f"Đa tài liệu: {', '.join(lib_sources[:2])}",
-                    f"All documents: {', '.join(lib_sources[:2])}",
-                )
+                prefix_lbl = tr(lang, "Sảnh chính · Liên môn", "Course Hub · Cross-course") if is_global_hub else tr(lang, "Liên môn · Mở rộng", "Cross-course · Expanded")
+                scope_label = f"{prefix_lbl}: {', '.join(lib_labels[:2])}"
             else:
-                scope_label = tr(lang, "Đa tài liệu", "All documents")
+                scope_label = tr(lang, "Sảnh chính · Cố vấn đa môn", "Level 0 · Global Study Advisor") if is_global_hub else tr(lang, "Liên môn · Toàn kho", "All courses")
 
         anchor_list = sorted(anchors)
         search_mode = "semi_search" if tier == "section" else "search"
         graph_data = self.graph_db.get_graph_context(anchor_list, search_mode=search_mode) if anchor_list else []
-        if tier in {"document", "library"} and target_file:
-            trunk_digest = self._build_course_trunk_digest(user_id, target_file, language=lang)
+        if tier in {"document", "library"} and not is_global_hub and (eff_file or resolved_cid):
+            trunk_digest = self._build_course_trunk_digest(user_id, eff_file, language=lang, course_id=resolved_cid)
             if trunk_digest:
                 macro_parts.insert(0, trunk_digest)
+
+        source_labels, matched_courses = self._collect_course_badges(sources)
+        seen_mc = {m["course_id"] for m in matched_courses if m.get("course_id")}
+        for extra_mc in matched_courses_extra:
+            if extra_mc.get("course_id") and extra_mc["course_id"] not in seen_mc:
+                seen_mc.add(extra_mc["course_id"])
+                matched_courses.append(extra_mc)
+
         return {
             "semantic_memory": semantic_mem,
             "recent_history": recent_mem,
@@ -1820,7 +2294,13 @@ class RuntimeEngine:
             "scope_tier": tier,
             "scope_label": scope_label,
             "sources": sources,
+            "source_labels": source_labels,
+            "matched_courses": matched_courses,
             "matched_sections": matched_sections,
+            "course_id": resolved_cid,
+            "effective_file": eff_file,
+            "is_global_hub": is_global_hub,
+            "navigate_to": navigate_to,
         }
 
     def _persist_qa_turn(
@@ -1865,6 +2345,7 @@ class RuntimeEngine:
         focused_element_id: str = "",
         cancel_event: Any = None,
         language: str = "",
+        course_id: str = "",
     ) -> Iterable[Dict[str, Any]]:
         """Stream Q&A across AUTO_QA, GLOBAL_QA, LOCAL_QA, and Call-Stack side frame, then persist memory in background."""
         resolved_lang = self._resolve_lang(user_id, language)
@@ -1920,9 +2401,11 @@ class RuntimeEngine:
             target_section=target_section,
             user_id=user_id,
             language=resolved_lang,
+            course_id=course_id,
         )
 
-        is_course_trunk = not str(target_section or "").strip()
+        is_global_hub = bool(ctx.get("is_global_hub"))
+        is_course_trunk = is_global_hub or not str(target_section or "").strip()
         if is_course_trunk:
             board_context = None
             focused_element_id = ""
@@ -2062,6 +2545,7 @@ class RuntimeEngine:
                     user_id=user_id,
                     force_tier=next_force,
                     language=resolved_lang,
+                    course_id=course_id,
                 )
                 yield from _consume_stream(active_ctx, False)
         else:
@@ -2072,13 +2556,18 @@ class RuntimeEngine:
                 "graph_context": active_ctx["graph_data"],
                 "macro_context": active_ctx["macro_context"],
                 "micro_context": active_ctx["micro_context"],
+                "is_course_trunk": is_course_trunk,
             }
+            if active_ctx.get("is_global_hub"):
+                route_kw["is_global_hub"] = True
             if resolved_lang != "vi":
                 route_kw["language"] = resolved_lang
             try:
                 res = self.support_agent.route_and_answer(**route_kw)
             except TypeError:
                 route_kw.pop("language", None)
+                route_kw.pop("is_global_hub", None)
+                route_kw.pop("is_course_trunk", None)
                 res = self.support_agent.route_and_answer(**route_kw)
             final_answer = str(res.get("response") or "")
             verified_concepts = _parse_concept_list(res.get("verified_concepts"))
@@ -2093,19 +2582,39 @@ class RuntimeEngine:
                 except Exception as exc:
                     print(f"[!] Failed to sync verified concept '{cid}': {exc}")
 
-        is_course_scope = active_ctx.get("scope_tier") in {"document", "library"} or not target_section
-        persisted_section = "" if is_course_scope else target_section
+        resolved_cid = str(active_ctx.get("course_id") or "").strip()
+        eff_file = str(active_ctx.get("effective_file") or target_file or "").strip()
+        final_global_hub = bool(active_ctx.get("is_global_hub"))
+        is_course_scope = (not final_global_hub) and (active_ctx.get("scope_tier") in {"document", "library"} or not target_section)
+        if final_global_hub:
+            persisted_file = ""
+            persisted_section = ""
+            frame_tier = "global"
+        elif is_course_scope:
+            persisted_file = f"course::{resolved_cid}" if resolved_cid else eff_file
+            persisted_section = ""
+            frame_tier = "course"
+        else:
+            persisted_file = eff_file
+            persisted_section = target_section
+            frame_tier = "section"
+
         payload: Dict[str, Any] = {
             "type": "final",
             "agent": "professor",
             "content": final_answer,
-            "sources": active_ctx.get("sources") or ([target_file] if target_file else []),
+            "sources": active_ctx.get("sources") or ([eff_file] if eff_file else []),
+            "source_labels": active_ctx.get("source_labels", {}),
+            "matched_courses": active_ctx.get("matched_courses", []),
+            "course_id": resolved_cid,
             "anchor_nodes": anchor_nodes,
             "scope_tier": active_ctx.get("scope_tier", "section"),
             "scope_label": active_ctx.get("scope_label", ""),
             "matched_sections": active_ctx.get("matched_sections", []),
-            "frame_tier": "course" if is_course_scope else "section",
+            "frame_tier": frame_tier,
         }
+        if active_ctx.get("navigate_to"):
+            payload["navigate_to"] = active_ctx["navigate_to"]
         if is_course_scope and target_section:
             payload["delegated_from_section"] = target_section
         if verified_concepts:
@@ -2128,7 +2637,7 @@ class RuntimeEngine:
                 "query": query,
                 "answer": final_answer,
                 "concept_ids": concept_ids,
-                "target_file": target_file,
+                "target_file": persisted_file,
                 "target_section": persisted_section,
             },
             daemon=True,

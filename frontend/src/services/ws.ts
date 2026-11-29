@@ -87,7 +87,13 @@ class WebSocketClient {
 
   public sendIdlePing(
     idleSeconds: number = 20,
-    context: { target_file?: string; target_section?: string; user_id?: string; language?: AppLanguage } = {}
+    context: {
+      target_file?: string;
+      target_section?: string;
+      course_id?: string;
+      user_id?: string;
+      language?: AppLanguage;
+    } = {}
   ): void {
     this.send("PING_IDLE", {
       idleSeconds,
@@ -238,6 +244,7 @@ class WebSocketClient {
     mode?: "AUTO_QA" | "GLOBAL_QA" | "LOCAL_QA" | "LEARNING";
     target_file?: string;
     target_section?: string;
+    course_id?: string;
     annotated_image_b64?: string;
     figure_id?: string;
     widget_state?: Record<string, unknown>;
@@ -251,6 +258,7 @@ class WebSocketClient {
       mode: payload.mode || "AUTO_QA",
       target_file: payload.target_file || "",
       target_section: payload.target_section || "",
+      course_id: payload.course_id || "",
       annotated_image_b64: payload.annotated_image_b64 || "",
       figure_id: payload.figure_id || "",
       widget_state: payload.widget_state || {},

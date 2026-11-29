@@ -51,14 +51,142 @@ class SimulationRequestPayload(BaseModel):
     language: Optional[str] = Field(default="")
 
 
+class CourseCreatePayload(BaseModel):
+    title: str = Field(..., description="Course Workspace title (duplicates allowed)")
+    description: str = Field(default="", description="Optional course syllabus/notes")
+
+
+class CourseUpdatePayload(BaseModel):
+    title: Optional[str] = Field(default=None, description="Updated course title")
+    description: Optional[str] = Field(default=None, description="Updated description")
+
+
+@router.get("/courses")
+def list_courses(
+    user_id: str = "guest_01",
+    facade: LearningApplication = Depends(get_learning_app),
+) -> Dict[str, Any]:
+    """List all Course Workspaces (multi-file study workspaces) with aggregated progress & FSRS due badges."""
+    try:
+        courses = facade.list_courses(user_id=user_id.strip() or "guest_01")
+        return {"courses": courses}
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"Failed to list courses: {str(exc)}")
+
+
+@router.post("/courses")
+def create_course(
+    payload: CourseCreatePayload,
+    user_id: str = "guest_01",
+    facade: LearningApplication = Depends(get_learning_app),
+) -> Dict[str, Any]:
+    """Create a new (even empty) Course Workspace with an immutable course_id."""
+    try:
+        created = facade.create_course(title=payload.title, description=payload.description)
+        details = facade.get_course_details(created["course_id"], user_id=user_id.strip() or "guest_01") or created
+        return {"status": "success", "course": details}
+    except (ValueError, ValidationError) as val_err:
+        raise HTTPException(status_code=400, detail=str(val_err))
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"Failed to create course: {str(exc)}")
+
+
+@router.get("/courses/{course_id}")
+def get_course_details(
+    course_id: str,
+    user_id: str = "guest_01",
+    facade: LearningApplication = Depends(get_learning_app),
+) -> Dict[str, Any]:
+    """Return one Course Workspace, its constituent files, progress, and parked pops."""
+    try:
+        course = facade.get_course_details(course_id=course_id, user_id=user_id.strip() or "guest_01")
+        if course is None:
+            raise HTTPException(status_code=404, detail="Course not found.")
+        return {"course": course}
+    except HTTPException:
+        raise
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"Failed to load course details: {str(exc)}")
+
+
+@router.patch("/courses/{course_id}")
+def update_course(
+    course_id: str,
+    payload: CourseUpdatePayload,
+    user_id: str = "guest_01",
+    facade: LearningApplication = Depends(get_learning_app),
+) -> Dict[str, Any]:
+    """Rename a Course Workspace or update its description without touching document IDs."""
+    try:
+        updated = facade.update_course(course_id=course_id, title=payload.title, description=payload.description)
+        if updated is None:
+            raise HTTPException(status_code=404, detail="Course not found.")
+        details = facade.get_course_details(course_id=course_id, user_id=user_id.strip() or "guest_01") or updated
+        return {"status": "success", "course": details}
+    except HTTPException:
+        raise
+    except (ValueError, ValidationError) as val_err:
+        raise HTTPException(status_code=400, detail=str(val_err))
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"Failed to update course: {str(exc)}")
+
+
+@router.delete("/courses/{course_id}")
+def delete_course(
+    course_id: str,
+    facade: LearningApplication = Depends(get_learning_app),
+) -> Dict[str, Any]:
+    """Delete a Course Workspace and all constituent uploaded documents cleanly."""
+    try:
+        res = facade.delete_course(course_id=course_id)
+        if not res.get("deleted"):
+            raise HTTPException(status_code=404, detail="Course not found.")
+        return {"status": "success", **res}
+    except HTTPException:
+        raise
+    except (ValueError, ValidationError) as val_err:
+        raise HTTPException(status_code=400, detail=str(val_err))
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"Failed to delete course: {str(exc)}")
+
+
+@router.get("/courses/{course_id}/graph")
+def get_course_graph(
+    course_id: str,
+    chapter: Optional[str] = None,
+    file_name: str = "",
+    user_id: str = "guest_01",
+    facade: LearningApplication = Depends(get_learning_app),
+) -> Dict[str, Any]:
+    """Return unified Neo4j knowledge graph aggregated across all files inside a Course Workspace."""
+    try:
+        graph = facade.get_graph(
+            user_id=user_id,
+            file_name=file_name,
+            chapter_name=chapter,
+            course_id=course_id,
+        )
+        return {"course_id": course_id, "nodes": graph.nodes, "edges": graph.edges}
+    except ValidationError as val_err:
+        raise HTTPException(status_code=400, detail=str(val_err))
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"Failed to load course knowledge graph: {str(exc)}")
+
+
 @router.get("/documents")
 def list_documents(
     facade: LearningApplication = Depends(get_learning_app),
 ) -> Dict[str, Any]:
     """Return all available documents and their curriculum structure."""
     try:
+        if hasattr(facade, "ensure_legacy_courses_synced"):
+            try:
+                facade.ensure_legacy_courses_synced()
+            except Exception:
+                pass
         raw_docs = facade.list_documents()
         documents: List[Dict[str, Any]] = []
+        graph_store = getattr(facade, "graph_store", None)
 
         for doc in raw_docs:
             toc = {}
@@ -68,8 +196,31 @@ def list_documents(
             except Exception:
                 toc = {}
 
+            course_info = (
+                graph_store.find_course_by_doc(doc.file_name)
+                if graph_store is not None and hasattr(graph_store, "find_course_by_doc")
+                else None
+            )
+            c_id = str((course_info or {}).get("course_id") or "")
+            c_title = str((course_info or {}).get("title") or "")
+            disp_name = ""
+            if isinstance(course_info, dict):
+                matched_doc = next(
+                    (
+                        d
+                        for d in (course_info.get("documents") or [])
+                        if isinstance(d, dict) and str(d.get("doc_id") or "") == doc.file_name
+                    ),
+                    None,
+                )
+                if matched_doc:
+                    disp_name = str(matched_doc.get("display_name") or "")
+
             documents.append({
                 "file_name": doc.file_name,
+                "display_name": disp_name or doc.file_name,
+                "course_id": c_id,
+                "course_title": c_title,
                 "table_of_contents": toc,
             })
 
@@ -124,12 +275,24 @@ async def ingest_document(
     target_name = ""
     target_content = ""
     async_raw: Any = request.query_params.get("async_mode")
+    target_user_id = str(request.query_params.get("user_id") or "local_user").strip() or "local_user"
+    target_course_id = str(request.query_params.get("course_id") or "").strip()
+    target_course_title = str(request.query_params.get("course_title") or "").strip()
+    target_display_name = str(request.query_params.get("display_name") or "").strip()
 
     raw_file_bytes: bytes | None = None
     if "multipart/form-data" in content_type:
         form = await request.form()
         if async_raw is None:
             async_raw = form.get("async_mode")
+        if form.get("user_id"):
+            target_user_id = str(form.get("user_id") or "").strip() or target_user_id
+        if form.get("course_id"):
+            target_course_id = str(form.get("course_id") or "").strip()
+        if form.get("course_title"):
+            target_course_title = str(form.get("course_title") or "").strip()
+        if form.get("display_name"):
+            target_display_name = str(form.get("display_name") or "").strip()
         uploaded_file = form.get("file")
         if uploaded_file and hasattr(uploaded_file, "read"):
             target_name = getattr(uploaded_file, "filename", "uploaded_doc.md")
@@ -152,6 +315,14 @@ async def ingest_document(
             target_content = body.get("content", "")
             if async_raw is None:
                 async_raw = body.get("async_mode")
+            if body.get("user_id"):
+                target_user_id = str(body.get("user_id") or "").strip() or target_user_id
+            if body.get("course_id"):
+                target_course_id = str(body.get("course_id") or "").strip()
+            if body.get("course_title"):
+                target_course_title = str(body.get("course_title") or "").strip()
+            if body.get("display_name"):
+                target_display_name = str(body.get("display_name") or "").strip()
         except Exception:
             raise HTTPException(status_code=400, detail="Invalid JSON or form payload.")
 
@@ -174,7 +345,34 @@ async def ingest_document(
 
     is_async_mode = str(async_raw or "").strip().lower() in {"1", "true", "yes"}
     try:
-        ingest_req = IngestDocumentRequest(file_name=target_name, content=target_content, file_bytes=raw_file_bytes)
+        ingest_req: Optional[IngestDocumentRequest] = None
+        _course_meta: Dict[str, str] = {
+            "course_id": target_course_id,
+            "course_title": target_course_title,
+            "display_name": target_display_name or target_name,
+        }
+        if hasattr(facade, "prepare_ingest_request"):
+            prep_res = facade.prepare_ingest_request(
+                raw_name=target_name,
+                content=target_content,
+                file_bytes=raw_file_bytes,
+                user_id=target_user_id,
+                course_id=target_course_id,
+                course_title=target_course_title,
+                display_name=target_display_name,
+            )
+            if isinstance(prep_res, tuple) and len(prep_res) == 2:
+                ingest_req, _course_meta = prep_res
+        if ingest_req is None:
+            ingest_req = IngestDocumentRequest(
+                file_name=target_name,
+                content=target_content,
+                file_bytes=raw_file_bytes,
+                user_id=target_user_id,
+                course_id=target_course_id,
+                course_title=target_course_title,
+                display_name=target_display_name,
+            )
         if is_async_mode and hasattr(facade, "ingest_fast_start"):
             ws_manager.bind_loop(asyncio.get_running_loop())
             ingestion_svc = getattr(facade, "ingestion", None)
@@ -186,7 +384,11 @@ async def ingest_document(
             job_info = facade.ingest_fast_start(ingest_req)
             return {
                 "status": "processing",
-                "file_name": target_name,
+                "file_name": ingest_req.file_name,
+                "doc_id": ingest_req.file_name,
+                "course_id": _course_meta.get("course_id", ""),
+                "course_title": _course_meta.get("course_title", ""),
+                "display_name": _course_meta.get("display_name", target_name),
                 "ingestion": job_info,
                 "message": f"Instant-start ready for {target_name}",
             }
@@ -198,7 +400,11 @@ async def ingest_document(
 
         return {
             "status": "success",
-            "file_name": target_name,
+            "file_name": ingest_req.file_name,
+            "doc_id": ingest_req.file_name,
+            "course_id": _course_meta.get("course_id", ""),
+            "course_title": _course_meta.get("course_title", ""),
+            "display_name": _course_meta.get("display_name", target_name),
             "events_count": len(events),
             "message": f"Successfully ingested {target_name}",
         }

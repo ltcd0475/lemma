@@ -1,3 +1,4 @@
+import contextlib
 import os
 import shutil
 import socket
@@ -58,6 +59,7 @@ class QdrantVectorStore(IVectorStore):
         self.local_data_dir = str(local_data_dir or "").strip()
         self.local_persist_enabled = bool(self.local_data_dir)
         self._sync_lock = threading.RLock()
+        self._closed = False
 
         self.local_client: Optional[QdrantClient] = None
         self.remote_client: Optional[QdrantClient] = None
@@ -127,27 +129,37 @@ class QdrantVectorStore(IVectorStore):
         return targets
 
     def _run_on_targets(self, op_name: str, fn) -> None:
-        for target in self._write_targets():
-            try:
-                fn(target)
-            except Exception as exc:
-                if target is getattr(self, "remote_client", None):
-                    self.remote_online = False
-                    print(f"[Qdrant] Remote dual-write fallback ({op_name}): {exc}")
-                else:
-                    raise
+        lock = getattr(self, "_sync_lock", None) or contextlib.nullcontext()
+        with lock:
+            if getattr(self, "_closed", False):
+                return
+            for target in self._write_targets():
+                try:
+                    fn(target)
+                except Exception as exc:
+                    if target is getattr(self, "remote_client", None):
+                        self.remote_online = False
+                        print(f"[Qdrant] Remote dual-write fallback ({op_name}): {exc}")
+                    else:
+                        raise
 
     def close(self) -> None:
         """Close local embedded Qdrant file lock and remote client cleanly."""
-        for attr in ("local_client", "remote_client"):
-            cli = getattr(self, attr, None)
-            if cli is not None:
-                try:
-                    cli.close()
-                except Exception:
-                    pass
-                setattr(self, attr, None)
-        self.remote_online = False
+        lock = getattr(self, "_sync_lock", None) or contextlib.nullcontext()
+        with lock:
+            self._closed = True
+            seen_ids: set[int] = set()
+            for attr in ("local_client", "remote_client", "client"):
+                cli = getattr(self, attr, None)
+                if cli is not None:
+                    if id(cli) not in seen_ids:
+                        seen_ids.add(id(cli))
+                        try:
+                            cli.close()
+                        except Exception:
+                            pass
+                    setattr(self, attr, None)
+            self.remote_online = False
 
     def check_or_reconnect(self) -> str:
         """Check remote Qdrant availability, auto-sync when online, else report durable local_disk."""

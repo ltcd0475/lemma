@@ -529,6 +529,7 @@ async def websocket_session_endpoint(
                         mode=payload.get("mode", "AUTO_QA"),
                         target_file=payload.get("target_file", ""),
                         target_section=target_sec_str,
+                        course_id=str(payload.get("course_id") or "").strip(),
                         annotated_image_b64=str(payload.get("annotated_image_b64") or ""),
                         figure_id=str(payload.get("figure_id") or ""),
                         widget_state=merged_widget_state,
@@ -536,11 +537,12 @@ async def websocket_session_endpoint(
                         focused_element_id=focused_elem,
                         language=str(payload.get("language") or "").strip(),
                     )
-                    if req.target_file:
+                    if req.target_file or req.course_id:
                         _SESSION_CONTEXTS[session_id] = {
                             "user_id": str(req.user_id),
                             "target_file": str(req.target_file),
                             "target_section": str(req.target_section),
+                            "course_id": str(req.course_id),
                         }
                     cancel_ev = threading.Event()
                     _ACTIVE_LESSON_CANCELS[session_id] = cancel_ev
@@ -593,6 +595,7 @@ async def websocket_session_endpoint(
                         mode=payload.get("mode", "AUTO_QA"),
                         target_file=payload.get("target_file", ""),
                         target_section=target_sec_str,
+                        course_id=str(payload.get("course_id") or "").strip(),
                         annotated_image_b64=str(payload.get("annotated_image_b64") or ""),
                         figure_id=str(payload.get("figure_id") or ""),
                         widget_state=merged_widget_state,
@@ -600,11 +603,12 @@ async def websocket_session_endpoint(
                         focused_element_id=focused_elem,
                         language=str(payload.get("language") or "").strip(),
                     )
-                    if req.target_file:
+                    if req.target_file or req.course_id:
                         _SESSION_CONTEXTS[session_id] = {
                             "user_id": str(req.user_id),
                             "target_file": str(req.target_file),
                             "target_section": str(req.target_section),
+                            "course_id": str(req.course_id),
                         }
                     answer = await run_in_threadpool(facade.ask, req)
                     await _send_json_locked(websocket, send_lock, {

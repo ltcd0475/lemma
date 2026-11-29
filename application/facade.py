@@ -1,8 +1,12 @@
 """Unified application facade for Your Learning."""
 
 from collections.abc import Callable, Iterable, Mapping
+import hashlib
 import json
+import os
+import re
 from typing import Any
+import uuid
 
 from application.contracts import (
     AnswerResult,
@@ -90,19 +94,32 @@ class LearningApplication:
             extra_kwargs["board_context"] = request.board_context
         if request.focused_element_id:
             extra_kwargs["focused_element_id"] = request.focused_element_id
+        if getattr(request, "course_id", ""):
+            extra_kwargs["course_id"] = str(request.course_id).strip()
         lang = self.resolve_language(request.user_id, getattr(request, "language", ""))
         if lang != "vi":
             extra_kwargs["language"] = lang
 
         try:
-            raw = self.runtime_engine.process_action(
-                action_mode=mode,
-                query=request.query,
-                target_file=request.target_file,
-                target_section=request.target_section,
-                user_id=request.user_id,
-                **extra_kwargs,
-            )
+            try:
+                raw = self.runtime_engine.process_action(
+                    action_mode=mode,
+                    query=request.query,
+                    target_file=request.target_file,
+                    target_section=request.target_section,
+                    user_id=request.user_id,
+                    **extra_kwargs,
+                )
+            except TypeError:
+                extra_kwargs.pop("course_id", None)
+                raw = self.runtime_engine.process_action(
+                    action_mode=mode,
+                    query=request.query,
+                    target_file=request.target_file,
+                    target_section=request.target_section,
+                    user_id=request.user_id,
+                    **extra_kwargs,
+                )
         except Exception as exc:
             raise OperationFailedError("The question could not be answered.") from exc
 
@@ -134,26 +151,49 @@ class LearningApplication:
         stream_kwargs: dict[str, Any] = {}
         if lang != "vi":
             stream_kwargs["language"] = lang
+        if getattr(request, "course_id", ""):
+            stream_kwargs["course_id"] = str(request.course_id).strip()
+
+        def _invoke_stream():
+            try:
+                return self.runtime_engine.stream_qa_action(
+                    action_mode=mode,
+                    query=request.query,
+                    target_file=request.target_file,
+                    target_section=request.target_section,
+                    user_id=request.user_id,
+                    annotated_image_b64=request.annotated_image_b64,
+                    figure_id=request.figure_id,
+                    widget_state=request.widget_state,
+                    board_context=request.board_context,
+                    focused_element_id=request.focused_element_id,
+                    cancel_event=cancel_event,
+                    **stream_kwargs,
+                )
+            except TypeError:
+                fallback_kw = {k: v for k, v in stream_kwargs.items() if k != "course_id"}
+                return self.runtime_engine.stream_qa_action(
+                    action_mode=mode,
+                    query=request.query,
+                    target_file=request.target_file,
+                    target_section=request.target_section,
+                    user_id=request.user_id,
+                    annotated_image_b64=request.annotated_image_b64,
+                    figure_id=request.figure_id,
+                    widget_state=request.widget_state,
+                    board_context=request.board_context,
+                    focused_element_id=request.focused_element_id,
+                    cancel_event=cancel_event,
+                    **fallback_kw,
+                )
 
         yield from self._iter_runtime_events(
-            lambda: self.runtime_engine.stream_qa_action(
-                action_mode=mode,
-                query=request.query,
-                target_file=request.target_file,
-                target_section=request.target_section,
-                user_id=request.user_id,
-                annotated_image_b64=request.annotated_image_b64,
-                figure_id=request.figure_id,
-                widget_state=request.widget_state,
-                board_context=request.board_context,
-                focused_element_id=request.focused_element_id,
-                cancel_event=cancel_event,
-                **stream_kwargs,
-            ),
+            _invoke_stream,
             "The question stream could not be completed.",
         )
 
     def ingest(self, request: IngestDocumentRequest) -> Iterable[ApplicationEvent]:
+        self._finalize_course_attachment(request)
         return self.ingestion.ingest(request)
 
     def ingest_fast_start(self, request: IngestDocumentRequest) -> dict[str, Any]:
@@ -161,7 +201,132 @@ class LearningApplication:
             raise ValidationError("Document file_name is required.")
         if not request.content or not request.content.strip():
             raise ValidationError("Document content cannot be empty.")
+        self._finalize_course_attachment(request)
         return self.ingestion.ingest_fast_start(request)
+
+    @staticmethod
+    def _pretty_stem(raw_name: str) -> str:
+        clean = re.sub(r"^doc_[0-9a-f]{8}__", "", os.path.basename(str(raw_name or "").strip()))
+        stem = os.path.splitext(clean)[0].strip()
+        return stem or clean or "Môn học mới"
+
+    def _finalize_course_attachment(self, request: IngestDocumentRequest) -> dict[str, str]:
+        doc_id = str(request.file_name or "").strip()
+        if not doc_id or not hasattr(self.graph_store, "attach_document_to_course"):
+            return {"course_id": "", "course_title": "", "display_name": self._pretty_stem(doc_id)}
+        cid = str(getattr(request, "course_id", "") or "").strip()
+        c_title = str(getattr(request, "course_title", "") or "").strip()
+        disp = str(getattr(request, "display_name", "") or "").strip() or self._pretty_stem(doc_id)
+
+        if cid:
+            existing = self.graph_store.get_course(cid) if hasattr(self.graph_store, "get_course") else None
+            if existing is None and hasattr(self.graph_store, "create_course"):
+                self.graph_store.create_course(title=c_title or disp, course_id=cid)
+            course = self.graph_store.attach_document_to_course(
+                course_id=cid,
+                doc_id=doc_id,
+                display_name=disp,
+            )
+            return {
+                "course_id": cid,
+                "course_title": str(course.get("title") or c_title or disp),
+                "display_name": disp,
+            }
+
+        existing_course = (
+            self.graph_store.find_course_by_doc(doc_id)
+            if hasattr(self.graph_store, "find_course_by_doc")
+            else None
+        )
+        if existing_course is not None:
+            return {
+                "course_id": str(existing_course.get("course_id") or ""),
+                "course_title": str(existing_course.get("title") or ""),
+                "display_name": disp,
+            }
+
+        auto_title = c_title or disp
+        auto_cid = (
+            f"course_auto_{hashlib.md5(doc_id.encode('utf-8')).hexdigest()[:8]}"
+            if not c_title
+            else f"course_{uuid.uuid4().hex[:8]}"
+        )
+        if hasattr(self.graph_store, "create_course"):
+            self.graph_store.create_course(title=auto_title, course_id=auto_cid)
+        course = self.graph_store.attach_document_to_course(
+            course_id=auto_cid,
+            doc_id=doc_id,
+            display_name=disp,
+        )
+        return {
+            "course_id": auto_cid,
+            "course_title": str(course.get("title") or auto_title),
+            "display_name": disp,
+        }
+
+    def prepare_ingest_request(
+        self,
+        *,
+        raw_name: str,
+        content: str,
+        file_bytes: bytes | None = None,
+        user_id: str = "local_user",
+        course_id: str = "",
+        course_title: str = "",
+        display_name: str = "",
+    ) -> tuple[IngestDocumentRequest, dict[str, str]]:
+        clean_raw = str(raw_name or "").strip() or "uploaded_doc.md"
+        clean_cid = str(course_id or "").strip()
+        clean_ctitle = str(course_title or "").strip()
+        clean_disp = str(display_name or "").strip()
+
+        has_workspace_params = bool(clean_cid or clean_ctitle or clean_disp)
+        if not has_workspace_params:
+            req = IngestDocumentRequest(
+                file_name=clean_raw,
+                content=content,
+                file_bytes=file_bytes,
+                user_id=user_id,
+            )
+            meta = self._finalize_course_attachment(req)
+            return req, meta
+
+        safe_base = re.sub(r"[^a-zA-Z0-9._-]+", "_", os.path.basename(clean_raw)).strip("_") or "document.md"
+        doc_id = f"doc_{uuid.uuid4().hex[:8]}__{safe_base}"
+        final_disp = clean_disp or self._pretty_stem(clean_raw)
+        if not clean_cid:
+            clean_cid = f"course_{uuid.uuid4().hex[:8]}"
+            if hasattr(self.graph_store, "create_course"):
+                self.graph_store.create_course(title=clean_ctitle or final_disp, course_id=clean_cid)
+        elif hasattr(self.graph_store, "get_course") and self.graph_store.get_course(clean_cid) is None:
+            if hasattr(self.graph_store, "create_course"):
+                self.graph_store.create_course(title=clean_ctitle or final_disp, course_id=clean_cid)
+
+        course_title_resolved = clean_ctitle or final_disp
+        if hasattr(self.graph_store, "attach_document_to_course"):
+            attached = self.graph_store.attach_document_to_course(
+                course_id=clean_cid,
+                doc_id=doc_id,
+                display_name=final_disp,
+                original_filename=clean_raw,
+            )
+            course_title_resolved = str(attached.get("title") or course_title_resolved)
+
+        req = IngestDocumentRequest(
+            file_name=doc_id,
+            content=content,
+            file_bytes=file_bytes,
+            user_id=user_id,
+            course_id=clean_cid,
+            course_title=course_title_resolved,
+            display_name=final_disp,
+        )
+        return req, {
+            "doc_id": doc_id,
+            "course_id": clean_cid,
+            "course_title": course_title_resolved,
+            "display_name": final_disp,
+        }
 
     def get_ingestion_status(self, file_name: str) -> dict[str, Any]:
         self._require_file_name(file_name)
@@ -703,6 +868,177 @@ class LearningApplication:
             error=error,
         )
 
+    def _resolve_course_scope(self, course_id: str = "", file_name: str = "") -> tuple[str, list[str]]:
+        clean_cid = str(course_id or "").strip()
+        if clean_cid and hasattr(self.graph_store, "get_course_doc_ids"):
+            return clean_cid, list(self.graph_store.get_course_doc_ids(clean_cid) or [])
+        clean_file = str(file_name or "").strip()
+        if clean_file and hasattr(self.graph_store, "find_course_by_doc"):
+            parent = self.graph_store.find_course_by_doc(clean_file)
+            if isinstance(parent, dict) and parent.get("course_id"):
+                pid = str(parent["course_id"])
+                return pid, list(self.graph_store.get_course_doc_ids(pid) or [])
+        return "", []
+
+    def ensure_legacy_courses_synced(self) -> None:
+        if not hasattr(self.graph_store, "find_course_by_doc"):
+            return
+        try:
+            live_sources = list(self.vector_store.list_sources() or [])
+        except Exception:
+            live_sources = []
+        for doc_id in live_sources:
+            clean = str(doc_id or "").strip()
+            if not clean:
+                continue
+            if self.graph_store.find_course_by_doc(clean) is None:
+                self._finalize_course_attachment(
+                    IngestDocumentRequest(file_name=clean, content="", user_id="local_user")
+                )
+
+    def _aggregate_course_stack_state(self, user_id: str, doc_ids: list[str]) -> dict[str, list[dict[str, Any]]]:
+        handovers: list[dict[str, Any]] = []
+        parked_sessions: list[dict[str, Any]] = []
+        for did in doc_ids:
+            try:
+                stack = self.list_course_stack_state(user_id, did)
+            except Exception:
+                continue
+            for h in stack.get("handovers") or []:
+                item = dict(h)
+                item.setdefault("file_name", did)
+                handovers.append(item)
+            for s in stack.get("parked_sessions") or []:
+                item = dict(s)
+                item.setdefault("file_name", did)
+                parked_sessions.append(item)
+        return {"handovers": handovers, "parked_sessions": parked_sessions}
+
+    def _build_course_view(
+        self,
+        course: dict[str, Any],
+        user_id: str,
+        live_sources: set[str],
+    ) -> dict[str, Any]:
+        cid = str(course.get("course_id") or "")
+        raw_docs = [d for d in (course.get("documents") or []) if isinstance(d, dict) and d.get("doc_id")]
+        doc_ids = [str(d["doc_id"]) for d in raw_docs]
+
+        enriched_docs: list[dict[str, Any]] = []
+        for d in raw_docs:
+            did = str(d["doc_id"])
+            try:
+                status_info = self.ingestion.get_ingestion_status(did) if hasattr(self.ingestion, "get_ingestion_status") else {}
+            except Exception:
+                status_info = {}
+            enriched_docs.append({
+                "doc_id": did,
+                "display_name": str(d.get("display_name") or self._pretty_stem(did)),
+                "original_filename": str(d.get("original_filename") or did),
+                "added_at": d.get("added_at"),
+                "in_library": did in live_sources,
+                "ingestion_status": str((status_info or {}).get("status") or ("completed" if did in live_sources else "idle")),
+            })
+
+        if doc_ids and hasattr(self.graph_store, "get_multi_file_learning_progress"):
+            prog = self.graph_store.get_multi_file_learning_progress(user_id, doc_ids)
+        elif doc_ids:
+            prog = self.graph_store.get_file_learning_progress(user_id, doc_ids[0])
+        else:
+            prog = {"total": 0, "learned": 0, "percent": 0.0}
+
+        due_count = len(self.get_due_reviews(user_id, course_id=cid, limit=200)) if doc_ids else 0
+        stack = self._aggregate_course_stack_state(user_id, doc_ids)
+        active_parked = [
+            s for s in stack["parked_sessions"]
+            if str(s.get("status") or "").upper() != "COMPLETED"
+        ]
+        latest_parked = active_parked[0] if active_parked else (stack["parked_sessions"][0] if stack["parked_sessions"] else None)
+
+        return {
+            "course_id": cid,
+            "title": str(course.get("title") or "Môn học mới"),
+            "description": str(course.get("description") or ""),
+            "doc_count": len(enriched_docs),
+            "documents": enriched_docs,
+            "progress": {
+                "total": int(prog.get("total", 0) or 0),
+                "learned": int(prog.get("learned", 0) or 0),
+                "percent": float(prog.get("percent", 0.0) or 0.0),
+            },
+            "due_count": due_count,
+            "parked_sessions": stack["parked_sessions"],
+            "active_parked": latest_parked,
+            "created_at": course.get("created_at"),
+            "updated_at": course.get("updated_at"),
+        }
+
+    def list_courses(self, user_id: str = "guest_01") -> list[dict[str, Any]]:
+        clean_uid = user_id.strip() or "guest_01"
+        self.ensure_legacy_courses_synced()
+        if not hasattr(self.graph_store, "list_courses"):
+            return []
+        try:
+            live_sources = {str(s) for s in (self.vector_store.list_sources() or [])}
+        except Exception:
+            live_sources = set()
+        return [
+            self._build_course_view(c, clean_uid, live_sources)
+            for c in self.graph_store.list_courses()
+        ]
+
+    def get_course_details(self, course_id: str, user_id: str = "guest_01") -> dict[str, Any] | None:
+        clean_cid = course_id.strip()
+        if not clean_cid or not hasattr(self.graph_store, "get_course"):
+            return None
+        clean_uid = user_id.strip() or "guest_01"
+        self.ensure_legacy_courses_synced()
+        course = self.graph_store.get_course(clean_cid)
+        if course is None:
+            return None
+        try:
+            live_sources = {str(s) for s in (self.vector_store.list_sources() or [])}
+        except Exception:
+            live_sources = set()
+        return self._build_course_view(course, clean_uid, live_sources)
+
+    def create_course(self, title: str, description: str = "") -> dict[str, Any]:
+        clean_title = title.strip()
+        if not clean_title:
+            raise ValidationError("Course title cannot be empty.")
+        if not hasattr(self.graph_store, "create_course"):
+            raise ValidationError("Course storage is not enabled.")
+        return self.graph_store.create_course(title=clean_title, description=description.strip())
+
+    def update_course(
+        self,
+        course_id: str,
+        title: str | None = None,
+        description: str | None = None,
+    ) -> dict[str, Any] | None:
+        clean_cid = course_id.strip()
+        if not clean_cid:
+            raise ValidationError("Course ID is required.")
+        if title is not None and not title.strip():
+            raise ValidationError("Course title cannot be empty.")
+        if not hasattr(self.graph_store, "update_course"):
+            return None
+        return self.graph_store.update_course(clean_cid, title=title, description=description)
+
+    def delete_course(self, course_id: str) -> dict[str, Any]:
+        clean_cid = course_id.strip()
+        if not clean_cid:
+            raise ValidationError("Course ID is required.")
+        if not hasattr(self.graph_store, "get_course") or self.graph_store.get_course(clean_cid) is None:
+            return {"deleted": False, "course_id": clean_cid, "deleted_docs": []}
+        doc_ids = list(self.graph_store.delete_course(clean_cid) or [])
+        for did in doc_ids:
+            try:
+                self.delete_document(did)
+            except Exception:
+                pass
+        return {"deleted": True, "course_id": clean_cid, "deleted_docs": doc_ids}
+
     def list_documents(self) -> list[DocumentSummary]:
         return [DocumentSummary(file_name=name) for name in self.vector_store.list_sources()]
 
@@ -711,16 +1047,38 @@ class LearningApplication:
         toc = self.graph_store.get_table_of_contents(file_name) or {}
         return CurriculumView(file_name=file_name, table_of_contents=toc)
 
-    def get_progress(self, user_id: str, file_name: str) -> LearningProgress:
+    def get_progress(self, user_id: str, file_name: str = "", course_id: str = "") -> LearningProgress:
+        clean_cid = course_id.strip()
+        if clean_cid:
+            _, doc_ids = self._resolve_course_scope(clean_cid, file_name)
+            if hasattr(self.graph_store, "get_multi_file_learning_progress"):
+                return map_learning_progress(
+                    self.graph_store.get_multi_file_learning_progress(user_id, doc_ids)
+                )
+            if doc_ids:
+                return map_learning_progress(self.graph_store.get_file_learning_progress(user_id, doc_ids[0]))
+            return map_learning_progress({"total": 0, "learned": 0, "percent": 0.0})
         self._require_file_name(file_name)
         return map_learning_progress(self.graph_store.get_file_learning_progress(user_id, file_name))
 
     def get_graph(
         self,
         user_id: str,
-        file_name: str,
+        file_name: str = "",
         chapter_name: str | None = None,
+        course_id: str = "",
     ) -> KnowledgeGraphView:
+        if chapter_name and file_name.strip():
+            raw = self.graph_store.get_chapter_visual_graph(user_id, file_name, chapter_name)
+            return map_knowledge_graph(raw)
+        clean_cid = course_id.strip()
+        if clean_cid:
+            _, doc_ids = self._resolve_course_scope(clean_cid, file_name)
+            if hasattr(self.graph_store, "get_course_visual_graph"):
+                return map_knowledge_graph(self.graph_store.get_course_visual_graph(user_id, doc_ids))
+            if doc_ids:
+                return map_knowledge_graph(self.graph_store.get_global_visual_graph(user_id, doc_ids[0]))
+            return map_knowledge_graph({"nodes": [], "links": []})
         self._require_file_name(file_name)
         raw = (
             self.graph_store.get_chapter_visual_graph(user_id, file_name, chapter_name)
@@ -749,6 +1107,7 @@ class LearningApplication:
         file_name: str = "",
         section_name: str = "",
         limit: int = 50,
+        course_id: str = "",
     ) -> list[ChatTurnView]:
         if not user_id or not user_id.strip():
             raise ValidationError("User ID is required.")
@@ -756,14 +1115,29 @@ class LearningApplication:
         clean_user = user_id.strip()
         clean_file = file_name.strip()
         clean_sec = section_name.strip()
+        clean_cid = course_id.strip()
+
+        allowed_files: list[str] | None = None
+        if clean_cid and not clean_sec:
+            _, doc_ids = self._resolve_course_scope(clean_cid, clean_file)
+            allowed_files = [f"course::{clean_cid}", *doc_ids]
 
         if hasattr(self.graph_store, "get_chat_history"):
-            raw = self.graph_store.get_chat_history(
-                user_id=clean_user,
-                target_file=clean_file,
-                target_section=clean_sec,
-                limit=safe_limit,
-            )
+            try:
+                raw = self.graph_store.get_chat_history(
+                    user_id=clean_user,
+                    target_file="" if (allowed_files is not None and not clean_sec) else clean_file,
+                    target_section=clean_sec,
+                    limit=safe_limit,
+                    allowed_files=allowed_files,
+                )
+            except TypeError:
+                raw = self.graph_store.get_chat_history(
+                    user_id=clean_user,
+                    target_file=clean_file,
+                    target_section=clean_sec,
+                    limit=safe_limit,
+                )
             return map_chat_history(raw)
         if clean_file and clean_sec and hasattr(self.graph_store, "get_history_by_section"):
             return map_chat_history(
@@ -999,6 +1373,8 @@ class LearningApplication:
         self.vector_store.delete_source(file_name)
         self.graph_store.delete_source(file_name)
         self.graph_store.delete_table_of_contents(file_name)
+        if hasattr(self.graph_store, "remove_document_from_course"):
+            self.graph_store.remove_document_from_course(file_name)
         if self.asset_store is not None:
             self.asset_store.delete_document_assets(file_name)
 
@@ -1076,33 +1452,79 @@ class LearningApplication:
         self.vector_store.delete_user_history(clean_uid)
         return deleted
 
-    def clear_chat_history(self, user_id: str, file_name: str = "", section_name: str = "") -> int:
+    def clear_chat_history(
+        self,
+        user_id: str,
+        file_name: str = "",
+        section_name: str = "",
+        course_id: str = "",
+    ) -> int:
         clean_uid = user_id.strip() or "guest_01"
+        clean_file = file_name.strip()
+        clean_sec = section_name.strip()
+        clean_cid = course_id.strip()
+        allowed_files: list[str] | None = None
+        if clean_cid and not clean_sec:
+            _, doc_ids = self._resolve_course_scope(clean_cid, clean_file)
+            allowed_files = [f"course::{clean_cid}", *doc_ids]
+
         deleted_ids: list[str] = []
         if hasattr(self.graph_store, "delete_chat_history"):
-            deleted_ids = list(
-                self.graph_store.delete_chat_history(
-                    user_id=clean_uid,
-                    target_file=file_name.strip(),
-                    target_section=section_name.strip(),
+            try:
+                deleted_ids = list(
+                    self.graph_store.delete_chat_history(
+                        user_id=clean_uid,
+                        target_file="" if (allowed_files is not None and not clean_sec) else clean_file,
+                        target_section=clean_sec,
+                        allowed_files=allowed_files,
+                    )
+                    or []
                 )
-                or []
-            )
+            except TypeError:
+                deleted_ids = list(
+                    self.graph_store.delete_chat_history(
+                        user_id=clean_uid,
+                        target_file=clean_file,
+                        target_section=clean_sec,
+                    )
+                    or []
+                )
         if deleted_ids and hasattr(self.vector_store, "delete_turns_by_ids"):
             self.vector_store.delete_turns_by_ids(clean_uid, deleted_ids)
         return len(deleted_ids)
 
-    def get_due_reviews(self, user_id: str, file_name: str = "", limit: int = 30) -> list[dict[str, Any]]:
+    def get_due_reviews(
+        self,
+        user_id: str,
+        file_name: str = "",
+        limit: int = 30,
+        course_id: str = "",
+    ) -> list[dict[str, Any]]:
         clean_uid = user_id.strip() or "guest_01"
+        clean_cid = course_id.strip()
+        allowed_files: list[str] | None = None
+        if clean_cid:
+            _, allowed_files = self._resolve_course_scope(clean_cid, file_name)
         if hasattr(self.graph_store, "get_due_fsrs_cards"):
-            return list(
-                self.graph_store.get_due_fsrs_cards(
-                    user_id=clean_uid,
-                    file_name=file_name.strip(),
-                    limit=limit,
+            try:
+                return list(
+                    self.graph_store.get_due_fsrs_cards(
+                        user_id=clean_uid,
+                        file_name="" if allowed_files is not None else file_name.strip(),
+                        limit=limit,
+                        allowed_files=allowed_files,
+                    )
+                    or []
                 )
-                or []
-            )
+            except TypeError:
+                return list(
+                    self.graph_store.get_due_fsrs_cards(
+                        user_id=clean_uid,
+                        file_name=file_name.strip(),
+                        limit=limit,
+                    )
+                    or []
+                )
         return []
 
     def submit_fsrs_review(
@@ -1111,6 +1533,7 @@ class LearningApplication:
         concept_id: str,
         rating: int,
         file_name: str = "",
+        course_id: str = "",
     ) -> dict[str, Any]:
         clean_uid = user_id.strip() or "guest_01"
         clean_cid = concept_id.strip()
@@ -1121,7 +1544,7 @@ class LearningApplication:
         if not hasattr(self.graph_store, "record_fsrs_review"):
             return {"concept_id": clean_cid, "due_count": 0, "boosted_prerequisites": []}
         result = dict(self.graph_store.record_fsrs_review(clean_uid, clean_cid, int(rating)))
-        remaining = self.get_due_reviews(clean_uid, file_name=file_name, limit=200)
+        remaining = self.get_due_reviews(clean_uid, file_name=file_name, limit=200, course_id=course_id)
         result["due_count"] = len(remaining)
         return result
 

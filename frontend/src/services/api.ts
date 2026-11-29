@@ -2,6 +2,8 @@ import type {
   ActiveLessonSession,
   BoardActionItem,
   ChatHistoryTurnItem,
+  CourseNavigateTarget,
+  CourseWorkspaceItem,
   DocumentDetails,
   DocumentProgress,
   DocumentSummary,
@@ -12,6 +14,7 @@ import type {
   IngestionStatusData,
   InteractiveSimulationData,
   KnowledgeGraphData,
+  MatchedCourseRef,
   QuizQuestionItem,
   SectionDetail,
   SourceBriefingData,
@@ -182,6 +185,7 @@ export interface ChatRequestPayload {
   mode?: "AUTO_QA" | "GLOBAL_QA" | "LOCAL_QA" | "LEARNING";
   target_file?: string;
   target_section?: string;
+  course_id?: string;
   annotated_image_b64?: string;
   figure_id?: string;
   widget_state?: Record<string, unknown>;
@@ -194,6 +198,10 @@ export interface ChatResponsePayload {
   content: string;
   metadata?: {
     sources?: string[];
+    source_labels?: Record<string, string>;
+    matched_courses?: MatchedCourseRef[];
+    navigate_to?: CourseNavigateTarget | null;
+    course_id?: string;
     scope_tier?: "section" | "document" | "library";
     scope_label?: string;
     matched_sections?: string[];
@@ -244,6 +252,7 @@ export async function sendChatMessage(payload: ChatRequestPayload): Promise<Chat
       mode: payload.mode || "AUTO_QA",
       target_file: payload.target_file || "",
       target_section: payload.target_section || "",
+      course_id: payload.course_id || "",
       annotated_image_b64: payload.annotated_image_b64 || "",
       figure_id: payload.figure_id || "",
       widget_state: payload.widget_state || {},
@@ -263,8 +272,22 @@ export async function sendChatMessage(payload: ChatRequestPayload): Promise<Chat
 
 export async function uploadDocument(
   file: File,
-  asyncMode?: boolean
-): Promise<{ status: string; file_name: string; ingestion?: IngestionStatusData }> {
+  asyncMode?: boolean,
+  courseOpts?: {
+    courseId?: string;
+    courseTitle?: string;
+    displayName?: string;
+    userId?: string;
+  }
+): Promise<{
+  status: string;
+  file_name: string;
+  doc_id?: string;
+  course_id?: string;
+  course_title?: string;
+  display_name?: string;
+  ingestion?: IngestionStatusData;
+}> {
   const formData = new FormData();
   formData.append("file", file);
   const lower = file.name.toLowerCase();
@@ -276,6 +299,18 @@ export async function uploadDocument(
       lower.endsWith(".docx"));
   if (useAsync) {
     formData.append("async_mode", "true");
+  }
+  if (courseOpts?.userId) {
+    formData.append("user_id", courseOpts.userId);
+  }
+  if (courseOpts?.courseId) {
+    formData.append("course_id", courseOpts.courseId);
+  }
+  if (courseOpts?.courseTitle) {
+    formData.append("course_title", courseOpts.courseTitle);
+  }
+  if (courseOpts?.displayName) {
+    formData.append("display_name", courseOpts.displayName);
   }
 
   const res = await fetch(`${API_BASE}/api/ingest`, {
@@ -366,6 +401,7 @@ export async function fetchChatHistory(opts: {
   userId?: string;
   targetFile?: string;
   targetSection?: string;
+  courseId?: string;
   limit?: number;
 } = {}): Promise<ChatHistoryTurnItem[]> {
   const params = new URLSearchParams({
@@ -377,6 +413,9 @@ export async function fetchChatHistory(opts: {
   }
   if (opts.targetSection) {
     params.set("target_section", opts.targetSection);
+  }
+  if (opts.courseId) {
+    params.set("course_id", opts.courseId);
   }
   const res = await fetch(`${API_BASE}/api/chat/history?${params.toString()}`);
   if (!res.ok) {
@@ -390,6 +429,7 @@ export async function clearChatHistory(opts: {
   userId?: string;
   targetFile?: string;
   targetSection?: string;
+  courseId?: string;
 } = {}): Promise<number> {
   const params = new URLSearchParams({
     user_id: opts.userId || DEFAULT_USER_ID,
@@ -399,6 +439,9 @@ export async function clearChatHistory(opts: {
   }
   if (opts.targetSection) {
     params.set("target_section", opts.targetSection);
+  }
+  if (opts.courseId) {
+    params.set("course_id", opts.courseId);
   }
   const res = await fetch(`${API_BASE}/api/chat/history?${params.toString()}`, {
     method: "DELETE",
@@ -483,11 +526,15 @@ export async function resetUserProfile(userId: string): Promise<void> {
 export async function fetchDueFsrsCards(
   userId: string = DEFAULT_USER_ID,
   targetFile: string = "",
-  limit: number = 30
+  limit: number = 30,
+  courseId: string = ""
 ): Promise<{ due_count: number; cards: FsrsDueCardItem[] }> {
   const params = new URLSearchParams({ user_id: userId, limit: String(limit) });
   if (targetFile) {
     params.set("target_file", targetFile);
+  }
+  if (courseId) {
+    params.set("course_id", courseId);
   }
   const res = await fetch(`${API_BASE}/api/fsrs/due?${params.toString()}`);
   if (!res.ok) {
@@ -505,6 +552,7 @@ export async function submitFsrsReview(payload: {
   concept_id: string;
   rating: 1 | 2 | 3 | 4;
   target_file?: string;
+  course_id?: string;
 }): Promise<FsrsReviewResponse> {
   const res = await fetch(`${API_BASE}/api/fsrs/review`, {
     method: "POST",
@@ -516,4 +564,104 @@ export async function submitFsrsReview(payload: {
     throw new Error(err.detail || `Failed to submit FSRS review: HTTP ${res.status}`);
   }
   return res.json();
+}
+
+export async function fetchCourses(userId: string = DEFAULT_USER_ID): Promise<CourseWorkspaceItem[]> {
+  const res = await fetch(`${API_BASE}/api/courses?user_id=${encodeURIComponent(userId)}`);
+  if (!res.ok) {
+    throw new Error(`Failed to load courses: HTTP ${res.status}`);
+  }
+  const data = await res.json();
+  return Array.isArray(data.courses) ? data.courses : [];
+}
+
+export async function fetchCourseDetails(
+  courseId: string,
+  userId: string = DEFAULT_USER_ID
+): Promise<CourseWorkspaceItem> {
+  const res = await fetch(
+    `${API_BASE}/api/courses/${encodeURIComponent(courseId)}?user_id=${encodeURIComponent(userId)}`
+  );
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({ detail: res.statusText }));
+    throw new Error(err.detail || `Failed to load course details: HTTP ${res.status}`);
+  }
+  const data = await res.json();
+  return data.course;
+}
+
+export async function createCourse(payload: {
+  title: string;
+  description?: string;
+  user_id?: string;
+}): Promise<CourseWorkspaceItem> {
+  const params = payload.user_id ? `?user_id=${encodeURIComponent(payload.user_id)}` : "";
+  const res = await fetch(`${API_BASE}/api/courses${params}`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      title: payload.title,
+      description: payload.description || "",
+    }),
+  });
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({ detail: res.statusText }));
+    throw new Error(err.detail || `Failed to create course: HTTP ${res.status}`);
+  }
+  const data = await res.json();
+  return data.course;
+}
+
+export async function updateCourse(
+  courseId: string,
+  payload: { title?: string; description?: string },
+  userId: string = DEFAULT_USER_ID
+): Promise<CourseWorkspaceItem> {
+  const res = await fetch(
+    `${API_BASE}/api/courses/${encodeURIComponent(courseId)}?user_id=${encodeURIComponent(userId)}`,
+    {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    }
+  );
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({ detail: res.statusText }));
+    throw new Error(err.detail || `Failed to update course: HTTP ${res.status}`);
+  }
+  const data = await res.json();
+  return data.course;
+}
+
+export async function deleteCourse(courseId: string): Promise<void> {
+  const res = await fetch(`${API_BASE}/api/courses/${encodeURIComponent(courseId)}`, {
+    method: "DELETE",
+  });
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({ detail: res.statusText }));
+    throw new Error(err.detail || `Failed to delete course: HTTP ${res.status}`);
+  }
+}
+
+export async function fetchCourseGraph(
+  courseId: string,
+  userId: string = DEFAULT_USER_ID,
+  chapter?: string,
+  fileName: string = ""
+): Promise<KnowledgeGraphData> {
+  const params = new URLSearchParams({ user_id: userId });
+  if (chapter) params.set("chapter", chapter);
+  if (fileName) params.set("file_name", fileName);
+  const res = await fetch(
+    `${API_BASE}/api/courses/${encodeURIComponent(courseId)}/graph?${params.toString()}`
+  );
+  if (!res.ok) {
+    throw new Error(`Failed to load course knowledge graph: HTTP ${res.status}`);
+  }
+  const data = await res.json();
+  return {
+    file_name: fileName || courseId,
+    nodes: Array.isArray(data.nodes) ? data.nodes : [],
+    edges: Array.isArray(data.edges) ? data.edges : [],
+  };
 }

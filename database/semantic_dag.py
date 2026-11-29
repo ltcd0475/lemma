@@ -1,8 +1,10 @@
 import os
 import json
+import re
 import socket
 import threading
 import time
+import uuid
 from urllib.parse import urlparse
 from neo4j import GraphDatabase
 from typing import List, Dict, Any, Optional, Tuple
@@ -50,6 +52,7 @@ class Neo4jManager(IGraphStore):
         self._memory_bridges: Dict[Tuple[str, str, str], Dict[str, Any]] = {}
         self._memory_tocs: Dict[str, Dict[str, Any]] = {}
         self._memory_turns: Dict[str, List[Dict[str, Any]]] = {}
+        self._memory_courses: Dict[str, Dict[str, Any]] = {}
 
         if self._local_snapshot_path:
             os.makedirs(self.local_data_dir, exist_ok=True)
@@ -143,6 +146,7 @@ class Neo4jManager(IGraphStore):
             self._memory_profiles = dict(data.get("profiles") or {})
             self._memory_handovers = dict(data.get("handovers") or {})
             self._memory_turns = dict(data.get("turns") or {})
+            self._memory_courses = dict(data.get("courses") or {})
             raw_learned = data.get("learned") or {}
             self._memory_learned = {
                 str(uid): set(cids or [])
@@ -195,6 +199,7 @@ class Neo4jManager(IGraphStore):
             "profiles": self._profiles_store(),
             "handovers": self._handovers_store(),
             "bridges": [[uid, fn, sec, b] for (uid, fn, sec), b in self._bridges_store().items()],
+            "courses": self._courses_store(),
         }
         tmp_path = f"{path}.tmp"
         try:
@@ -561,6 +566,208 @@ class Neo4jManager(IGraphStore):
         if not hasattr(self, "_memory_turns"):
             self._memory_turns = {}
         return self._memory_turns
+
+    def _courses_store(self) -> Dict[str, Dict[str, Any]]:
+        if not hasattr(self, "_memory_courses"):
+            self._memory_courses = {}
+        return self._memory_courses
+
+    @staticmethod
+    def _strip_doc_prefix(raw_name: str) -> str:
+        clean = str(raw_name or "").strip()
+        return re.sub(r"^doc_[0-9a-f]{8}__", "", clean)
+
+    @classmethod
+    def _pretty_doc_name(cls, raw_name: str) -> str:
+        base = cls._strip_doc_prefix(os.path.basename(str(raw_name or "")))
+        stem = os.path.splitext(base)[0]
+        return stem.strip() or base or "Tài liệu"
+
+    def create_course(self, title: str, description: str = "", course_id: str = "") -> Dict[str, Any]:
+        clean_title = str(title or "").strip() or "Môn học mới"
+        cid = str(course_id or "").strip() or f"course_{uuid.uuid4().hex[:8]}"
+        now_ms = int(time.time() * 1000)
+        courses = self._courses_store()
+        if cid in courses:
+            existing = courses[cid]
+            if clean_title and not existing.get("title"):
+                existing["title"] = clean_title
+            if description:
+                existing["description"] = description
+            existing["updated_at"] = now_ms
+            self._save_local_snapshot()
+            return dict(existing)
+        entry: Dict[str, Any] = {
+            "course_id": cid,
+            "title": clean_title,
+            "description": str(description or "").strip(),
+            "documents": [],
+            "created_at": now_ms,
+            "updated_at": now_ms,
+        }
+        courses[cid] = entry
+        self._save_local_snapshot()
+        return dict(entry)
+
+    def update_course(
+        self,
+        course_id: str,
+        title: Optional[str] = None,
+        description: Optional[str] = None,
+    ) -> Optional[Dict[str, Any]]:
+        cid = str(course_id or "").strip()
+        courses = self._courses_store()
+        if not cid or cid not in courses:
+            return None
+        course = courses[cid]
+        if title is not None and title.strip():
+            course["title"] = title.strip()
+        if description is not None:
+            course["description"] = description.strip()
+        course["updated_at"] = int(time.time() * 1000)
+        self._save_local_snapshot()
+        return dict(course)
+
+    def get_course(self, course_id: str) -> Optional[Dict[str, Any]]:
+        cid = str(course_id or "").strip()
+        c = self._courses_store().get(cid)
+        return dict(c) if isinstance(c, dict) else None
+
+    def list_courses(self) -> List[Dict[str, Any]]:
+        items = [dict(c) for c in self._courses_store().values() if isinstance(c, dict)]
+        items.sort(key=lambda c: int(c.get("updated_at") or c.get("created_at") or 0), reverse=True)
+        return items
+
+    def find_course_by_doc(self, doc_id: str) -> Optional[Dict[str, Any]]:
+        clean = str(doc_id or "").strip()
+        if not clean:
+            return None
+        for course in self._courses_store().values():
+            if not isinstance(course, dict):
+                continue
+            for doc in course.get("documents") or []:
+                if isinstance(doc, dict) and str(doc.get("doc_id") or "") == clean:
+                    return dict(course)
+        return None
+
+    def get_course_doc_ids(self, course_id: str) -> List[str]:
+        course = self._courses_store().get(str(course_id or "").strip())
+        if not isinstance(course, dict):
+            return []
+        return [
+            str(d.get("doc_id") or "")
+            for d in (course.get("documents") or [])
+            if isinstance(d, dict) and str(d.get("doc_id") or "").strip()
+        ]
+
+    def attach_document_to_course(
+        self,
+        course_id: str,
+        doc_id: str,
+        display_name: str = "",
+        original_filename: str = "",
+    ) -> Dict[str, Any]:
+        cid = str(course_id or "").strip()
+        clean_doc = str(doc_id or "").strip()
+        if not cid or not clean_doc:
+            return {}
+        now_ms = int(time.time() * 1000)
+        courses = self._courses_store()
+        if cid not in courses:
+            courses[cid] = {
+                "course_id": cid,
+                "title": display_name or self._pretty_doc_name(original_filename or clean_doc),
+                "description": "",
+                "documents": [],
+                "created_at": now_ms,
+                "updated_at": now_ms,
+            }
+        # Detach from any previous course to keep 1-to-many clean
+        for other_cid, other in courses.items():
+            if other_cid != cid and isinstance(other, dict):
+                other["documents"] = [
+                    d for d in (other.get("documents") or [])
+                    if not (isinstance(d, dict) and d.get("doc_id") == clean_doc)
+                ]
+        course = courses[cid]
+        docs = [d for d in (course.get("documents") or []) if isinstance(d, dict)]
+        clean_disp = str(display_name or "").strip() or self._pretty_doc_name(original_filename or clean_doc)
+        clean_orig = str(original_filename or "").strip() or self._strip_doc_prefix(clean_doc)
+        existing = next((d for d in docs if d.get("doc_id") == clean_doc), None)
+        if existing is not None:
+            if display_name and display_name.strip():
+                existing["display_name"] = clean_disp
+            if original_filename and original_filename.strip():
+                existing["original_filename"] = clean_orig
+        else:
+            docs.append({
+                "doc_id": clean_doc,
+                "display_name": clean_disp,
+                "original_filename": clean_orig,
+                "added_at": now_ms,
+            })
+        course["documents"] = docs
+        course["updated_at"] = now_ms
+        self._save_local_snapshot()
+        return dict(course)
+
+    def remove_document_from_course(self, doc_id: str) -> Optional[str]:
+        clean_doc = str(doc_id or "").strip()
+        if not clean_doc:
+            return None
+        courses = self._courses_store()
+        touched_cid: Optional[str] = None
+        for cid in list(courses.keys()):
+            course = courses[cid]
+            docs = course.get("documents") or []
+            filtered = [d for d in docs if not (isinstance(d, dict) and d.get("doc_id") == clean_doc)]
+            if len(filtered) != len(docs):
+                touched_cid = cid
+                course["documents"] = filtered
+                course["updated_at"] = int(time.time() * 1000)
+                if not filtered and cid.startswith("course_auto_"):
+                    courses.pop(cid, None)
+        if touched_cid is not None:
+            self._save_local_snapshot()
+        return touched_cid
+
+    def delete_course(self, course_id: str) -> List[str]:
+        cid = str(course_id or "").strip()
+        courses = self._courses_store()
+        course = courses.pop(cid, None)
+        if not isinstance(course, dict):
+            return []
+        doc_ids = [
+            str(d.get("doc_id") or "")
+            for d in (course.get("documents") or [])
+            if isinstance(d, dict) and str(d.get("doc_id") or "").strip()
+        ]
+        # Clean course-level chat marker turns as well
+        course_turn_marker = f"course::{cid}"
+        for uid in list(self._turns_store().keys()):
+            self._turns_store()[uid] = [
+                t for t in self._turns_store().get(uid, [])
+                if str(t.get("file") or "").strip() != course_turn_marker
+            ]
+        self._save_local_snapshot()
+        return doc_ids
+
+    def format_source_label(self, doc_id: str) -> str:
+        clean = str(doc_id or "").strip()
+        if not clean:
+            return ""
+        course = self.find_course_by_doc(clean)
+        if isinstance(course, dict):
+            c_title = str(course.get("title") or "").strip()
+            doc_entry = next(
+                (d for d in (course.get("documents") or []) if isinstance(d, dict) and d.get("doc_id") == clean),
+                {},
+            )
+            d_name = str(doc_entry.get("display_name") or self._pretty_doc_name(clean)).strip()
+            if c_title and d_name and d_name.lower() != c_title.lower():
+                return f"{c_title} · {d_name}"
+            return c_title or d_name
+        return self._strip_doc_prefix(clean)
 
     @staticmethod
     def _pick_display_label(canonical_name: str, explicit_label: str, aliases: List[str]) -> str:
@@ -1193,10 +1400,20 @@ class Neo4jManager(IGraphStore):
         file_name: str = "",
         limit: int = 30,
         now_ms: Optional[int] = None,
+        allowed_files: Optional[List[str]] = None,
     ) -> List[Dict[str, Any]]:
         """Return FSRS flashcards due for review (misconceptions first, then lowest retrievability)."""
         clean_uid = str(user_id or "guest_01").strip() or "guest_01"
         clean_file = str(file_name or "").strip()
+        if allowed_files is not None:
+            allowed_list = [str(f).strip() for f in allowed_files if str(f).strip()]
+            if not allowed_list:
+                return []
+            file_prefixes = [f"{f}::" for f in allowed_list]
+        elif clean_file:
+            file_prefixes = [f"{clean_file}::"]
+        else:
+            file_prefixes = []
         ts = int(time.time() * 1000) if now_ms is None else int(now_ms)
         safe_limit = max(1, min(int(limit or 30), 200))
 
@@ -1263,8 +1480,12 @@ class Neo4jManager(IGraphStore):
         for cid in candidate_ids:
             c_meta = concepts_map.get(cid, {})
             locs = [str(l) for l in (c_meta.get("source_locators") or [])]
-            if clean_file and locs and not any(l.startswith(f"{clean_file}::") for l in locs):
-                continue
+            if file_prefixes:
+                if allowed_files is not None:
+                    if not locs or not any(l.startswith(p) for l in locs for p in file_prefixes):
+                        continue
+                elif locs and not any(l.startswith(p) for l in locs for p in file_prefixes):
+                    continue
 
             has_misc = cid in misc_map
             card = fsrs_store.get((clean_uid, cid))
@@ -1287,7 +1508,10 @@ class Neo4jManager(IGraphStore):
             canon = str(c_meta.get("canonical_name") or cid)
             aliases = list(c_meta.get("aliases") or [])
             d_label = self._pick_display_label(canon, str(c_meta.get("display_label") or ""), aliases)
-            first_loc = next((l for l in locs if (not clean_file or l.startswith(f"{clean_file}::"))), locs[0] if locs else "")
+            first_loc = next(
+                (l for l in locs if (not file_prefixes or any(l.startswith(p) for p in file_prefixes))),
+                locs[0] if locs else "",
+            )
             loc_parts = first_loc.split("::") if first_loc else []
             src_file = loc_parts[0] if len(loc_parts) >= 1 else ""
             sec_name = loc_parts[2] if len(loc_parts) >= 3 else (loc_parts[1] if len(loc_parts) == 2 else "")
@@ -1311,6 +1535,7 @@ class Neo4jManager(IGraphStore):
                     "canonical_name": canon,
                     "description": str(c_meta.get("description") or ""),
                     "source_file": src_file,
+                    "source_label": self.format_source_label(src_file) if src_file else "",
                     "section": sec_name,
                     "retrievability": int(round(r_float * 100)),
                     "stability": float(card.get("stability", 3.173) or 3.173),
@@ -1758,11 +1983,14 @@ class Neo4jManager(IGraphStore):
         misc_store = self._misconceptions_store()
         loc_filter = params.get("loc")
         prefix = params.get("prefix")
+        prefixes = params.get("prefixes")
 
         def matches(c_dict: Dict[str, Any]) -> bool:
             locs = c_dict.get("source_locators") or []
             if loc_filter:
                 return loc_filter in locs
+            if prefixes:
+                return any(str(l).startswith(p) for l in locs for p in prefixes)
             if prefix:
                 return any(str(l).startswith(prefix) for l in locs)
             return True
@@ -1939,6 +2167,20 @@ class Neo4jManager(IGraphStore):
             label="get_global_visual_graph",
         )
 
+    def get_course_visual_graph(self, user_id: str, doc_ids: List[str]) -> Dict[str, List[Dict[str, Any]]]:
+        """Fetch unified concepts and relations spanning all files inside a Course Workspace."""
+        clean_docs = [str(d).strip() for d in (doc_ids or []) if str(d).strip()]
+        if not clean_docs:
+            return {"nodes": [], "edges": []}
+        prefixes = [f"{d}::" for d in clean_docs]
+        return self._fetch_visual_graph(
+            user_id=user_id,
+            c_where="any(p IN $prefixes WHERE any(loc IN c.source_locators WHERE loc STARTS WITH p))",
+            other_where="any(p IN $prefixes WHERE any(loc IN other.source_locators WHERE loc STARTS WITH p))",
+            params={"prefixes": prefixes},
+            label="get_course_visual_graph",
+        )
+
     def get_chapter_visual_graph(self, user_id: str, file_name: str, chapter_name: str) -> Dict[str, List[Dict[str, Any]]]:
         """Fetch all concepts belonging to a specific chapter within a file."""
         return self._fetch_visual_graph(
@@ -1949,17 +2191,49 @@ class Neo4jManager(IGraphStore):
             label="get_chapter_visual_graph",
         )
 
-    def get_recent_history(self, user_id: str, limit: int = 5) -> List[Dict]:
-        """Fetches the N most recent chat summaries for context window."""
+    def get_recent_history(
+        self,
+        user_id: str,
+        limit: int = 5,
+        allowed_files: Optional[List[str]] = None,
+        global_only: bool = False,
+    ) -> List[Dict]:
+        """Fetches the N most recent chat summaries filtered by workspace/global scope."""
+        safe_limit = max(1, int(limit or 5))
         if not self._is_available():
-            return list(self._turns_store().get(user_id, []))[-limit:]
-        cypher = """
-        MATCH (u:User {id: $user_id})-[:HAS_TURN]->(t:ChatTurn)
-        RETURN t.id AS id, t.raw_query AS query, t.summary AS summary
-        ORDER BY t.timestamp DESC LIMIT $limit
-        """
+            raw = list(self._turns_store().get(user_id, []))
+            if global_only:
+                raw = [t for t in raw if not str(t.get("file") or "").strip()]
+            elif allowed_files is not None:
+                allowed_set = {str(f or "").strip() for f in allowed_files}
+                raw = [t for t in raw if str(t.get("file") or "").strip() in allowed_set]
+            return raw[-safe_limit:]
+
+        if global_only:
+            cypher = """
+            MATCH (u:User {id: $user_id})-[:HAS_TURN]->(t:ChatTurn)
+            WHERE coalesce(t.file, '') = ''
+            RETURN t.id AS id, t.raw_query AS query, t.summary AS summary
+            ORDER BY t.timestamp DESC LIMIT $limit
+            """
+            params = {"user_id": user_id, "limit": safe_limit}
+        elif allowed_files is not None:
+            cypher = """
+            MATCH (u:User {id: $user_id})-[:HAS_TURN]->(t:ChatTurn)
+            WHERE coalesce(t.file, '') IN $allowed_files
+            RETURN t.id AS id, t.raw_query AS query, t.summary AS summary
+            ORDER BY t.timestamp DESC LIMIT $limit
+            """
+            params = {"user_id": user_id, "allowed_files": list(allowed_files), "limit": safe_limit}
+        else:
+            cypher = """
+            MATCH (u:User {id: $user_id})-[:HAS_TURN]->(t:ChatTurn)
+            RETURN t.id AS id, t.raw_query AS query, t.summary AS summary
+            ORDER BY t.timestamp DESC LIMIT $limit
+            """
+            params = {"user_id": user_id, "limit": safe_limit}
         with self.driver.session() as session:
-            result = session.run(cypher, user_id=user_id, limit=limit)
+            result = session.run(cypher, **params)
             return [{"id": r["id"], "query": r["query"], "summary": r["summary"]} for r in result][::-1]
 
     def get_raw_chat_turns(self, turn_ids: List[str]) -> List[Dict]:
@@ -2034,6 +2308,45 @@ class Neo4jManager(IGraphStore):
             print(f"[!] Neo4j get_file_learning_progress Error: {e}")
             return {"total": 0, "learned": 0, "percent": 0}
 
+    def get_multi_file_learning_progress(self, user_id: str, doc_ids: List[str]) -> Dict[str, Any]:
+        """Calculate deduplicated concept mastery progress across all files in a Course Workspace."""
+        clean_docs = [str(d).strip() for d in (doc_ids or []) if str(d).strip()]
+        if not clean_docs:
+            return {"total": 0, "learned": 0, "percent": 0.0}
+        prefixes = [f"{d}::" for d in clean_docs]
+        if not self._is_available():
+            file_ids = {
+                cid
+                for cid, c in self._concepts_store().items()
+                if any(str(loc).startswith(p) for loc in (c.get("source_locators") or []) for p in prefixes)
+            }
+            total = len(file_ids)
+            learned = len(file_ids & self._learned_store().get(user_id, set()))
+            percent = (float(learned) / total * 100.0) if total > 0 else 0.0
+            return {"total": total, "learned": learned, "percent": percent}
+        query = """
+        MATCH (c:Concept)
+        WHERE any(p IN $prefixes WHERE any(loc IN c.source_locators WHERE loc STARTS WITH p))
+        WITH count(DISTINCT c) AS total
+        OPTIONAL MATCH (u:User {id: $user_id})-[h:HAS_LEARNED]->(c2:Concept)
+        WHERE any(p IN $prefixes WHERE any(loc IN c2.source_locators WHERE loc STARTS WITH p))
+        WITH total, count(DISTINCT c2) AS learned
+        RETURN total, learned,
+               CASE WHEN total > 0 THEN (toFloat(learned) / total) * 100 ELSE 0 END AS percent
+        """
+        try:
+            with self.driver.session() as session:
+                result = session.run(query, prefixes=prefixes, user_id=user_id).single()
+                if result:
+                    return {
+                        "total": result["total"],
+                        "learned": result["learned"],
+                        "percent": result["percent"],
+                    }
+        except Exception as e:
+            print(f"[!] Neo4j get_multi_file_learning_progress Error: {e}")
+        return {"total": 0, "learned": 0, "percent": 0.0}
+
     def save_chat_turn(self, user_id: str, turn_id: str, query: str, raw_answer: str, summary: str, concept_ids: list = None, target_file: str = "", target_section: str = ""):
         """Persists Episodic Memory in Neo4j (with offline store fallback)."""
         now_ms = int(time.time() * 1000)
@@ -2107,11 +2420,17 @@ class Neo4jManager(IGraphStore):
         target_file: str = "",
         target_section: str = "",
         limit: int = 50,
+        allowed_files: Optional[List[str]] = None,
     ) -> List[Dict[str, Any]]:
-        """Retrieve persisted cross-day chat & lecture turns scoped by document and optional section."""
+        """Retrieve persisted cross-day chat & lecture turns scoped by document/course and optional section."""
         safe_limit = max(1, min(int(limit or 50), 200))
         clean_file = str(target_file or "").strip()
         clean_sec = str(target_section or "").strip()
+        allowed_set = (
+            {str(f or "").strip() for f in allowed_files if str(f or "").strip()}
+            if allowed_files is not None
+            else None
+        )
 
         if not self._is_available():
             raw_turns = self._turns_store().get(user_id, [])
@@ -2119,8 +2438,14 @@ class Neo4jManager(IGraphStore):
             for t in raw_turns:
                 t_file = str(t.get("file") or "").strip()
                 t_sec = str(t.get("section") or "").strip()
-                if clean_file:
-                    if t_file != clean_file:
+                if allowed_set is not None and not clean_sec:
+                    if t_file not in allowed_set:
+                        continue
+                elif clean_file:
+                    if allowed_set is not None:
+                        if t_file not in allowed_set:
+                            continue
+                    elif t_file != clean_file:
                         continue
                     if clean_sec and t_sec not in {clean_sec, ""}:
                         continue
@@ -2138,7 +2463,25 @@ class Neo4jManager(IGraphStore):
                 })
             return matched[-safe_limit:]
 
-        if clean_file:
+        if allowed_set is not None and not clean_sec:
+            cypher = """
+            MATCH (u:User {id: $user_id})-[:HAS_TURN]->(t:ChatTurn)
+            WHERE coalesce(t.file, '') IN $allowed_files
+            RETURN t.id AS id,
+                   coalesce(t.raw_query, '') AS query,
+                   coalesce(t.raw_answer, '') AS answer,
+                   coalesce(t.summary, '') AS summary,
+                   coalesce(t.file, '') AS file,
+                   coalesce(t.section, '') AS section,
+                   t.timestamp AS timestamp
+            ORDER BY t.timestamp DESC LIMIT $limit
+            """
+            params = {
+                "user_id": user_id,
+                "allowed_files": sorted(allowed_set),
+                "limit": safe_limit,
+            }
+        elif clean_file:
             cypher = """
             MATCH (u:User {id: $user_id})-[:HAS_TURN]->(t:ChatTurn)
             WHERE coalesce(t.file, '') = $target_file
@@ -2198,22 +2541,29 @@ class Neo4jManager(IGraphStore):
         user_id: str = "guest_01",
         target_file: str = "",
         target_section: str = "",
+        allowed_files: Optional[List[str]] = None,
     ) -> List[str]:
-        """Delete ChatTurn records scoped by user/file/section while preserving HAS_LEARNED, FSRS, and LessonSession."""
+        """Delete ChatTurn records scoped by user/file/course/section while preserving HAS_LEARNED, FSRS, and LessonSession."""
         clean_uid = str(user_id or "guest_01").strip() or "guest_01"
         clean_file = str(target_file or "").strip()
         clean_sec = str(target_section or "").strip()
+        allowed_set = (
+            {str(f or "").strip() for f in allowed_files if str(f or "").strip()}
+            if allowed_files is not None
+            else None
+        )
 
         deleted_ids: List[str] = []
         retained_turns: List[Dict[str, Any]] = []
         for t in self._turns_store().get(clean_uid, []):
             t_file = str(t.get("file") or "").strip()
             t_sec = str(t.get("section") or "").strip()
-            matches = (
-                (t_file == clean_file and (not clean_sec or t_sec == clean_sec or t_sec == ""))
-                if clean_file
-                else (t_file == "")
-            )
+            if allowed_set is not None and not clean_sec:
+                matches = t_file in allowed_set
+            elif clean_file:
+                matches = t_file == clean_file and (not clean_sec or t_sec == clean_sec or t_sec == "")
+            else:
+                matches = t_file == ""
             if matches:
                 tid = str(t.get("id") or "").strip()
                 if tid:
@@ -2229,7 +2579,16 @@ class Neo4jManager(IGraphStore):
         if self._is_available():
             try:
                 with self.driver.session() as session:
-                    if clean_file:
+                    if allowed_set is not None and not clean_sec:
+                        fetch_q = """
+                        MATCH (u:User {id: $user_id})-[:HAS_TURN]->(t:ChatTurn)
+                        WHERE coalesce(t.file, '') IN $allowed_files
+                        WITH t, t.id AS tid
+                        DETACH DELETE t
+                        RETURN tid
+                        """
+                        res = session.run(fetch_q, user_id=clean_uid, allowed_files=sorted(allowed_set))
+                    elif clean_file:
                         fetch_q = """
                         MATCH (u:User {id: $user_id})-[:HAS_TURN]->(t:ChatTurn)
                         WHERE coalesce(t.file, '') = $target_file

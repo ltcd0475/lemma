@@ -35,8 +35,10 @@ from runtime.protocols import (
     clean_think_tags,
     coerce_text_content,
     critic_report_to_event,
+    has_cross_course_intent,
     has_cross_doc_intent,
     has_whole_doc_intent,
+    has_workspace_wide_intent,
     normalize_board_action,
     parse_json_object,
     visual_action_to_board_action,
@@ -545,49 +547,143 @@ class MultiAgentRuntime:
         lookup_ctx = ""
         resolved_sources = [target_file] if target_file else []
 
+        def _fmt_src(src_id: str) -> str:
+            if src_id and self.graph_db is not None and hasattr(self.graph_db, "format_source_label"):
+                try:
+                    lbl = str(self.graph_db.format_source_label(src_id) or "").strip()
+                    if lbl:
+                        return lbl
+                except Exception:
+                    pass
+            return src_id
+
+        course_doc_ids = [target_file] if target_file else []
+        if target_file and self.graph_db is not None and hasattr(self.graph_db, "find_course_by_doc"):
+            try:
+                parent_course = self.graph_db.find_course_by_doc(target_file)
+                if isinstance(parent_course, dict) and parent_course.get("course_id") and hasattr(self.graph_db, "get_course_doc_ids"):
+                    c_docs = list(self.graph_db.get_course_doc_ids(str(parent_course["course_id"])) or [])
+                    if c_docs:
+                        course_doc_ids = c_docs
+            except Exception:
+                pass
+
         probe_fn = getattr(self.vector_db, "probe_candidate_sections", None)
         if callable(probe_fn):
             try:
-                if has_cross_doc_intent(query):
-                    lib_hits = probe_fn(query=query, target_file="", limit=3)
+                if has_cross_doc_intent(query) or has_cross_course_intent(query):
+                    lib_hits = probe_fn(query=query, target_file="", limit=4)
                     if isinstance(lib_hits, list):
                         snippets = []
                         lib_srcs: List[str] = []
-                        for lh in lib_hits[:2]:
+                        lib_labels: List[str] = []
+                        for lh in lib_hits[:3]:
                             if not isinstance(lh, dict):
                                 continue
                             lsrc = str(lh.get("source") or "").strip()
                             lsec = str(lh.get("section") or "").strip()
                             ltxt = str(lh.get("page_content") or "").strip()[:900]
+                            disp = _fmt_src(lsrc)
                             if ltxt:
-                                snippets.append(f"[{lsrc} · {lsec}]\n{ltxt}")
+                                snippets.append(f"[{disp} · {lsec}]\n{ltxt}")
                             if lsrc and lsrc not in lib_srcs:
                                 lib_srcs.append(lsrc)
+                            if disp and disp not in lib_labels:
+                                lib_labels.append(disp)
                         if snippets:
                             lookup_ctx = "\n\n---\n\n".join(snippets)
                             scope_tier = "library"
-                            scope_label = f"Nháp phụ · Đa tài liệu: {', '.join(lib_srcs[:2])}" if lib_srcs else "Nháp phụ · Đa tài liệu"
+                            scope_label = f"Nháp phụ · Đa môn: {', '.join(lib_labels[:2])}" if lib_labels else "Nháp phụ · Đa môn"
                             if lib_srcs:
                                 resolved_sources = lib_srcs
                 else:
-                    doc_hits = probe_fn(query=query, target_file=target_file, limit=3)
-                    if isinstance(doc_hits, list):
-                        threshold = 0.45 if has_whole_doc_intent(query) else 0.72
-                        foreign_hits = [
-                            dh for dh in doc_hits
-                            if isinstance(dh, dict)
-                            and str(dh.get("section") or "").strip()
-                            and str(dh.get("section") or "").strip() != target_section
-                            and float(dh.get("score", 0.0) or 0.0) >= threshold
-                        ][:2]
-                        if foreign_hits:
-                            lookup_ctx = "\n\n---\n\n".join(
-                                f"[{fh.get('section')}]\n{str(fh.get('page_content') or '')[:900]}"
-                                for fh in foreign_hits
-                                if fh.get("page_content")
+                    course_hits: List[Dict[str, Any]] = []
+                    for cid_doc in (course_doc_ids or [target_file]):
+                        doc_hits = probe_fn(query=query, target_file=cid_doc, limit=3)
+                        if isinstance(doc_hits, list):
+                            for dh in doc_hits:
+                                if isinstance(dh, dict):
+                                    hit_copy = dict(dh)
+                                    hit_copy.setdefault("source", cid_doc)
+                                    if not str(hit_copy.get("source") or "").strip():
+                                        hit_copy["source"] = cid_doc
+                                    course_hits.append(hit_copy)
+                    course_hits.sort(key=lambda h: float(h.get("score", 0.0) or 0.0), reverse=True)
+                    threshold = 0.45 if (has_whole_doc_intent(query) or has_workspace_wide_intent(query)) else 0.68
+                    foreign_hits = [
+                        dh for dh in course_hits
+                        if (
+                            str(dh.get("source") or "").strip() != target_file
+                            or (
+                                str(dh.get("section") or "").strip()
+                                and str(dh.get("section") or "").strip() != target_section
                             )
+                        )
+                        and float(dh.get("score", 0.0) or 0.0) >= threshold
+                    ][:2]
+                    if foreign_hits:
+                        lbls: List[str] = []
+                        ext_srcs: List[str] = []
+                        snips: List[str] = []
+                        for fh in foreign_hits:
+                            fsrc = str(fh.get("source") or target_file).strip()
+                            fsec = str(fh.get("section") or "").strip()
+                            disp = _fmt_src(fsrc)
+                            if fh.get("page_content"):
+                                hdr = f"{disp} · {fsec}" if fsec and disp != fsrc else (f"{fsec}" if fsec else disp)
+                                snips.append(f"[{hdr}]\n{str(fh.get('page_content') or '')[:900]}")
+                            if fsec and fsec not in lbls:
+                                lbls.append(fsec)
+                            elif disp and disp not in lbls:
+                                lbls.append(disp)
+                            if fsrc and fsrc not in ext_srcs:
+                                ext_srcs.append(fsrc)
+                        if snips:
+                            lookup_ctx = "\n\n---\n\n".join(snips)
                             scope_tier = "document"
-                            scope_label = f"Nháp phụ · Mở rộng: {foreign_hits[0].get('section')}"
+                            scope_label = f"Nháp phụ · Trong môn: {', '.join(lbls[:2])}" if lbls else "Nháp phụ · Trong môn"
+                            for s in ext_srcs:
+                                if s not in resolved_sources:
+                                    resolved_sources.append(s)
+                    else:
+                        max_course_score = max(
+                            (float(dh.get("score", 0.0) or 0.0) for dh in course_hits),
+                            default=0.0,
+                        )
+                        if max_course_score < 0.45:
+                            lib_hits = probe_fn(query=query, target_file="", limit=4)
+                            if isinstance(lib_hits, list):
+                                course_doc_set = set(course_doc_ids)
+                                ext_hits = [
+                                    lh for lh in lib_hits
+                                    if isinstance(lh, dict)
+                                    and str(lh.get("source") or "").strip() not in course_doc_set
+                                    and float(lh.get("score", 0.0) or 0.0) >= 0.58
+                                ][:2]
+                                if ext_hits:
+                                    snips = []
+                                    ext_srcs = []
+                                    ext_labels = []
+                                    for lh in ext_hits:
+                                        lsrc = str(lh.get("source") or "").strip()
+                                        lsec = str(lh.get("section") or "").strip()
+                                        disp = _fmt_src(lsrc)
+                                        if lh.get("page_content"):
+                                            snips.append(f"[{disp} · {lsec}]\n{str(lh.get('page_content') or '')[:900]}")
+                                        if lsrc and lsrc not in ext_srcs:
+                                            ext_srcs.append(lsrc)
+                                        if disp and disp not in ext_labels:
+                                            ext_labels.append(disp)
+                                    if snips:
+                                        lookup_ctx = "\n\n---\n\n".join(snips)
+                                        scope_tier = "library"
+                                        scope_label = (
+                                            f"Nháp phụ · Liên môn: {', '.join(ext_labels[:2])}"
+                                            if ext_labels
+                                            else "Nháp phụ · Liên môn"
+                                        )
+                                        if ext_srcs:
+                                            resolved_sources = ext_srcs
             except Exception:
                 pass
 

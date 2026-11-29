@@ -28,6 +28,7 @@ class FsrsReviewPayload(BaseModel):
     concept_id: str = Field(..., description="Concept identifier to review")
     rating: int = Field(..., ge=1, le=4, description="FSRS rating: 1=Again, 2=Hard, 3=Good, 4=Easy")
     target_file: Optional[str] = Field(default="", description="Optional document scope for remaining due count")
+    course_id: Optional[str] = Field(default="", description="Optional course workspace ID for remaining due count")
 
 
 @router.get("/users")
@@ -118,6 +119,7 @@ def reset_user(
 def get_due_fsrs_cards(
     user_id: str = "guest_01",
     target_file: str = "",
+    course_id: str = "",
     limit: int = 30,
     facade: LearningApplication = Depends(get_learning_app),
 ) -> Dict[str, Any]:
@@ -126,6 +128,7 @@ def get_due_fsrs_cards(
         cards = facade.get_due_reviews(
             user_id=user_id.strip() or "guest_01",
             file_name=target_file.strip(),
+            course_id=course_id.strip(),
             limit=max(1, min(int(limit or 30), 200)),
         )
         return {"due_count": len(cards), "cards": cards}
@@ -147,6 +150,7 @@ def submit_fsrs_review(
             concept_id=payload.concept_id.strip(),
             rating=payload.rating,
             file_name=(payload.target_file or "").strip(),
+            course_id=(payload.course_id or "").strip(),
         )
         return {"status": "success", **result}
     except (ValueError, ValidationError) as val_err:

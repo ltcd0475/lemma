@@ -1,5 +1,6 @@
-import React, { useState, useEffect, useRef, useCallback } from "react";
+import React, { useState, useEffect, useRef, useCallback, useMemo } from "react";
 import { AppHeader } from "./components/layout/AppHeader";
+import { CourseUploadModal } from "./components/canvas/CourseUploadModal";
 import { MainCanvas, type OmniBoardTab } from "./components/canvas/MainCanvas";
 import type { ReaderJumpTarget } from "./components/canvas/StudentReferenceReader";
 import { TutorCompanion } from "./components/tutor/TutorCompanion";
@@ -7,9 +8,14 @@ import {
   clearActiveSession,
   clearChatHistory,
   DEFAULT_USER_ID,
+  deleteCourse,
+  deleteDocument,
   deleteUserProfile,
   fetchActiveSession,
   fetchChatHistory,
+  fetchCourseDetails,
+  fetchCourseGraph,
+  fetchCourses,
   fetchDocumentBriefing,
   fetchDocumentDetails,
   fetchDocumentGraph,
@@ -28,6 +34,7 @@ import {
   sendChatMessage,
   setUserLanguage,
   submitFsrsReview,
+  updateCourse,
   upsertUserProfile,
 } from "./services/api";
 import { detectSpeechLang, useI18n, type AppLanguage } from "./i18n";
@@ -48,6 +55,8 @@ import type {
   BoardStateData,
   ChatHistoryTurnItem,
   ChatMessage,
+  CourseNavigateTarget,
+  CourseWorkspaceItem,
   CurriculumStepItem,
   DepthMode,
   DocumentDetails,
@@ -59,6 +68,7 @@ import type {
   InteractiveSimulationData,
   KnowledgeGraphData,
   LessonSummaryCardData,
+  MatchedCourseRef,
   PrerequisiteCheckPayload,
   QuizQuestionItem,
   SectionDetail,
@@ -150,7 +160,7 @@ function buildClientUserMessage(
   query: string,
   mode: "AUTO_QA" | "GLOBAL_QA" | "LOCAL_QA" | "LEARNING",
   sectionScope: string,
-  frameTier: "course" | "section"
+  frameTier: "global" | "course" | "section"
 ): ChatMessage {
   return {
     id: `usr_${Date.now()}`,
@@ -199,7 +209,11 @@ function mapHistoryTurnsToMessages(
     const baseId = turn.id || `${idx}_${turn.timestamp || 0}`;
     const timeLabel = formatPersistedTimestamp(turn.timestamp, lang);
     const secScope = (turn.section || "").trim();
-    const frameTier = secScope ? ("section" as const) : turn.file ? ("course" as const) : undefined;
+    const frameTier = secScope
+      ? ("section" as const)
+      : turn.file
+        ? ("course" as const)
+        : ("global" as const);
     if (turn.is_lecture) {
       if (turn.answer.trim()) {
         out.push({
@@ -270,8 +284,15 @@ export const App: React.FC = () => {
   const [quizSubMode, setQuizSubMode] = useState<"quiz" | "fsrs">("quiz");
 
   const [health, setHealth] = useState<HealthStatus | null>(null);
+  const [courses, setCourses] = useState<CourseWorkspaceItem[]>([]);
+  const [selectedCourseId, setSelectedCourseId] = useState<string>("");
   const [documents, setDocuments] = useState<DocumentSummary[]>([]);
   const [selectedDocument, setSelectedDocument] = useState<string>("");
+  const [uploadModalState, setUploadModalState] = useState<{
+    isOpen: boolean;
+    mode: "create_course" | "add_to_course";
+    courseId: string;
+  }>({ isOpen: false, mode: "create_course", courseId: "" });
   const [documentDetails, setDocumentDetails] = useState<DocumentDetails | null>(null);
   const [sections, setSections] = useState<SectionDetail[]>([]);
   const [selectedSection, setSelectedSection] = useState<string>("");
@@ -331,10 +352,22 @@ export const App: React.FC = () => {
   const boardStateRef = useRef<BoardStateData>(boardState);
   const sectionBoardsRef = useRef<Record<string, BoardStateData>>({});
   const loadedDocHistoryKeyRef = useRef<string>("");
-  const activeChatStreamTargetRef = useRef<{ section: string; tier: "course" | "section" }>({
+  const selectedCourseIdRef = useRef<string>(selectedCourseId);
+  const activeCourse = useMemo(
+    () => courses.find((c) => c.course_id === selectedCourseId) || null,
+    [courses, selectedCourseId]
+  );
+  const activeCourseRef = useRef<CourseWorkspaceItem | null>(activeCourse);
+  const activeChatStreamTargetRef = useRef<{ section: string; tier: "global" | "course" | "section" }>({
     section: "",
     tier: "section",
   });
+  useEffect(() => {
+    selectedCourseIdRef.current = selectedCourseId;
+  }, [selectedCourseId]);
+  useEffect(() => {
+    activeCourseRef.current = activeCourse;
+  }, [activeCourse]);
   const activeOmniTabRef = useRef<OmniBoardTab>(activeOmniTab);
   const streamingBoardNarrationRef = useRef<{ itemId: string; allowAppend: boolean } | null>(null);
   const isTtsEnabledRef = useRef(false);
@@ -529,13 +562,30 @@ export const App: React.FC = () => {
     }
   }, []);
 
-  const loadDueFsrs = useCallback(async (uid: string, fileName: string) => {
+  const loadDueFsrs = useCallback(
+    async (uid: string, fileName: string, courseIdOverride?: string) => {
+      const cid = courseIdOverride !== undefined ? courseIdOverride : selectedCourseIdRef.current;
+      try {
+        const res = await fetchDueFsrsCards(uid, cid ? "" : fileName, 30, cid);
+        if (activeUserRef.current !== uid) return;
+        setDueFsrsCards(res.cards || []);
+      } catch {
+        setDueFsrsCards([]);
+      }
+    },
+    []
+  );
+
+  const loadCourses = useCallback(async (uidOverride?: string): Promise<CourseWorkspaceItem[]> => {
+    const uid = uidOverride || activeUserRef.current;
     try {
-      const res = await fetchDueFsrsCards(uid, fileName, 30);
-      if (activeUserRef.current !== uid) return;
-      setDueFsrsCards(res.cards || []);
-    } catch {
-      setDueFsrsCards([]);
+      const list = await fetchCourses(uid);
+      if (activeUserRef.current !== uid) return list;
+      setCourses(list);
+      return list;
+    } catch (err) {
+      console.warn("Could not load courses:", err);
+      return [];
     }
   }, []);
 
@@ -561,18 +611,29 @@ export const App: React.FC = () => {
 
   const loadDocuments = useCallback(async () => {
     try {
-      const docs = await fetchDocuments();
+      const [docs, courseList] = await Promise.all([
+        fetchDocuments(),
+        fetchCourses(activeUserRef.current).catch(() => [] as CourseWorkspaceItem[]),
+      ]);
       setDocuments(docs);
-      setSelectedDocument((prev) => {
-        if (docs.length > 0 && (!prev || !docs.some((d) => d.file_name === prev))) {
-          return docs[0].file_name;
+      setCourses(courseList);
+
+      const curCid = selectedCourseIdRef.current;
+      if (curCid) {
+        const curCourse = courseList.find((c) => c.course_id === curCid);
+        if (!curCourse) {
+          selectedCourseIdRef.current = "";
+          setSelectedCourseId("");
+          setSelectedDocument("");
+          setDocumentDetails(null);
+          setSections([]);
+          setGraphData(null);
+        } else {
+          setSelectedDocument((prev) => {
+            if (prev && curCourse.documents.some((d) => d.doc_id === prev)) return prev;
+            return curCourse.documents[0]?.doc_id || "";
+          });
         }
-        return docs.length === 0 ? "" : prev;
-      });
-      if (docs.length === 0) {
-        setDocumentDetails(null);
-        setSections([]);
-        setGraphData(null);
       }
     } catch (err) {
       console.warn("Could not load documents:", err);
@@ -711,12 +772,18 @@ export const App: React.FC = () => {
   }, [isLessonStreaming]);
 
   const loadActiveSession = useCallback(
-    async (fileName: string, sectionName: string, userIdOverride?: string) => {
+    async (
+      fileName: string,
+      sectionName: string,
+      userIdOverride?: string,
+      courseIdOverride?: string
+    ) => {
       if (isStreamingRef.current) return;
       const reqSeq = ++historyReqSeqRef.current;
       const uid = userIdOverride || activeUserRef.current;
+      const cid = courseIdOverride !== undefined ? courseIdOverride : selectedCourseIdRef.current;
 
-      if (!fileName) {
+      if (!cid && !fileName) {
         loadedDocHistoryKeyRef.current = "";
         setActiveSession(null);
         try {
@@ -724,7 +791,8 @@ export const App: React.FC = () => {
             userId: uid,
             targetFile: "",
             targetSection: "",
-            limit: 30,
+            courseId: "",
+            limit: 40,
           });
           if (reqSeq !== historyReqSeqRef.current || isStreamingRef.current || activeUserRef.current !== uid) return;
           setMessages(mapHistoryTurnsToMessages(globalTurns, langRef.current));
@@ -735,7 +803,8 @@ export const App: React.FC = () => {
       }
 
       try {
-        const docKey = `${uid}::${fileName}`;
+        const scopeKey = cid || fileName;
+        const docKey = `${uid}::${scopeKey}`;
         const shouldReloadDocStream = loadedDocHistoryKeyRef.current !== docKey;
         const [turns, sess] = await Promise.all([
           shouldReloadDocStream
@@ -743,10 +812,11 @@ export const App: React.FC = () => {
                 userId: uid,
                 targetFile: fileName,
                 targetSection: "",
+                courseId: cid,
                 limit: 150,
               }).catch(() => [])
             : Promise.resolve(null),
-          sectionName
+          sectionName && fileName
             ? fetchActiveSession(fileName, sectionName, uid).catch(() => null)
             : Promise.resolve(null),
         ]);
@@ -811,19 +881,31 @@ export const App: React.FC = () => {
   );
 
   const refreshSectionsAndGraphSilent = useCallback(async (fileName: string, userIdOverride?: string) => {
-    if (!fileName) return;
+    const cid = selectedCourseIdRef.current;
+    if (!fileName && !cid) return;
     const uid = userIdOverride || activeUserRef.current;
     try {
-      const [details, secs, graph] = await Promise.all([
-        fetchDocumentDetails(fileName, uid),
-        fetchDocumentSections(fileName, "", uid),
-        fetchDocumentGraph(fileName, undefined, uid),
+      const [details, secs, graph, courseDetails] = await Promise.all([
+        fileName ? fetchDocumentDetails(fileName, uid) : Promise.resolve(null),
+        fileName ? fetchDocumentSections(fileName, "", uid) : Promise.resolve([]),
+        cid
+          ? fetchCourseGraph(cid, uid)
+          : fetchDocumentGraph(fileName, undefined, uid),
+        cid ? fetchCourseDetails(cid, uid).catch(() => null) : Promise.resolve(null),
       ]);
-      if (activeContextRef.current.file !== fileName || activeUserRef.current !== uid) return;
+      if (activeUserRef.current !== uid) return;
+      if (fileName && activeContextRef.current.file && activeContextRef.current.file !== fileName) return;
       setDocumentDetails(details);
       setSections(secs);
       setGraphData(graph);
-      void loadDueFsrs(uid, fileName);
+      if (courseDetails) {
+        setCourses((prev) =>
+          prev.some((c) => c.course_id === courseDetails.course_id)
+            ? prev.map((c) => (c.course_id === courseDetails.course_id ? courseDetails : c))
+            : [courseDetails, ...prev]
+        );
+      }
+      void loadDueFsrs(uid, fileName, cid);
       void loadUsers();
     } catch (err) {
       console.warn("Silent background refresh warning:", err);
@@ -831,66 +913,238 @@ export const App: React.FC = () => {
   }, [loadDueFsrs, loadUsers]);
 
   const refreshDocumentWorkspace = useCallback(async (fileName: string, userIdOverride?: string) => {
-    if (!fileName) return;
+    const cid = selectedCourseIdRef.current;
+    if (!fileName && !cid) return;
     const uid = userIdOverride || activeUserRef.current;
     try {
-      const [details, secs, graph, ingStatus] = await Promise.all([
-        fetchDocumentDetails(fileName, uid),
-        fetchDocumentSections(fileName, "", uid),
-        fetchDocumentGraph(fileName, undefined, uid),
-        fetchIngestionStatus(fileName).catch(() => null),
+      const [details, secs, graph, ingStatus, courseDetails] = await Promise.all([
+        fileName ? fetchDocumentDetails(fileName, uid) : Promise.resolve(null),
+        fileName ? fetchDocumentSections(fileName, "", uid) : Promise.resolve([]),
+        cid
+          ? fetchCourseGraph(cid, uid)
+          : fetchDocumentGraph(fileName, undefined, uid),
+        fileName ? fetchIngestionStatus(fileName).catch(() => null) : Promise.resolve(null),
+        cid ? fetchCourseDetails(cid, uid).catch(() => null) : Promise.resolve(null),
       ]);
       if (activeUserRef.current !== uid) return;
       setDocumentDetails(details);
       setSections(secs);
       setGraphData(graph);
       setIngestionStatus(ingStatus);
-      void loadDueFsrs(uid, fileName);
+      if (courseDetails) {
+        setCourses((prev) =>
+          prev.some((c) => c.course_id === courseDetails.course_id)
+            ? prev.map((c) => (c.course_id === courseDetails.course_id ? courseDetails : c))
+            : [courseDetails, ...prev]
+        );
+      }
+      void loadDueFsrs(uid, fileName, cid);
       void loadUsers();
 
-      const firstChapter = Object.keys(details.table_of_contents || {})[0];
-      const defaultSec =
-        (firstChapter && details.table_of_contents[firstChapter]?.[0]) ||
-        secs[0]?.section ||
-        "";
-      setSelectedSection((prev) =>
-        prev && (secs.some((s) => s.section === prev) || Object.values(details.table_of_contents || {}).flat().includes(prev))
-          ? prev
-          : defaultSec
-      );
-      if (!defaultSec) {
-        void loadActiveSession(fileName, "", uid);
+      if (details) {
+        const firstChapter = Object.keys(details.table_of_contents || {})[0];
+        const defaultSec =
+          (firstChapter && details.table_of_contents[firstChapter]?.[0]) ||
+          secs[0]?.section ||
+          "";
+        setSelectedSection((prev) =>
+          prev && (secs.some((s) => s.section === prev) || Object.values(details.table_of_contents || {}).flat().includes(prev))
+            ? prev
+            : defaultSec
+        );
+        if (!defaultSec) {
+          void loadActiveSession(fileName, "", uid, cid);
+        }
+      } else {
+        setSelectedSection("");
+        void loadActiveSession("", "", uid, cid);
       }
     } catch (err) {
       console.warn("Could not load document workspace:", err);
     }
   }, [loadActiveSession, loadDueFsrs, loadUsers]);
 
+  const handleSelectCourse = useCallback(
+    async (courseId: string, preferredDocId?: string) => {
+      const uid = activeUserRef.current;
+      loadedDocHistoryKeyRef.current = "";
+      setQuizQuestions([]);
+      setGradingResult(null);
+      setBriefing(null);
+      setPrerequisiteCheck(null);
+      setActiveSession(null);
+      setSimulation(null);
+      setSelectedSocraticBox(null);
+      setTimeTravelSnapshot(null);
+      setIsLessonStreaming(false);
+      setIsReaderOpen(false);
+      setIsTutorCollapsed(false);
+      setReaderJumpRequest(null);
+      setLatestTeacherLoc(null);
+      setIngestionStatus(null);
+      setActiveSubsectionIdx(0);
+      setCompletedSubKeys([]);
+      setActiveBoardItemId("");
+      streamingBoardNarrationRef.current = null;
+      syncBoardState(createInitialBoardState(langRef.current === "en" ? "Sheet 1" : "Tờ nháp 1"));
+      syncOmniTab("scratchpad");
+
+      if (!courseId) {
+        selectedCourseIdRef.current = "";
+        setSelectedCourseId("");
+        setSelectedDocument("");
+        setSelectedSection("");
+        setCourseViewMode("course");
+        activeContextRef.current = { file: "", section: "" };
+        setDocumentDetails(null);
+        setSections([]);
+        setGraphData(null);
+        setMessages([]);
+        await Promise.all([
+          loadCourses(uid),
+          loadDueFsrs(uid, "", ""),
+          loadActiveSession("", "", uid, ""),
+        ]);
+        return;
+      }
+
+      selectedCourseIdRef.current = courseId;
+      setSelectedCourseId(courseId);
+      setSelectedSection("");
+      setCourseViewMode("course");
+      setMessages([]);
+
+      let targetCourse = courses.find((c) => c.course_id === courseId) || null;
+      if (!targetCourse) {
+        try {
+          targetCourse = await fetchCourseDetails(courseId, uid);
+          setCourses((prev) =>
+            prev.some((c) => c.course_id === targetCourse!.course_id)
+              ? prev
+              : [targetCourse!, ...prev]
+          );
+        } catch {
+          targetCourse = null;
+        }
+      }
+      const nextDocId =
+        (preferredDocId &&
+        targetCourse?.documents.some((d) => d.doc_id === preferredDocId)
+          ? preferredDocId
+          : "") ||
+        targetCourse?.documents[0]?.doc_id ||
+        "";
+      setSelectedDocument(nextDocId);
+      activeContextRef.current = { file: nextDocId, section: "" };
+      await Promise.all([
+        refreshDocumentWorkspace(nextDocId, uid),
+        loadActiveSession(nextDocId, "", uid, courseId),
+      ]);
+    },
+    [courses, loadActiveSession, loadCourses, loadDueFsrs, refreshDocumentWorkspace, syncBoardState, syncOmniTab]
+  );
+
+  const handleSelectCourseRef = useRef(handleSelectCourse);
+  const loadCoursesRef = useRef(loadCourses);
+  useEffect(() => {
+    handleSelectCourseRef.current = handleSelectCourse;
+    loadCoursesRef.current = loadCourses;
+  }, [handleSelectCourse, loadCourses]);
+
+  const handleSelectCourseDoc = useCallback(
+    (docId: string) => {
+      if (!docId || docId === selectedDocument) return;
+      const uid = activeUserRef.current;
+      const cid = selectedCourseIdRef.current;
+      setSelectedDocument(docId);
+      setSelectedSection("");
+      activeContextRef.current = { file: docId, section: "" };
+      setIngestionStatus(null);
+      setActiveSubsectionIdx(0);
+      setReaderJumpRequest(null);
+      void refreshDocumentWorkspace(docId, uid);
+      void loadDueFsrs(uid, docId, cid);
+    },
+    [loadDueFsrs, refreshDocumentWorkspace, selectedDocument]
+  );
+
+  const handleOpenUploadModal = useCallback(
+    (mode: "create_course" | "add_to_course", courseId: string = "") => {
+      setUploadModalState({ isOpen: true, mode, courseId });
+    },
+    []
+  );
+
+  const handleRenameCourse = useCallback(async (courseId: string, newTitle: string) => {
+    const uid = activeUserRef.current;
+    const updated = await updateCourse(courseId, { title: newTitle }, uid);
+    setCourses((prev) =>
+      prev.map((c) => (c.course_id === courseId ? updated : c))
+    );
+  }, []);
+
+  const handleDeleteCourse = useCallback(async (courseId: string) => {
+    await deleteCourse(courseId);
+    const uid = activeUserRef.current;
+    if (selectedCourseIdRef.current === courseId) {
+      await handleSelectCourse("");
+    } else {
+      await loadDocuments();
+    }
+    void loadDueFsrs(uid, selectedDocument, selectedCourseIdRef.current);
+  }, [handleSelectCourse, loadDocuments, loadDueFsrs, selectedDocument]);
+
+  const handleRemoveCourseDoc = useCallback(async (docId: string) => {
+    const cid = selectedCourseIdRef.current;
+    const uid = activeUserRef.current;
+    await deleteDocument(docId);
+    await loadDocuments();
+    if (cid) {
+      const updated = await fetchCourseDetails(cid, uid).catch(() => null);
+      const nextDocId = updated?.documents[0]?.doc_id || "";
+      if (selectedDocument === docId) {
+        setSelectedDocument(nextDocId);
+        activeContextRef.current = { file: nextDocId, section: "" };
+        if (nextDocId) {
+          void refreshDocumentWorkspace(nextDocId, uid);
+        } else {
+          setDocumentDetails(null);
+          setSections([]);
+          setSelectedSection("");
+          setGraphData({ file_name: "", nodes: [], edges: [] });
+        }
+      }
+    }
+  }, [loadDocuments, refreshDocumentWorkspace, selectedDocument]);
+
   useEffect(() => {
     const timer = setTimeout(() => {
+      const uid = activeUserRef.current;
       void loadHealth();
       void loadDocuments();
       void loadUsers();
-      void loadDueFsrs(activeUserRef.current, activeContextRef.current.file);
+      void loadDueFsrs(uid, "", "");
+      void loadActiveSession("", "", uid, "");
     }, 0);
     return () => clearTimeout(timer);
-  }, [loadHealth, loadDocuments, loadUsers, loadDueFsrs]);
+  }, [loadHealth, loadDocuments, loadUsers, loadDueFsrs, loadActiveSession]);
 
   useEffect(() => {
-    if (!selectedDocument) return;
+    if (!selectedCourseId && !selectedDocument) return;
     const timer = setTimeout(() => {
       void refreshDocumentWorkspace(selectedDocument, activeUserId);
     }, 0);
     return () => clearTimeout(timer);
-  }, [selectedDocument, activeUserId, refreshDocumentWorkspace]);
+  }, [selectedCourseId, selectedDocument, activeUserId, refreshDocumentWorkspace]);
 
   useEffect(() => {
+    if (!selectedCourseId && !selectedDocument) return;
     if (selectedDocument && !selectedSection) return;
     const timer = setTimeout(() => {
-      void loadActiveSession(selectedDocument, selectedSection, activeUserId);
+      void loadActiveSession(selectedDocument, selectedSection, activeUserId, selectedCourseId);
     }, 0);
     return () => clearTimeout(timer);
-  }, [selectedDocument, selectedSection, activeUserId, loadActiveSession]);
+  }, [selectedCourseId, selectedDocument, selectedSection, activeUserId, loadActiveSession]);
 
   // WebSocket Subscription
   useEffect(() => {
@@ -954,10 +1208,19 @@ export const App: React.FC = () => {
         }
       } else if (msg.type === "INGESTION_PROGRESS") {
         const ingPayload = msg.payload as (IngestionStatusData & { section_status?: string }) | undefined;
-        if (ingPayload && ingPayload.file_name === activeContextRef.current.file) {
-          setIngestionStatus(ingPayload);
+        if (ingPayload) {
+          const belongsToActiveDoc = ingPayload.file_name === activeContextRef.current.file;
+          const belongsToActiveCourse = Boolean(
+            activeCourseRef.current?.documents?.some((d) => d.doc_id === ingPayload.file_name)
+          );
+          if (belongsToActiveDoc) {
+            setIngestionStatus(ingPayload);
+          }
           if (ingPayload.section_status === "ready" || ingPayload.status === "completed") {
-            void refreshSectionsAndGraphSilent(ingPayload.file_name);
+            void loadCoursesRef.current(activeUserRef.current);
+            if (belongsToActiveDoc || belongsToActiveCourse) {
+              void refreshSectionsAndGraphSilent(activeContextRef.current.file || ingPayload.file_name);
+            }
           }
         }
       } else if (msg.type === "PREREQUISITE_CHECK") {
@@ -965,7 +1228,7 @@ export const App: React.FC = () => {
         setIsThinking(false);
         setIsLessonStreaming(false);
       } else if (msg.type === "CHAT_RESPONSE") {
-        const meta = msg.payload?.metadata;
+        const meta = msg.payload?.metadata as Record<string, unknown> | undefined;
         if (meta?.session && typeof meta.session === "object") {
           setActiveSession(meta.session as ActiveLessonSession);
         }
@@ -981,12 +1244,21 @@ export const App: React.FC = () => {
           syncBoardState(nextBoard);
           syncOmniTab("scratchpad");
         }
-        if (meta?.visual_actions?.length && !meta?.board_actions?.length && !meta?.board_state) {
+        if (
+          Array.isArray(meta?.visual_actions) &&
+          meta.visual_actions.length > 0 &&
+          !(Array.isArray(meta?.board_actions) && meta.board_actions.length > 0) &&
+          !meta?.board_state
+        ) {
           foldVisualActionsOntoBoard(meta.visual_actions as VisualActionPayload[]);
           syncOmniTab("scratchpad");
         }
         const snap = captureSnapshot(boardStateRef.current, activeOmniTabRef.current);
         const isPopDigest = meta?.stack_event === "popped";
+        const navTarget =
+          meta?.navigate_to && typeof meta.navigate_to === "object"
+            ? (meta.navigate_to as CourseNavigateTarget)
+            : undefined;
         setMessages((prev) => [
           ...prev,
           {
@@ -995,7 +1267,7 @@ export const App: React.FC = () => {
             content: msg.payload?.content || "",
             timestamp: new Date().toLocaleTimeString(),
             metadata: {
-              ...meta,
+              ...(meta || {}),
               is_return_digest: isPopDigest || undefined,
               return_digest: isPopDigest ? String(meta?.return_digest || msg.payload?.content || "") : undefined,
               board_snapshot: snap,
@@ -1003,8 +1275,13 @@ export const App: React.FC = () => {
           },
         ]);
         setIsThinking(false);
-        if (meta?.verified_concepts?.length && activeContextRef.current.file) {
-          refreshDocumentWorkspace(activeContextRef.current.file);
+        if (Array.isArray(meta?.verified_concepts) && meta.verified_concepts.length && (activeContextRef.current.file || selectedCourseIdRef.current)) {
+          void refreshDocumentWorkspace(activeContextRef.current.file);
+        }
+        if (navTarget?.course_id) {
+          setTimeout(() => {
+            void handleSelectCourseRef.current(navTarget.course_id, navTarget.doc_id);
+          }, 220);
         }
       } else if (msg.type === "CHAT_STREAM_EVENT") {
         const payload = msg.payload || {};
@@ -1062,6 +1339,7 @@ export const App: React.FC = () => {
           setStreamStatusText("");
           if (
             activeChatStreamTargetRef.current.tier !== "course" &&
+            activeChatStreamTargetRef.current.tier !== "global" &&
             streamingBoardNarrationRef.current?.allowAppend
           ) {
             syncBoardState(
@@ -1180,25 +1458,41 @@ export const App: React.FC = () => {
           const matchedSections = Array.isArray(extra.matched_sections)
             ? (extra.matched_sections as string[])
             : undefined;
+          const sourceLabels =
+            extra.source_labels && typeof extra.source_labels === "object"
+              ? (extra.source_labels as Record<string, string>)
+              : undefined;
+          const matchedCourses = Array.isArray(extra.matched_courses)
+            ? (extra.matched_courses as MatchedCourseRef[])
+            : undefined;
+          const resolvedCourseMetaId =
+            typeof extra.course_id === "string" && extra.course_id ? extra.course_id : undefined;
+          const navTarget =
+            extra.navigate_to && typeof extra.navigate_to === "object"
+              ? (extra.navigate_to as CourseNavigateTarget)
+              : undefined;
           const frameTier =
+            extra.frame_tier === "global" ||
             extra.frame_tier === "course" ||
             extra.frame_tier === "section" ||
             extra.frame_tier === "side"
               ? extra.frame_tier
-              : scopeTier === "document" || scopeTier === "library"
-                ? "course"
-                : "section";
+              : !selectedCourseIdRef.current && !activeContextRef.current.file
+                ? "global"
+                : scopeTier === "document" || scopeTier === "library"
+                  ? "course"
+                  : "section";
           const delegatedFrom =
             typeof extra.delegated_from_section === "string" && extra.delegated_from_section
               ? extra.delegated_from_section
               : undefined;
           const resolvedSecScope =
-            frameTier === "course"
+            frameTier === "course" || frameTier === "global"
               ? ""
               : activeChatStreamTargetRef.current.section || activeContextRef.current.section;
           setMessages((prev) => {
             const updated = [...prev];
-            if (frameTier === "course") {
+            if (frameTier === "course" || frameTier === "global") {
               for (let k = updated.length - 1; k >= 0; k--) {
                 if (updated[k].role === "user") {
                   updated[k] = {
@@ -1206,7 +1500,7 @@ export const App: React.FC = () => {
                     metadata: {
                       ...updated[k].metadata,
                       section_scope: "",
-                      frame_tier: "course",
+                      frame_tier: frameTier,
                       ...(delegatedFrom ? { delegated_from_section: delegatedFrom } : {}),
                     },
                   };
@@ -1226,6 +1520,10 @@ export const App: React.FC = () => {
                   is_streaming: false,
                   is_chat_streaming: false,
                   sources: sourcesList,
+                  source_labels: sourceLabels,
+                  matched_courses: matchedCourses,
+                  course_id: resolvedCourseMetaId,
+                  navigate_to: navTarget || null,
                   scope_tier: scopeTier,
                   scope_label: scopeLabel,
                   matched_sections: matchedSections,
@@ -1251,6 +1549,10 @@ export const App: React.FC = () => {
                 timestamp: new Date().toLocaleTimeString(),
                 metadata: {
                   sources: sourcesList,
+                  source_labels: sourceLabels,
+                  matched_courses: matchedCourses,
+                  course_id: resolvedCourseMetaId,
+                  navigate_to: navTarget || null,
                   scope_tier: scopeTier,
                   scope_label: scopeLabel,
                   matched_sections: matchedSections,
@@ -1266,8 +1568,13 @@ export const App: React.FC = () => {
               },
             ]);
           });
-          if (verifiedList?.length && activeContextRef.current.file) {
+          if (verifiedList?.length && (activeContextRef.current.file || selectedCourseIdRef.current)) {
             void refreshDocumentWorkspace(activeContextRef.current.file);
+          }
+          if (navTarget?.course_id) {
+            setTimeout(() => {
+              void handleSelectCourseRef.current(navTarget.course_id, navTarget.doc_id);
+            }, 220);
           }
         } else if (kind === "error") {
           setIsThinking(false);
@@ -1744,11 +2051,13 @@ export const App: React.FC = () => {
     opts?: { annotatedImageB64?: string; figureId?: string; focusedElementId?: string }
   ) => {
     const uid = activeUserRef.current;
-    const isCourseTrunkView = courseViewMode === "course";
+    const activeCid = selectedCourseIdRef.current;
+    const isGlobalHubView = !activeCid && !selectedDocument;
+    const isCourseTrunkView = isGlobalHubView || courseViewMode === "course";
 
-    // On Mạch chính (Course Trunk), if the learner asks to study / continue / reopen a section,
+    // On Mạch chính (Course Trunk) inside a course, if the learner asks to study / continue / reopen a section,
     // jump straight into that Section Pop instead of lecturing raw on Mạch chính!
-    if (isCourseTrunkView && (mode === "LEARNING" || hasOpenPopStudyIntentClient(query))) {
+    if (!isGlobalHubView && isCourseTrunkView && (mode === "LEARNING" || hasOpenPopStudyIntentClient(query))) {
       const lowQ = query.trim().toLowerCase();
       const matchedSec = sectionsRef.current.find((s) => {
         const cleanTitle = s.section.toLowerCase();
@@ -1799,9 +2108,14 @@ export const App: React.FC = () => {
     }
 
     const targetSecForQa = isCourseTrunkView ? "" : selectedSection;
+    const targetFileForQa = isGlobalHubView ? "" : selectedDocument;
     const effectiveMode =
-      isCourseTrunkView && mode === "AUTO_QA" ? "GLOBAL_QA" : mode;
-    const streamTier: "course" | "section" = targetSecForQa ? "section" : "course";
+      isCourseTrunkView && mode === "AUTO_QA" && !isGlobalHubView ? "GLOBAL_QA" : mode;
+    const streamTier: "global" | "course" | "section" = isGlobalHubView
+      ? "global"
+      : targetSecForQa
+        ? "section"
+        : "course";
 
     setMessages((prev) => {
       activeChatStreamTargetRef.current = { section: targetSecForQa, tier: streamTier };
@@ -1818,8 +2132,9 @@ export const App: React.FC = () => {
         query,
         user_id: uid,
         mode: effectiveMode,
-        target_file: selectedDocument,
+        target_file: targetFileForQa,
         target_section: targetSecForQa,
+        course_id: activeCid,
         annotated_image_b64: opts?.annotatedImageB64,
         figure_id: opts?.figureId,
         widget_state:
@@ -1840,8 +2155,9 @@ export const App: React.FC = () => {
         query,
         user_id: uid,
         mode: effectiveMode,
-        target_file: selectedDocument,
+        target_file: targetFileForQa,
         target_section: targetSecForQa,
+        course_id: activeCid,
         annotated_image_b64: opts?.annotatedImageB64,
         figure_id: opts?.figureId,
         widget_state:
@@ -1879,6 +2195,10 @@ export const App: React.FC = () => {
         activeOmniTabRef.current
       );
       const isPopDigest = res.metadata?.stack_event === "popped";
+      const navTarget =
+        res.metadata?.navigate_to && typeof res.metadata.navigate_to === "object"
+          ? (res.metadata.navigate_to as CourseNavigateTarget)
+          : undefined;
       setMessages((prev) =>
         capUiMessages([
           ...prev,
@@ -1888,7 +2208,13 @@ export const App: React.FC = () => {
             content: res.content,
             timestamp: new Date().toLocaleTimeString(),
             metadata: {
-              ...res.metadata,
+              ...(res.metadata as Record<string, unknown>),
+              frame_tier:
+                (res.metadata as Record<string, unknown>)?.frame_tier === "global" ||
+                (res.metadata as Record<string, unknown>)?.frame_tier === "course" ||
+                (res.metadata as Record<string, unknown>)?.frame_tier === "section"
+                  ? ((res.metadata as Record<string, unknown>).frame_tier as "global" | "course" | "section")
+                  : streamTier,
               is_return_digest: isPopDigest || undefined,
               return_digest: isPopDigest ? String(res.metadata?.return_digest || res.content) : undefined,
               board_snapshot: snap,
@@ -1897,8 +2223,13 @@ export const App: React.FC = () => {
         ])
       );
 
-      if (res.metadata?.verified_concepts?.length && selectedDocument) {
-        refreshDocumentWorkspace(selectedDocument);
+      if (res.metadata?.verified_concepts?.length && (selectedDocument || activeCid)) {
+        void refreshDocumentWorkspace(selectedDocument);
+      }
+      if (navTarget?.course_id) {
+        setTimeout(() => {
+          void handleSelectCourseRef.current(navTarget.course_id, navTarget.doc_id);
+        }, 220);
       }
     } catch (err: unknown) {
       const errMsg =
@@ -2825,9 +3156,10 @@ export const App: React.FC = () => {
     setSimulation(null);
     setIsLessonStreaming(false);
     setActiveUserId(nextUid);
-    void loadDueFsrs(nextUid, selectedDocument);
-    if (!selectedDocument) {
-      void loadActiveSession("", "", nextUid);
+    void loadCourses(nextUid);
+    void loadDueFsrs(nextUid, selectedDocument, selectedCourseId);
+    if (!selectedCourseId && !selectedDocument) {
+      void loadActiveSession("", "", nextUid, "");
     }
   };
 
@@ -2876,19 +3208,26 @@ export const App: React.FC = () => {
 
   const handleClearSectionChat = async () => {
     const uid = activeUserRef.current;
-    const clearSec = courseViewMode === "course" ? "" : selectedSection;
+    const isGlobalHubView = !selectedCourseId && !selectedDocument;
+    const clearSec = isGlobalHubView || courseViewMode === "course" ? "" : selectedSection;
     await clearChatHistory({
       userId: uid,
-      targetFile: selectedDocument,
+      targetFile: isGlobalHubView ? "" : selectedDocument,
       targetSection: clearSec,
+      courseId: isGlobalHubView ? "" : selectedCourseId,
     });
     loadedDocHistoryKeyRef.current = "";
-    await loadActiveSession(selectedDocument, selectedSection, uid);
+    await loadActiveSession(
+      isGlobalHubView ? "" : selectedDocument,
+      clearSec,
+      uid,
+      isGlobalHubView ? "" : selectedCourseId
+    );
     setStreamStatusText("");
     setActiveFeedback(
       langRef.current === "en"
-        ? "Cleared section chat history (graph progress & FSRS preserved)."
-        : "Đã dọn lịch sử chat mục này (tiến độ đồ thị & FSRS vẫn giữ nguyên)."
+        ? "Cleared scoped chat history (graph progress & FSRS preserved)."
+        : "Đã dọn lịch sử chat tầng này (tiến độ đồ thị & FSRS vẫn giữ nguyên)."
     );
     setTimeout(() => setActiveFeedback(null), 3500);
   };
@@ -2900,9 +3239,11 @@ export const App: React.FC = () => {
       concept_id: conceptId,
       rating,
       target_file: selectedDocument,
+      course_id: selectedCourseId,
     });
-    await loadDueFsrs(uid, selectedDocument);
-    if (selectedDocument) {
+    await loadDueFsrs(uid, selectedDocument, selectedCourseId);
+    void loadCourses(uid);
+    if (selectedDocument || selectedCourseId) {
       void refreshSectionsAndGraphSilent(selectedDocument, uid);
     }
     return res;
@@ -2941,6 +3282,12 @@ export const App: React.FC = () => {
         onDeleteUser={handleDeleteUser}
         onResetUser={handleResetUser}
         onSelectLanguage={handleSelectLanguage}
+        courses={courses}
+        selectedCourseId={selectedCourseId}
+        onSelectCourse={(cid, prefDoc) => {
+          void handleSelectCourse(cid, prefDoc);
+        }}
+        onOpenUploadModal={handleOpenUploadModal}
       />
 
       <div aria-hidden="true" className="h-px w-full bg-[#E2E7F0] shrink-0" />
@@ -2992,13 +3339,32 @@ export const App: React.FC = () => {
             }}
             selectedDocument={selectedDocument}
             selectedSection={selectedSection}
+            selectedCourse={activeCourse}
+            coursesCount={courses.length}
+            onBackToCourseHub={() => {
+              void handleSelectCourse("");
+            }}
+            onSelectCourse={(cid, prefDoc) => {
+              void handleSelectCourse(cid, prefDoc);
+            }}
+            onOpenCourseUpload={handleOpenUploadModal}
             depthMode={depthMode}
             courseViewMode={courseViewMode}
             onSwitchCourseView={setCourseViewMode}
             handovers={documentDetails?.handovers || []}
-            parkedSessions={documentDetails?.parked_sessions || []}
+            parkedSessions={
+              activeCourse?.parked_sessions?.length
+                ? activeCourse.parked_sessions
+                : documentDetails?.parked_sessions || []
+            }
             onSelectSectionFromStack={(sec) => {
-              handleSelectSection(sec);
+              const parkedMatch = activeCourse?.parked_sessions?.find((p) => p.section === sec);
+              if (parkedMatch?.file_name && parkedMatch.file_name !== selectedDocument) {
+                handleSelectCourseDoc(parkedMatch.file_name);
+                setTimeout(() => handleSelectSection(sec), 80);
+              } else {
+                handleSelectSection(sec);
+              }
             }}
             dueFsrsCount={dueFsrsCards.length}
             currentSectionDetail={sections.find((s) => s.section === selectedSection) || null}
@@ -3112,7 +3478,27 @@ export const App: React.FC = () => {
               onQuizSubModeChange={setQuizSubMode}
               onSubmitFsrsReview={handleSubmitFsrsReview}
               onRefreshFsrs={() => {
-                void loadDueFsrs(activeUserRef.current, selectedDocument);
+                void loadDueFsrs(activeUserRef.current, selectedDocument, selectedCourseId);
+              }}
+              courses={courses}
+              selectedCourseId={selectedCourseId}
+              selectedDocument={selectedDocument}
+              onOpenCourse={(cid, prefDoc) => {
+                void handleSelectCourse(cid, prefDoc);
+              }}
+              onBackToCourseHub={() => {
+                void handleSelectCourse("");
+              }}
+              onOpenCourseUpload={handleOpenUploadModal}
+              onRenameCourse={handleRenameCourse}
+              onDeleteCourse={handleDeleteCourse}
+              onSelectCourseDoc={handleSelectCourseDoc}
+              onRemoveCourseDoc={handleRemoveCourseDoc}
+              onOpenCourseFsrs={(cid) => {
+                void handleSelectCourse(cid).then(() => {
+                  setQuizSubMode("fsrs");
+                  syncOmniTab("quiz");
+                });
               }}
             />
           </div>
@@ -3158,6 +3544,33 @@ export const App: React.FC = () => {
           )}
         </div>
       </main>
+
+      {uploadModalState.isOpen && (
+        <CourseUploadModal
+          isOpen={uploadModalState.isOpen}
+          onClose={() => setUploadModalState((prev) => ({ ...prev, isOpen: false }))}
+          courses={courses}
+          activeUserId={activeUserId}
+          initialMode={uploadModalState.mode}
+          initialCourseId={uploadModalState.courseId}
+          onCompleted={async (result) => {
+            await loadDocuments();
+            if (result.courseId) {
+              await handleSelectCourse(result.courseId, result.firstDocId);
+            }
+            setActiveFeedback(
+              result.uploadedCount === 0
+                ? langRef.current === "en"
+                  ? "Created empty course workspace."
+                  : "Đã tạo Workspace môn học trống."
+                : langRef.current === "en"
+                  ? `Uploaded ${result.uploadedCount} file(s) into workspace.`
+                  : `Đã nạp ${result.uploadedCount} tài liệu vào môn học.`
+            );
+            setTimeout(() => setActiveFeedback(null), 3500);
+          }}
+        />
+      )}
     </div>
   );
 };

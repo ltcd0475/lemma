@@ -418,6 +418,7 @@ export interface FsrsDueCardItem {
   canonical_name: string;
   description?: string;
   source_file?: string;
+  source_label?: string;
   section?: string;
   retrievability: number;
   stability: number;
@@ -447,6 +448,46 @@ export interface HealthStatus {
     neo4j: HealthComponentStatus;
     llm: HealthComponentStatus;
   };
+}
+
+export interface CourseDocumentEntry {
+  doc_id: string;
+  display_name: string;
+  original_filename?: string;
+  added_at?: number | null;
+  in_library?: boolean;
+  ingestion_status?: string;
+}
+
+export interface CourseWorkspaceItem {
+  course_id: string;
+  title: string;
+  description?: string;
+  doc_count: number;
+  documents: CourseDocumentEntry[];
+  progress: {
+    total: number;
+    learned: number;
+    percent: number;
+  };
+  due_count: number;
+  parked_sessions?: Array<ParkedSectionSession & { file_name?: string }>;
+  active_parked?: (ParkedSectionSession & { file_name?: string }) | null;
+  created_at?: number | null;
+  updated_at?: number | null;
+}
+
+export interface MatchedCourseRef {
+  course_id: string;
+  title: string;
+  doc_id: string;
+  display_name?: string;
+}
+
+export interface CourseNavigateTarget {
+  course_id: string;
+  title: string;
+  doc_id?: string;
 }
 
 export interface ChatHistoryTurnItem {
@@ -484,8 +525,12 @@ export interface ChatMessage {
     simulation?: InteractiveSimulationData;
     is_return_digest?: boolean;
     return_digest?: string;
-    frame_type?: "course" | "main" | "section" | "side";
-    frame_tier?: "course" | "section" | "side";
+    frame_type?: "global" | "course" | "main" | "section" | "side";
+    frame_tier?: "global" | "course" | "section" | "side";
+    course_id?: string;
+    source_labels?: Record<string, string>;
+    matched_courses?: MatchedCourseRef[];
+    navigate_to?: CourseNavigateTarget | null;
     delegated_from_section?: string;
     section_scope?: string;
     session?: ActiveLessonSession;
