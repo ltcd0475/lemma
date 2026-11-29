@@ -261,8 +261,8 @@ export const AppHeader: React.FC<AppHeaderProps> = ({
               type="button"
               onClick={() => setIsUploadOpen(true)}
               title={tx(
-                "Tải tài liệu mới (.md, .txt, .pdf, .pptx, .docx)",
-                "Upload new document (.md, .txt, .pdf, .pptx, .docx)"
+                "Tải tài liệu mới (.md, .txt, .pdf, .pptx, .ppt, .docx)",
+                "Upload new document (.md, .txt, .pdf, .pptx, .ppt, .docx)"
               )}
               className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-[#0B0D12] hover:bg-[#1D4ED8] text-white text-[11px] font-medium whitespace-nowrap transition-all duration-150 ease-[cubic-bezier(0.16,1,0.3,1)] active:scale-[0.985]"
             >
@@ -684,8 +684,8 @@ export const AppHeader: React.FC<AppHeaderProps> = ({
                 </h3>
                 <p className="text-xs text-[#4B5565]">
                   {tx(
-                    "Hỗ trợ .md, .txt, .pdf, .pptx, .docx (tối đa 50MB, mở khóa tức thì)",
-                    "Supports .md, .txt, .pdf, .pptx, .docx (max 50MB, instant outline unlock)"
+                    "Hỗ trợ .md, .txt, .pdf, .pptx, .ppt, .docx (tối đa 50MB, mở khóa tức thì)",
+                    "Supports .md, .txt, .pdf, .pptx, .ppt, .docx (max 50MB, instant outline unlock)"
                   )}
                 </p>
               </div>
@@ -697,7 +697,7 @@ export const AppHeader: React.FC<AppHeaderProps> = ({
                 name="document_upload"
                 aria-label={tx("Tải tài liệu học liệu mới", "Upload new study material")}
                 type="file"
-                accept=".md,.txt,.pdf,.pptx,.docx"
+                accept=".md,.txt,.pdf,.pptx,.ppt,.docx"
                 onChange={handleFileUpload}
                 disabled={uploading}
                 className="absolute inset-0 opacity-0 cursor-pointer"

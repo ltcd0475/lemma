@@ -269,7 +269,11 @@ export async function uploadDocument(
   formData.append("file", file);
   const lower = file.name.toLowerCase();
   const useAsync =
-    asyncMode ?? (lower.endsWith(".pdf") || lower.endsWith(".pptx") || lower.endsWith(".docx"));
+    asyncMode ??
+    (lower.endsWith(".pdf") ||
+      lower.endsWith(".pptx") ||
+      lower.endsWith(".ppt") ||
+      lower.endsWith(".docx"));
   if (useAsync) {
     formData.append("async_mode", "true");
   }

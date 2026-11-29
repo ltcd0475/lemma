@@ -232,7 +232,8 @@ class ProfessorAgent(BaseAgent):
                 "walk through derivations or dry-run tables one line at a time, and give a relatable example whenever helpful.\n"
                 + (
                     '- Pause once after a digestible milestone with an inline Socratic checkpoint cue: '
-                    f'[[CHECKPOINT:{{"question":"<1-2 sentence {ckpt_lang_label} check question>","concept":"<target concept>","blank":{{"prompt_latex":"...","expected":"...","choices":["..."],"hint":"..."}}}}]]\n'
+                    f'[[CHECKPOINT:{{"question":"<1-2 sentence {ckpt_lang_label} check question>","concept":"<target concept>","blank":{{"prompt_latex":"...","expected":"...","choices":["..."],"hint":"..."}}}}]] '
+                    '(when asking about a diagram/table region in a source page, you may also add `"visual_source":{"figure_id":"<optional>","page_number":1,"box_2d":[ymin,xmin,ymax,xmax],"reference_quote":"<exact quote from lesson>"}` inside CHECKPOINT)\n'
                     if interactive or is_intermediate_beat
                     else ""
                 )

@@ -43,6 +43,7 @@ import type {
 import { FormattedContent } from "../common/FormattedContent";
 import { ChalkboardScratchpad } from "./ChalkboardScratchpad";
 import { CourseOutlinePopover } from "./CourseOutlinePopover";
+import { resolveAssetUrl } from "../../services/api";
 import { useI18n, hasVietnameseDiacritics } from "../../i18n";
 
 const SimulationSandbox = React.lazy(() =>
@@ -1400,6 +1401,26 @@ export const MainCanvas: React.FC<MainCanvasProps> = ({
                             </span>
                           )}
                         </div>
+                        {q.image_url && (
+                          <div className="rounded-lg border border-[#E2E7F0] bg-white p-2.5 space-y-1.5">
+                            <div className="flex items-center justify-between gap-2 text-[11px] text-[#4B5565]">
+                              <span className="font-medium text-[#0B0D12] truncate">
+                                {q.figure_title || tx("Hình minh họa trích từ bài học", "Cropped Source Figure")}
+                              </span>
+                              {q.page_number != null && (
+                                <span className="shrink-0 font-mono text-[10px] px-1.5 py-0.5 rounded bg-[#F1F5F9] text-[#334155]">
+                                  {tx(`Trang ${q.page_number}`, `Page ${q.page_number}`)}
+                                </span>
+                              )}
+                            </div>
+                            <img
+                              src={resolveAssetUrl(q.image_url)}
+                              alt={q.figure_title || q.question}
+                              className="max-h-56 w-auto mx-auto rounded-md object-contain"
+                              loading="lazy"
+                            />
+                          </div>
+                        )}
                         <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
                           {q.options.map((opt, optIdx) => {
                             const selected = chosen === optIdx;
@@ -1432,6 +1453,11 @@ export const MainCanvas: React.FC<MainCanvasProps> = ({
                           <p className="text-[11px] text-[#15803D] flex items-start gap-1.5 pt-1">
                             <Lightbulb className="w-3.5 h-3.5 shrink-0 mt-0.5" strokeWidth={1.75} />
                             <span>{q.explanation}</span>
+                          </p>
+                        )}
+                        {isGraded && q.reference_quote && (
+                          <p className="text-[11px] text-[#4B5565] italic border-l-2 border-[#CBD5E1] pl-2">
+                            “{q.reference_quote}”
                           </p>
                         )}
                       </div>

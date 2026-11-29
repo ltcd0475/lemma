@@ -48,6 +48,29 @@ class IngestionService:
         return clean
 
     @staticmethod
+    def _merge_non_overlapping_text(existing_text: str, new_chunk: str) -> str:
+        """Append ``new_chunk`` while stripping 150-word sub-chunk sliding overlap."""
+        cur = str(existing_text or "").strip()
+        nxt = str(new_chunk or "").strip()
+        if not nxt or nxt in cur:
+            return cur
+        if not cur:
+            return nxt
+
+        cur_matches = list(re.finditer(r"\S+", cur))
+        nxt_matches = list(re.finditer(r"\S+", nxt))
+        max_k = min(220, len(cur_matches), len(nxt_matches))
+        cur_words = [m.group(0) for m in cur_matches]
+        nxt_words = [m.group(0) for m in nxt_matches]
+        for k in range(max_k, 7, -1):
+            if cur_words[-k:] == nxt_words[:k]:
+                if k >= len(nxt_matches):
+                    return cur
+                tail = nxt[nxt_matches[k].start() :].strip()
+                return f"{cur}\n\n{tail}".strip() if tail else cur
+        return f"{cur}\n\n{nxt}".strip()
+
+    @staticmethod
     def _dedupe_page_images(raw_images: list[Any]) -> list[dict[str, Any]]:
         seen_pages: set[int] = set()
         result: list[dict[str, Any]] = []
@@ -147,14 +170,14 @@ class IngestionService:
                 else:
                     cur_sub = subs_map[sub_title]
                     if clean_body and clean_body not in cur_sub["raw_text"]:
-                        cur_sub["raw_text"] = f"{cur_sub['raw_text']}\n\n{clean_body}".strip()
-                        entry["page_content"] = f"{existing_text}\n\n{clean_body}".strip()
+                        cur_sub["raw_text"] = cls._merge_non_overlapping_text(cur_sub["raw_text"], clean_body)
+                        entry["page_content"] = cls._merge_non_overlapping_text(existing_text, clean_body)
                     if chunk_start is not None:
                         cur_sub["start_page"] = min(int(cur_sub["start_page"]), int(chunk_start))
                     if chunk_end is not None:
                         cur_sub["end_page"] = max(int(cur_sub["end_page"]), int(chunk_end))
             elif clean_body and clean_body not in existing_text:
-                entry["page_content"] = f"{existing_text}\n\n{clean_body}".strip()
+                entry["page_content"] = cls._merge_non_overlapping_text(existing_text, clean_body)
 
             for fig in meta.get("figures") or []:
                 if fig not in existing_meta["figures"]:

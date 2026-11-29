@@ -173,6 +173,10 @@ your-learning/
 │   ├── page_validator.py         # Pure-logic deterministic page bounds validator
 │   ├── semantic_dag.py           # Neo4j Knowledge Graph (display_label, Call-Stack, Sleep-Time helpers)
 │   └── structural_db.py          # Qdrant Vector Storage client
+├── docs/
+│   └── world-model/              # Core-Tech R&D Specs (G-LWM v1 Scalar-Edge & v2 Pro Latent R-GAT + MCTS)
+│       ├── 01_roadmap_v1_and_v2_pro_notes.md
+│       └── 02_g_lwm_v1_specification.md
 ├── frontend/                     # React Vite TypeScript Tailwind Client
 │   ├── src/                      # Components (MainCanvas, ChalkboardScratchpad, StudentReferenceReader, SimulationSandbox, TutorCompanion, KatexMath), services, utils, types
 │   ├── package.json              # NPM dependencies & scripts (incl. katex)
@@ -189,7 +193,7 @@ your-learning/
 │   └── tracing.py                # RuntimeTracer JSONL trace writer
 ├── runtime_traces/               # Persisted JSONL execution traces
 ├── tests/                        # Test Suite
-│   └── unit/                     # 167 passing unit tests
+│   └── unit/                     # 176 passing unit tests
 │       ├── application/
 │       │   ├── test_facade.py
 │       │   └── test_mappers.py
@@ -323,6 +327,16 @@ your-learning/
    - Added `ReActToolExecutor._normalize_retrievability()` converting both `[0..100]` integer percentages (from `Neo4jManager.get_due_fsrs_cards`) and `[0.0..1.0]` float ratios cleanly into `[0.0, 1.0]` without masking `0%` decay, excluding self-referential target concepts from `weak_prerequisites`, and ranking candidate bottlenecks by `(misconception > unlearned > skipped > lowest retrievability)`.
 2. **Append-Only Multi-Turn Prefix Caching (`agents/base.py`, `agents/professor_agent.py`, `runtime/engine.py`)**:
    - Upgraded `ProfessorAgent.stream_run`, `ProfessorAgent.run`, and `SupportAgent.stream_answer` from re-concatenating `human_prompt` on continuation steps to an immutable `[("system", ...), ("human", ...)]` prefix followed by `("assistant", trimmed_step)` and `("human", tool_observation)` turns, preserving 100% LLM KV-cache hits across multi-step ReAct chains.
+
+### 4.14. Phase 18 (`v1.1` Final Closure) — Literal Evidence Contract, Source-Cropped Visual Practice & 6-Format Lossless Ingestion
+
+1. **Literal Evidence Contract ([core/evidence_guard.py](file:///c:/Users/nguye/Project/your-learning/core/evidence_guard.py), [database/semantic_dag.py](file:///c:/Users/nguye/Project/your-learning/database/semantic_dag.py), [runtime/agent_runtime.py](file:///c:/Users/nguye/Project/your-learning/runtime/agent_runtime.py), [runtime/engine.py](file:///c:/Users/nguye/Project/your-learning/runtime/engine.py), [application/facade.py](file:///c:/Users/nguye/Project/your-learning/application/facade.py), [runtime/sleep_consolidator.py](file:///c:/Users/nguye/Project/your-learning/runtime/sleep_consolidator.py))**:
+   - Enforced `Verified vs Tentative` persistence across all 4 learner memory write paths (`Socratic chat/blank`, `Ambient Scratchpad Co-Pilot`, `Quiz distractor grading`, and `SleepTimeConsolidator` cognitive profile updates).
+   - Pure uncertainty replies (`"em không biết"`, `"quên rồi"`) and hallucinated/unquoted LLM assertions never write phantom `HAS_MISCONCEPTION` edges or alter `learning_style`; verified quotes are stored with `evidence_quote` + `source` in both Neo4j and `graph_local.json`.
+2. **Source-Cropped Visual Practice ([database/asset_store.py](file:///c:/Users/nguye/Project/your-learning/database/asset_store.py), [core/visual_practice.py](file:///c:/Users/nguye/Project/your-learning/core/visual_practice.py), [agents/assessment_agents.py](file:///c:/Users/nguye/Project/your-learning/agents/assessment_agents.py), [MainCanvas.tsx](file:///c:/Users/nguye/Project/your-learning/frontend/src/components/canvas/MainCanvas.tsx))**:
+   - Added on-demand `AssetStore.crop_from_page_image()` (normalized `[ymin, xmin, ymax, xmax]` over rendered `page_N.png`), `reference_quote` provenance validation, and `answer_cues` caption-strip trimming so cropped PDF/slide visuals render directly on `ChalkboardScratchpad` situational checkpoints and section `Quiz` cards.
+3. **6-Format Lossless Ingestion Hardening ([database/page_validator.py](file:///c:/Users/nguye/Project/your-learning/database/page_validator.py), [database/ppt_ole_parser.py](file:///c:/Users/nguye/Project/your-learning/database/ppt_ole_parser.py), [database/document_router.py](file:///c:/Users/nguye/Project/your-learning/database/document_router.py), [application/ingestion_service.py](file:///c:/Users/nguye/Project/your-learning/application/ingestion_service.py))**:
+   - Added `PageBoundsValidator.ensure_full_page_coverage()` to close physical page gaps on `BOOK`/`PAPER`/`SLIDE` PDFs, column-aware block ordering, `PAPER` TOC-to-VectorStore key alignment, offline landscape Slide PDF + `page_images` preservation, non-overlapping `_merge_non_overlapping_text()` consolidation, DOCX heading-adjacent & table image attribution, PPTX `(top, left)` visual shape sorting, and zero-dependency pure-Python CFBF OLE2 `.ppt` parsing + `/api/ingest` upload support.
 
 ---
 

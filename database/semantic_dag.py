@@ -149,11 +149,17 @@ class Neo4jManager(IGraphStore):
                 for uid, cids in raw_learned.items()
                 if isinstance(cids, list)
             }
-            self._memory_misconceptions = {
-                (str(row[0]), str(row[1])): str(row[2])
-                for row in (data.get("misconceptions") or [])
-                if isinstance(row, list) and len(row) == 3
-            }
+            self._memory_misconceptions = {}
+            self._memory_misconception_evidence = {}
+            for row in (data.get("misconceptions") or []):
+                if isinstance(row, list) and len(row) >= 3:
+                    key = (str(row[0]), str(row[1]))
+                    self._memory_misconceptions[key] = str(row[2])
+                    if len(row) >= 4 and isinstance(row[3], dict):
+                        self._memory_misconception_evidence[key] = {
+                            "evidence_quote": str(row[3].get("evidence_quote") or ""),
+                            "source": str(row[3].get("source") or "chat"),
+                        }
             self._memory_fsrs = {
                 (str(row[0]), str(row[1])): dict(row[2])
                 for row in (data.get("fsrs") or [])
@@ -179,7 +185,10 @@ class Neo4jManager(IGraphStore):
             "edges": self._edges_store(),
             "tocs": self._tocs_store(),
             "learned": {uid: sorted(cids) for uid, cids in self._learned_store().items()},
-            "misconceptions": [[uid, cid, detail] for (uid, cid), detail in self._misconceptions_store().items()],
+            "misconceptions": [
+                [uid, cid, detail, self._misconception_evidence_store().get((uid, cid), {})]
+                for (uid, cid), detail in self._misconceptions_store().items()
+            ],
             "fsrs": [[uid, cid, card] for (uid, cid), card in self._fsrs_store().items()],
             "sessions": self._sessions_store(),
             "turns": self._turns_store(),
@@ -508,6 +517,11 @@ class Neo4jManager(IGraphStore):
             self._memory_misconceptions = {}
         return self._memory_misconceptions
 
+    def _misconception_evidence_store(self) -> Dict[Tuple[str, str], Dict[str, str]]:
+        if not hasattr(self, "_memory_misconception_evidence"):
+            self._memory_misconception_evidence = {}
+        return self._memory_misconception_evidence
+
     def _concepts_store(self) -> Dict[str, Dict[str, Any]]:
         if not hasattr(self, "_memory_concepts"):
             self._memory_concepts = {}
@@ -795,6 +809,7 @@ class Neo4jManager(IGraphStore):
         if not clean_id:
             return
         self._misconceptions_store().pop((user_id, clean_id), None)
+        self._misconception_evidence_store().pop((user_id, clean_id), None)
         self._learned_store().setdefault(user_id, set()).add(clean_id)
         fsrs_store = self._fsrs_store()
         if (user_id, clean_id) not in fsrs_store:
@@ -819,12 +834,26 @@ class Neo4jManager(IGraphStore):
         except Exception as e:
             print(f"[Neo4j] [!] mark_concept_as_learned Error: {e}")
 
-    def mark_concept_misconception(self, concept_id: str, detail: str, user_id: str = "guest_01") -> None:
-        """Persist a detected learner misconception edge and push concept to immediate FSRS lapse review."""
+    def mark_concept_misconception(
+        self,
+        concept_id: str,
+        detail: str,
+        user_id: str = "guest_01",
+        *,
+        evidence_quote: str = "",
+        source: str = "chat",
+    ) -> None:
+        """Persist a detected learner misconception edge with optional verbatim evidence and lapse FSRS."""
         if not concept_id or not str(concept_id).strip():
             return
         clean_id = str(concept_id).strip()
+        clean_quote = str(evidence_quote or "").strip()
+        clean_source = str(source or "chat").strip() or "chat"
         self._misconceptions_store()[(user_id, clean_id)] = detail
+        self._misconception_evidence_store()[(user_id, clean_id)] = {
+            "evidence_quote": clean_quote,
+            "source": clean_source,
+        }
         fsrs_store = self._fsrs_store()
         fsrs_store[(user_id, clean_id)] = schedule_fsrs_review(fsrs_store.get((user_id, clean_id)), rating=1)
         fsrs_json = json.dumps(fsrs_store[(user_id, clean_id)], ensure_ascii=False)
@@ -836,12 +865,22 @@ class Neo4jManager(IGraphStore):
         MERGE (c:Concept {id: $concept_id})
         MERGE (u)-[m:HAS_MISCONCEPTION]->(c)
         SET m.detail = $detail,
+            m.evidence_quote = $evidence_quote,
+            m.source = $source,
             m.fsrs_json = $fsrs_json,
             m.timestamp = timestamp()
         """
         try:
             with self.driver.session() as session:
-                session.run(query, user_id=user_id, concept_id=clean_id, detail=detail, fsrs_json=fsrs_json)
+                session.run(
+                    query,
+                    user_id=user_id,
+                    concept_id=clean_id,
+                    detail=detail,
+                    evidence_quote=clean_quote,
+                    source=clean_source,
+                    fsrs_json=fsrs_json,
+                )
         except Exception as e:
             print(f"[Neo4j] [!] mark_concept_misconception Error: {e}")
 
@@ -1037,6 +1076,7 @@ class Neo4jManager(IGraphStore):
             self._learned_store().setdefault(clean_uid, set()).add(clean_cid)
         if r_val >= 3:
             self._misconceptions_store().pop((clean_uid, clean_cid), None)
+            self._misconception_evidence_store().pop((clean_uid, clean_cid), None)
 
         fsrs_json = json.dumps(new_card, ensure_ascii=False)
         boosted_prerequisites: List[str] = []
@@ -1444,6 +1484,8 @@ class Neo4jManager(IGraphStore):
             self._sessions_store().pop(key, None)
         for key in [k for k in self._misconceptions_store() if k[0] == user_id]:
             self._misconceptions_store().pop(key, None)
+        for key in [k for k in self._misconception_evidence_store() if k[0] == user_id]:
+            self._misconception_evidence_store().pop(key, None)
         for key in [k for k in self._fsrs_store() if k[0] == user_id]:
             self._fsrs_store().pop(key, None)
         self._learned_store().pop(user_id, None)
@@ -2510,8 +2552,14 @@ class Neo4jManager(IGraphStore):
             prereqs: set[str] = set()
             for cid in clean_ids:
                 prereqs.update(self._offline_prereq_bfs(cid, max_depth=2))
+            ev_store = self._misconception_evidence_store()
             misconceptions = [
-                {"concept": cid, "detail": detail}
+                {
+                    "concept": cid,
+                    "detail": detail,
+                    "evidence_quote": str(ev_store.get((user_id, cid), {}).get("evidence_quote") or ""),
+                    "source": str(ev_store.get((user_id, cid), {}).get("source") or "chat"),
+                }
                 for (uid, cid), detail in self._misconceptions_store().items()
                 if uid == user_id
             ]
@@ -2538,7 +2586,9 @@ class Neo4jManager(IGraphStore):
                 m_res = session.run(
                     """
                     MATCH (u:User {id: $user_id})-[m:HAS_MISCONCEPTION]->(c:Concept)
-                    RETURN c.id AS concept, coalesce(m.detail, '') AS detail
+                    RETURN c.id AS concept, coalesce(m.detail, '') AS detail,
+                           coalesce(m.evidence_quote, '') AS evidence_quote,
+                           coalesce(m.source, 'chat') AS source
                     LIMIT 8
                     """,
                     user_id=user_id,
@@ -2548,6 +2598,8 @@ class Neo4jManager(IGraphStore):
                         misconceptions.append({
                             "concept": str(rec["concept"]),
                             "detail": str(rec.get("detail") or ""),
+                            "evidence_quote": str(rec.get("evidence_quote") or ""),
+                            "source": str(rec.get("source") or "chat"),
                         })
         except Exception as e:
             print(f"[Neo4j] [!] get_cross_chapter_recall Error: {e}")

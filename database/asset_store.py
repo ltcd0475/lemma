@@ -177,6 +177,49 @@ class AssetStore:
         pix.save(str(out_path))
         return f"{self.url_prefix}/{slug}/{safe_id}.png", str(out_path)
 
+    def crop_from_page_image(
+        self,
+        *,
+        file_name: str,
+        page_number: int,
+        box_2d: Sequence[int | float],
+        crop_id: str,
+        page_image_url_or_path: str = "",
+    ) -> Optional[Tuple[str, str]]:
+        """Crop a normalized ``[ymin, xmin, ymax, xmax]`` region from an already rendered page PNG."""
+        source_path = self.resolve_local_path(page_image_url_or_path) if page_image_url_or_path else None
+        if source_path is None:
+            candidate = self._doc_dir(file_name) / f"page_{max(1, int(page_number))}.png"
+            if candidate.exists() and candidate.is_file():
+                source_path = candidate
+        if source_path is None:
+            return None
+
+        bounds = self.normalize_box_2d(list(box_2d))
+        if bounds is None:
+            return None
+
+        from PIL import Image
+
+        with Image.open(source_path) as img:
+            width, height = img.size
+            if width <= 0 or height <= 0:
+                return None
+            y1, x1, y2, x2 = bounds
+            pad = 6
+            left = max(0, int(round((x1 / 1000.0) * width)) - pad)
+            top = max(0, int(round((y1 / 1000.0) * height)) - pad)
+            right = min(width, int(round((x2 / 1000.0) * width)) + pad)
+            bottom = min(height, int(round((y2 / 1000.0) * height)) + pad)
+            if right - left < 8 or bottom - top < 8:
+                left, top, right, bottom = 0, 0, width, height
+            cropped = img.crop((left, top, right, bottom))
+            safe_id = re.sub(r"[^a-zA-Z0-9_-]+", "_", crop_id).strip("_") or "crop"
+            slug = self.doc_slug(file_name)
+            out_path = self._doc_dir(file_name) / f"{safe_id}.png"
+            cropped.save(str(out_path))
+            return f"{self.url_prefix}/{slug}/{safe_id}.png", str(out_path)
+
     def save_image_bytes(
         self,
         image_bytes: bytes,

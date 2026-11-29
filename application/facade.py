@@ -24,6 +24,7 @@ from application.contracts import (
 from application.events import ApplicationEvent, EventKind
 from application.exceptions import InvalidModeError, OperationFailedError, ValidationError
 from application.ingestion_service import IngestionService
+from core.evidence_guard import persist_verified_misconception
 from core.i18n import normalize_lang, tr
 from application.mappers import (
     map_chat_history,
@@ -616,7 +617,7 @@ class LearningApplication:
         remediation = raw.get("remediation_plan", {}) if isinstance(raw, dict) else {}
 
         details = list(result.get("details", []) or [])
-        concept_failures: dict[str, str] = {}
+        concept_failures: dict[str, tuple[str, str]] = {}
         concept_passes: set[str] = set()
         for idx, q in enumerate(request.quiz):
             concept = str(q.get("concept_id") or q.get("concept") or "").strip()
@@ -628,34 +629,41 @@ class LearningApplication:
                 is_correct = bool(details[idx]["is_correct"])
             elif submitted is not None and "answer_idx" in q:
                 is_correct = int(submitted) == int(q["answer_idx"])
-            if is_correct is False:
-                concept_failures.setdefault(
-                    concept,
-                    tr(
-                        lang,
-                        f"Cần củng cố từ bài kiểm tra: {str(q.get('question') or '')[:120]}",
-                        f"Needs reinforcement from quiz: {str(q.get('question') or '')[:120]}",
-                    ),
-                )
+            if is_correct is False and submitted is not None:
+                opts = list(q.get("options") or [])
+                try:
+                    sub_idx = int(submitted)
+                    chosen_opt = str(opts[sub_idx]).strip() if 0 <= sub_idx < len(opts) else str(submitted)
+                except (TypeError, ValueError):
+                    chosen_opt = str(submitted).strip()
+                if chosen_opt:
+                    concept_failures.setdefault(
+                        concept,
+                        (
+                            tr(
+                                lang,
+                                f"Chọn nhầm phương án '{chosen_opt[:80]}' cho câu hỏi về {concept}",
+                                f"Selected distractor '{chosen_opt[:80]}' on question about {concept}",
+                            ),
+                            chosen_opt,
+                        ),
+                    )
             elif is_correct is True:
                 concept_passes.add(concept)
 
-        for wc in result.get("weak_concepts", []) or []:
-            clean_wc = str(wc or "").strip()
-            if clean_wc and not clean_wc.startswith("Question "):
-                concept_failures.setdefault(
-                    clean_wc,
-                    tr(lang, "Chưa nắm vững trong bài kiểm tra chẩn đoán.", "Needs review from diagnostic quiz."),
-                )
-
-        for concept, detail in concept_failures.items():
-            try:
-                if hasattr(self.graph_store, "mark_concept_misconception"):
-                    self.graph_store.mark_concept_misconception(concept, detail, user_id=request.user_id)
-                elif hasattr(self.graph_store, "record_fsrs_review"):
+        for concept, (detail, ev_quote) in concept_failures.items():
+            if not persist_verified_misconception(
+                self.graph_store,
+                concept,
+                detail,
+                user_id=request.user_id,
+                evidence_quote=ev_quote,
+                source="quiz",
+            ) and hasattr(self.graph_store, "record_fsrs_review"):
+                try:
                     self.graph_store.record_fsrs_review(request.user_id, concept, rating=1)
-            except Exception:
-                pass
+                except Exception:
+                    pass
 
         if hasattr(self.graph_store, "record_fsrs_review"):
             for concept in sorted(concept_passes - set(concept_failures.keys())):

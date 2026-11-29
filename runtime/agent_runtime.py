@@ -1,6 +1,6 @@
 from concurrent.futures import ThreadPoolExecutor
 import json
-from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
+from typing import Any, Dict, Iterable, List, Literal, Optional, Sequence, Tuple
 import uuid
 
 from agents import (
@@ -13,7 +13,13 @@ from agents import (
     SimulationAgent,
     SupervisorAgent,
 )
+from core.evidence_guard import (
+    evaluate_misconception_evidence,
+    is_uncertainty_reply,
+    persist_verified_misconception,
+)
 from core.i18n import has_vietnamese_diacritics, normalize_lang, resolve_qa_response_lang, tr
+from core.visual_practice import resolve_visual_exercise_source
 from core.schemas import (
     AgentMessage,
     AgentTask,
@@ -55,6 +61,7 @@ class MultiAgentRuntime:
         stream_agent_outputs: bool = True,
         tracer: Optional[RuntimeTracer] = None,
         sleep_consolidator: Optional[Any] = None,
+        asset_store: Optional[Any] = None,
     ):
         self.llm_service = llm_service
         self.vector_db = vector_db
@@ -63,6 +70,7 @@ class MultiAgentRuntime:
         self.stream_agent_outputs = stream_agent_outputs
         self.tracer = tracer or RuntimeTracer()
         self.sleep_consolidator = sleep_consolidator
+        self.asset_store = asset_store
         self.react_tools = ReActToolExecutor(
             graph_db=self.graph_db,
             vector_db=self.vector_db,
@@ -71,11 +79,19 @@ class MultiAgentRuntime:
         self.agents = agents or self._build_default_agents()
         self._local_sessions: Dict[str, Dict[str, Any]] = {}
 
+    def _get_asset_store(self) -> Any:
+        if self.asset_store is None:
+            from database.asset_store import AssetStore
+
+            self.asset_store = AssetStore()
+        return self.asset_store
+
     def _build_default_agents(self) -> Dict[str, Any]:
         tools = {
             "vector_db": self.vector_db,
             "graph_db": self.graph_db,
             "react_tools": self.react_tools,
+            "asset_store": self.asset_store,
         }
         return {
             "supervisor": SupervisorAgent(self.llm_service, tools=tools),
@@ -1558,14 +1574,16 @@ class MultiAgentRuntime:
             f"in your own words, what is the core intuition behind **{paused_concept or blackboard.target_section}**?",
         )
 
-    def _evaluate_socratic_reply(
+    def _evaluate_socratic_reply_grounded(
         self,
         *,
         student_reply: str,
         pending_question: str,
         paused_concept: str,
         blackboard: BlackboardState,
-    ) -> Tuple[bool, str, str]:
+        source_kind: Literal["chat", "blank"] = "chat",
+    ) -> Tuple[bool, str, str, Dict[str, Any]]:
+        """Evaluate a Socratic/blank reply and return (understood, feedback, misconception, evidence_info)."""
         cleaned = student_reply.strip()
         lang = normalize_lang(getattr(blackboard, "language", None) or blackboard.artifacts.get("language") or "vi")
         chat_llm = getattr(self.llm_service, "chat_llm", None) if self.llm_service is not None else None
@@ -1582,7 +1600,7 @@ class MultiAgentRuntime:
                     f"Question asked: {pending_question}\n"
                     f"Lesson context: {(blackboard.micro_context or blackboard.macro_context)[:1000]}\n"
                     f"Student answer: {cleaned}\n\n"
-                    f'Return strictly valid JSON: {{"understood": true/false, "feedback": "{fb_desc}", "misconception": "brief error description if understood=false else empty string"}}'
+                    f'Return strictly valid JSON: {{"understood": true/false, "feedback": "{fb_desc}", "misconception": "brief error description if understood=false else empty string", "evidence_quote": "exact verbatim substring copied from Student answer proving the misconception if understood=false, else empty string"}}'
                 )
                 raw = chat_llm.invoke(prompt)
                 raw_text = clean_think_tags(coerce_text_content(raw))
@@ -1606,7 +1624,16 @@ class MultiAgentRuntime:
                                 f"Cần củng cố lại {paused_concept}: '{cleaned[:80]}'",
                                 f"Needs reinforcement on {paused_concept}: '{cleaned[:80]}'",
                             )
-                        return understood, feedback, misconception
+                        if understood:
+                            ev = {"verified": False, "basis": "verified", "is_uncertainty": False, "evidence_quote": "", "source": source_kind}
+                        else:
+                            ev = evaluate_misconception_evidence(
+                                misconception=misconception,
+                                evidence_quote=str(parsed.get("evidence_quote") or ""),
+                                source_kind=source_kind,
+                                candidate_sources=[cleaned],
+                            )
+                        return understood, feedback, misconception, ev
             except Exception as exc:
                 print(f"[!] Socratic evaluation fallback: {exc}")
 
@@ -1617,17 +1644,37 @@ class MultiAgentRuntime:
             "confused", "wrong", "not sure",
         )
         if len(cleaned) < 6 or any(marker in lowered for marker in confusion_markers):
-            misconception = tr(
-                lang,
-                f"Học sinh còn lúng túng/hiểu nhầm về '{paused_concept}': {cleaned[:100]}",
-                f"Learner is uncertain/misconceiving '{paused_concept}': {cleaned[:100]}",
-            )
+            if is_uncertainty_reply(cleaned):
+                misconception = tr(
+                    lang,
+                    f"Chưa nhớ rõ hoặc cần gợi ý lại '{paused_concept}'",
+                    f"Needs intuitive review/scaffolding for '{paused_concept}'",
+                )
+                ev = {
+                    "verified": False,
+                    "basis": "tentative",
+                    "is_uncertainty": True,
+                    "evidence_quote": "",
+                    "source": source_kind,
+                }
+            else:
+                misconception = tr(
+                    lang,
+                    f"Học sinh còn lúng túng/hiểu nhầm về '{paused_concept}': {cleaned[:100]}",
+                    f"Learner is uncertain/misconceiving '{paused_concept}': {cleaned[:100]}",
+                )
+                ev = evaluate_misconception_evidence(
+                    misconception=misconception,
+                    evidence_quote=cleaned,
+                    source_kind=source_kind,
+                    candidate_sources=[cleaned],
+                )
             feedback = tr(
                 lang,
                 f"Không sao cả! Ghi nhận điểm vướng ở **{paused_concept}** (`{cleaned}`). Thầy sẽ gỡ rối trực quan ngay trước khi đi tiếp vào phần sau.",
                 f"No worries at all! Noted a sticking point on **{paused_concept}** (`{cleaned}`). Let's clear that up step by step first.",
             )
-            return False, feedback, misconception
+            return False, feedback, misconception, ev
 
         return (
             True,
@@ -1637,7 +1684,25 @@ class MultiAgentRuntime:
                 f"Great! Your understanding of **{paused_concept}** is right on target.",
             ),
             "",
+            {"verified": False, "basis": "verified", "is_uncertainty": False, "evidence_quote": "", "source": source_kind},
         )
+
+    def _evaluate_socratic_reply(
+        self,
+        *,
+        student_reply: str,
+        pending_question: str,
+        paused_concept: str,
+        blackboard: BlackboardState,
+    ) -> Tuple[bool, str, str]:
+        understood, feedback, misconception, _ = self._evaluate_socratic_reply_grounded(
+            student_reply=student_reply,
+            pending_question=pending_question,
+            paused_concept=paused_concept,
+            blackboard=blackboard,
+            source_kind="chat",
+        )
+        return understood, feedback, misconception
 
     @staticmethod
     def _boxes_match(selected_box: Sequence[int | float], target_box: Sequence[int | float]) -> bool:
@@ -1778,6 +1843,56 @@ class MultiAgentRuntime:
         target_figure_id = str(cdir.get("figure_id") or "").strip()
         target_hotspot_label = ""
         target_box: Optional[List[int]] = None
+
+        raw_vis_source = cdir.get("visual_source")
+        if isinstance(raw_vis_source, dict):
+            resolved_src = resolve_visual_exercise_source(
+                asset_store=self._get_asset_store(),
+                file_name=target_file,
+                visual_spec=raw_vis_source,
+                section_figures=blackboard.artifacts.get("visual_figures") or [],
+                page_images=blackboard.artifacts.get("page_images") or [],
+                section_markdown=blackboard.macro_context or blackboard.micro_context,
+                crop_prefix=f"ckpt_{next_beat_idx}",
+                mask_caption_leaks=False,
+            )
+            if resolved_src:
+                existing_figs = list(blackboard.artifacts.get("visual_figures") or [])
+                if not any(
+                    isinstance(f, dict) and f.get("figure_id") == resolved_src["figure_id"]
+                    for f in existing_figs
+                ):
+                    existing_figs.append(resolved_src)
+                    blackboard.artifacts["visual_figures"] = existing_figs
+                target_figure_id = target_figure_id or str(resolved_src.get("figure_id") or "")
+                crop_pin = normalize_board_action(
+                    {
+                        "op": "pin_figure",
+                        "id": f"fig_{resolved_src['figure_id']}",
+                        "figure_id": resolved_src["figure_id"],
+                        "title": resolved_src.get("title") or resolved_src["figure_id"],
+                        "caption": resolved_src.get("reference_quote") or resolved_src.get("caption") or "",
+                        "image_url": resolved_src["image_url"],
+                        "page_number": resolved_src.get("page_number"),
+                        "crop_box": resolved_src.get("box_2d"),
+                        "label": tr(lang, "📌 Tình huống từ tài liệu", "📌 Source Exercise Figure"),
+                    },
+                    idx=90,
+                )
+                if crop_pin:
+                    updated_board = apply_board_actions(
+                        blackboard.artifacts.get("board_state"),
+                        [crop_pin],
+                        default_title=target_section or tr(lang, "Tờ nháp 1", "Sheet 1"),
+                    )
+                    blackboard.artifacts["board_state"] = updated_board
+                    yield {
+                        "type": "board_action",
+                        "agent": "professor",
+                        "board_action": crop_pin,
+                        "board_state": updated_board,
+                    }
+
         for fig in blackboard.artifacts.get("visual_figures") or []:
             if not isinstance(fig, dict):
                 continue
@@ -2475,6 +2590,13 @@ class MultiAgentRuntime:
             blackboard.artifacts["checkpoint_wrong_attempts"] = 0
         follow_up_hint = ""
         if action == "answer" and (student_reply.strip() or selected_box or board_answer.strip()):
+            eval_evidence: Dict[str, Any] = {
+                "verified": False,
+                "basis": "tentative",
+                "is_uncertainty": False,
+                "evidence_quote": "",
+                "source": "chat",
+            }
             visual_match: Optional[bool] = None
             if target_box and selected_box and len(selected_box) == 4:
                 visual_match = self._boxes_match(selected_box, target_box)
@@ -2486,6 +2608,13 @@ class MultiAgentRuntime:
                     f"Chọn nhầm vùng trên {target_figure_id or 'hình minh họa'} khi xác định '{target_hotspot_label}'",
                     f"Selected the wrong region on {target_figure_id or 'figure'} for '{target_hotspot_label}'",
                 )
+                eval_evidence = {
+                    "verified": True,
+                    "basis": "verified_evidence",
+                    "is_uncertainty": False,
+                    "evidence_quote": f"hotspot_click:{selected_box}",
+                    "source": "hotspot",
+                }
                 feedback = tr(
                     lang,
                     f"Vùng em vừa chọn (khung màu đỏ) chưa phải vị trí của **{target_hotspot_label}**. "
@@ -2537,6 +2666,12 @@ class MultiAgentRuntime:
                             f"Điền nhầm ô trên bảng nháp: chọn '{ans_clean}' thay vì đúng khái niệm.",
                             f"Incorrect blank entry: entered '{ans_clean}' instead of the target concept.",
                         )
+                        eval_evidence = evaluate_misconception_evidence(
+                            misconception=misconception,
+                            evidence_quote=ans_clean,
+                            source_kind="blank",
+                            candidate_sources=[ans_clean],
+                        )
                         feedback = str(
                             pending_blank.get("hint")
                             or tr(
@@ -2546,11 +2681,12 @@ class MultiAgentRuntime:
                             )
                         )
                     else:
-                        understood, feedback, misconception = self._evaluate_socratic_reply(
+                        understood, feedback, misconception, eval_evidence = self._evaluate_socratic_reply_grounded(
                             student_reply=ans_clean,
                             pending_question=str(session.get("pending_question", "")),
                             paused_concept=expected,
                             blackboard=blackboard,
+                            source_kind="blank",
                         )
 
                 if understood:
@@ -2573,11 +2709,15 @@ class MultiAgentRuntime:
                 else:
                     wrong_attempts = int(blackboard.artifacts.get("checkpoint_wrong_attempts", 0) or 0) + 1
                     blackboard.artifacts["checkpoint_wrong_attempts"] = wrong_attempts
-                    if paused_concept and self.graph_db is not None and hasattr(self.graph_db, "mark_concept_misconception"):
-                        try:
-                            self.graph_db.mark_concept_misconception(paused_concept, misconception, user_id=user_id)
-                        except Exception as exc:
-                            print(f"[!] Failed to record misconception for '{paused_concept}': {exc}")
+                    if paused_concept and self.graph_db is not None and eval_evidence.get("verified"):
+                        persist_verified_misconception(
+                            self.graph_db,
+                            paused_concept,
+                            misconception,
+                            user_id=user_id,
+                            evidence_quote=str(eval_evidence.get("evidence_quote") or ""),
+                            source=str(eval_evidence.get("source") or "blank"),
+                        )
 
                     unresolved = [
                         str(x).strip()
@@ -2733,11 +2873,12 @@ class MultiAgentRuntime:
                                 "board_state": updated_board,
                             }
             elif student_reply.strip():
-                understood, feedback, misconception = self._evaluate_socratic_reply(
+                understood, feedback, misconception, eval_evidence = self._evaluate_socratic_reply_grounded(
                     student_reply=student_reply,
                     pending_question=str(session.get("pending_question", "")),
                     paused_concept=paused_concept,
                     blackboard=blackboard,
+                    source_kind="chat",
                 )
                 if understood and visual_match is True and target_figure_id and target_box:
                     ok_vis = {
@@ -2802,15 +2943,15 @@ class MultiAgentRuntime:
                 if paused_concept and paused_concept not in unresolved:
                     unresolved.append(paused_concept)
                 blackboard.artifacts["unresolved_misconceptions"] = unresolved
-                if (
-                    paused_concept
-                    and self.graph_db is not None
-                    and hasattr(self.graph_db, "mark_concept_misconception")
-                ):
-                    try:
-                        self.graph_db.mark_concept_misconception(paused_concept, misconception, user_id=user_id)
-                    except Exception as exc:
-                        print(f"[!] Failed to record misconception for '{paused_concept}': {exc}")
+                if paused_concept and self.graph_db is not None and eval_evidence.get("verified"):
+                    persist_verified_misconception(
+                        self.graph_db,
+                        paused_concept,
+                        misconception,
+                        user_id=user_id,
+                        evidence_quote=str(eval_evidence.get("evidence_quote") or ""),
+                        source=str(eval_evidence.get("source") or "chat"),
+                    )
 
                 remediation_md = tr(
                     lang,
@@ -2823,7 +2964,13 @@ class MultiAgentRuntime:
                         role="Socratic Remediation",
                         content=remediation_md,
                         confidence=0.9,
-                        metadata={"mode": "supplement", "concept": paused_concept, "misconception": misconception},
+                        metadata={
+                            "mode": "supplement",
+                            "concept": paused_concept,
+                            "misconception": misconception,
+                            "basis": eval_evidence.get("basis", "tentative"),
+                            "evidence_quote": eval_evidence.get("evidence_quote", ""),
+                        },
                     )
                 )
                 if self.stream_agent_outputs:
@@ -3326,14 +3473,25 @@ class MultiAgentRuntime:
         lang = normalize_lang(blackboard.language)
         concepts = step_data.get("main_entities", [])
         blackboard.artifacts["target_concepts"] = concepts
+        blackboard.artifacts["visual_figures"] = list(step_data.get("figures") or [])
+        blackboard.artifacts["page_images"] = list(step_data.get("page_images") or [])
+        quiz_agent = self.agents["quiz"]
+        if hasattr(quiz_agent, "tools") and isinstance(quiz_agent.tools, dict) and self.asset_store is not None:
+            quiz_agent.tools.setdefault("asset_store", self.asset_store)
         task = AgentTask(
             task_id="quiz_generation",
             agent_name="quiz",
             instruction="Generate a diagnostic multiple-choice quiz for the current lesson.",
             requires_critic=False,
-            metadata={"concepts": concepts, "question_count": question_count, "language": lang},
+            metadata={
+                "concepts": concepts,
+                "question_count": question_count,
+                "language": lang,
+                "visual_figures": blackboard.artifacts["visual_figures"],
+                "page_images": blackboard.artifacts["page_images"],
+            },
         )
-        result = self.agents["quiz"].run(task, blackboard)
+        result = quiz_agent.run(task, blackboard)
         return result.message.metadata.get("quiz", {}) if result.success else {"error": result.error or result.message.content}
 
     def grade_assessment(

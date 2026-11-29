@@ -138,7 +138,7 @@ async def ingest_document(
                 raise HTTPException(status_code=413, detail="Document exceeds maximum allowed size of 50MB.")
             raw_file_bytes = raw_bytes
             clean_lower_name = target_name.strip().lower()
-            if any(clean_lower_name.endswith(ext) for ext in (".pdf", ".pptx", ".docx")):
+            if any(clean_lower_name.endswith(ext) for ext in (".pdf", ".pptx", ".ppt", ".docx")):
                 target_content = f"[binary:{target_name}]" if raw_bytes else ""
             else:
                 target_content = raw_bytes.decode("utf-8", errors="replace")
@@ -162,11 +162,11 @@ async def ingest_document(
 
     # Validate file extension if filename provided
     clean_lower_name = target_name.strip().lower()
-    supported_extensions = (".md", ".txt", ".pdf", ".pptx", ".docx")
+    supported_extensions = (".md", ".txt", ".pdf", ".pptx", ".ppt", ".docx")
     if clean_lower_name and not any(clean_lower_name.endswith(ext) for ext in supported_extensions):
         raise HTTPException(
             status_code=400,
-            detail="Only Markdown (.md) or text (.txt), PDF (.pdf), PowerPoint (.pptx), or Word (.docx) files are supported.",
+            detail="Only Markdown (.md) or text (.txt), PDF (.pdf), PowerPoint (.pptx/.ppt), or Word (.docx) files are supported.",
         )
 
     if len(target_content.encode("utf-8")) > MAX_INGEST_FILE_SIZE:

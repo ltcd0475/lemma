@@ -11,6 +11,7 @@ import json
 import threading
 from typing import Any, Dict, List, Optional, Tuple
 
+from core.evidence_guard import sanitize_profile_update
 from runtime.protocols import clean_think_tags, coerce_text_content, parse_json_object
 
 
@@ -148,6 +149,7 @@ class SleepTimeConsolidator:
                 profile_lang = "vi"
         is_en = profile_lang.startswith("en")
 
+        learner_queries = [str(t.get("query") or "") for t in history if str(t.get("query") or "").strip()]
         chat_llm = getattr(self.llm_service, "chat_llm", None) if self.llm_service is not None else None
         if chat_llm is not None and callable(getattr(chat_llm, "invoke", None)) and (history or misconceptions):
             try:
@@ -157,15 +159,18 @@ class SleepTimeConsolidator:
                     f"Previous profile: {json.dumps(prev_profile, ensure_ascii=False)[:400]}\n"
                     f"Recent turns: {json.dumps(history[-5:], ensure_ascii=False)[:1000]}\n"
                     f"Active misconceptions: {json.dumps(misconceptions, ensure_ascii=False)[:500]}\n"
-                    f'Return strictly valid JSON: {{"learning_style":"intuitive|formal|balanced","recurring_misconceptions":["..."],"strengths":["..."],"summary":"{summary_spec}"}}'
+                    'Return strictly valid JSON: {"learning_style":"intuitive|formal|balanced","style_evidence_quote":"exact verbatim quote from a learner query justifying any learning_style change, or empty string","recurring_misconceptions":[{"detail":"...","evidence_quote":"exact verbatim quote or active misconception match"}],"strengths":["..."],"summary":"' + summary_spec + '"}'
                 )
                 raw = chat_llm.invoke(prompt)
                 parsed = parse_json_object(clean_think_tags(coerce_text_content(raw)))
+                sanitized = sanitize_profile_update(
+                    parsed=parsed,
+                    prev_profile=prev_profile,
+                    learner_queries=learner_queries,
+                    active_misconceptions=misconceptions,
+                )
                 profile = {
-                    "learning_style": str(parsed.get("learning_style") or prev_profile.get("learning_style") or "balanced"),
-                    "recurring_misconceptions": list(parsed.get("recurring_misconceptions") or misconceptions[:5]),
-                    "strengths": list(parsed.get("strengths") or prev_profile.get("strengths") or []),
-                    "summary": str(parsed.get("summary") or "").strip(),
+                    **sanitized,
                     "updated_reason": reason,
                 }
                 if self.graph_db is not None and hasattr(self.graph_db, "save_learner_profile"):

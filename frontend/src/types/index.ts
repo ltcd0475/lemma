@@ -360,6 +360,11 @@ export interface QuizQuestionItem {
   explanation: string;
   concept_id?: string;
   difficulty?: "easy" | "medium" | "hard";
+  image_url?: string | null;
+  figure_title?: string | null;
+  page_number?: number | null;
+  reference_quote?: string | null;
+  answer_cues?: string | null;
 }
 
 export interface GradingResultData {

@@ -189,6 +189,11 @@ class QuizQuestion(BaseModel):
     explanation: str = ""
     concept_id: Optional[str] = None
     difficulty: Literal["easy", "medium", "hard"] = "medium"
+    image_url: Optional[str] = None
+    figure_title: Optional[str] = None
+    page_number: Optional[int] = None
+    reference_quote: Optional[str] = None
+    answer_cues: Optional[str] = None
 
 
 class QuizPayload(BaseModel):

@@ -166,6 +166,7 @@ class Container:
                 critic_enabled=self.config.critic_enabled,
                 stream_agent_outputs=self.config.stream_agent_outputs,
                 sleep_consolidator=self.sleep_consolidator(),
+                asset_store=self.asset_store(),
             ),
         )
 

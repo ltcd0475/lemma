@@ -6,6 +6,7 @@ import time
 import uuid
 from typing import Any, Dict, Iterable, List, Optional
 
+from core.evidence_guard import persist_verified_misconception, verify_literal_evidence
 from core.i18n import normalize_lang, resolve_qa_response_lang, tr, tutor_language_rule
 from runtime.protocols import (
     StreamingBeatExtractor,
@@ -2207,11 +2208,19 @@ class RuntimeEngine:
 
         full_text = anchor_records[0]["page_content"]
         meta = anchor_records[0].get("metadata", {})
+        parsed_figures = meta.get("figures")
+        if not parsed_figures and meta.get("visual_figures_json"):
+            parsed_figures = parse_json_list(meta.get("visual_figures_json"))
+        parsed_pages = meta.get("page_images")
+        if not parsed_pages and meta.get("page_images_json"):
+            parsed_pages = parse_json_list(meta.get("page_images_json"))
         try:
             step_data = {
                 "step_title": target_section,
                 "content_focus": full_text[:2000],
                 "main_entities": _parse_concept_list(meta.get("main_entities") or meta.get("anchor_nodes")),
+                "figures": list(parsed_figures or []),
+                "page_images": list(parsed_pages or []),
             }
             quiz_kw: Dict[str, Any] = {
                 "user_id": user_id or "guest_01",
@@ -2351,7 +2360,7 @@ class RuntimeEngine:
                 "Unreviewed Student Steps:\n"
                 + ("\n".join(lines_desc) if lines_desc else "(Pure freehand ink snapshot attached)")
                 + "\n\nEvaluate correctness mathematically & conceptually. Output strictly valid JSON:\n"
-                f'{{"verdicts":[{{"id":"<item_id>","valid":true|false,"reason":"<6-10 {target_lang_name} words if invalid>","hint":"<1 gentle Socratic {target_lang_name} hint without spoiling answer>"}}],"ink_hint":"<only if pure freehand drawing shows a mistake ({target_lang_name})>"}}'
+                f'{{"verdicts":[{{"id":"<item_id>","valid":true|false,"reason":"<6-10 {target_lang_name} words if invalid>","hint":"<1 gentle Socratic {target_lang_name} hint without spoiling answer>","evidence_quote":"<exact verbatim expression substring from the student step if valid=false, else empty string>","concept":"<optional target concept name>"}}],"ink_hint":"<only if pure freehand drawing shows a mistake ({target_lang_name})>"}}'
             )
             try:
                 if clean_img:
@@ -2406,18 +2415,39 @@ class RuntimeEngine:
                                         f"Re-check step `{cp}` on your scratchpad.",
                                     )
                                     break
-                verdicts.append({"id": sid, "valid": is_valid, "reason": reason, "hint": hint})
+                verdicts.append({
+                    "id": sid,
+                    "valid": is_valid,
+                    "reason": reason,
+                    "hint": hint,
+                    "evidence_quote": "" if is_valid else raw_expr,
+                })
 
         board_actions: List[Dict[str, Any]] = []
         has_error = False
-        unrev_ids = {str(it.get("id") or "") for it in unreviewed}
+        unrev_by_id = {
+            str(it.get("id") or ""): str(it.get("latex") or it.get("text") or it.get("markdown") or "").strip()
+            for it in unreviewed
+        }
+        unrev_ids = set(unrev_by_id.keys())
         hint_messages: List[str] = []
         seq = 1
         for v in verdicts:
             tid = str(v.get("id") or "").strip()
             if not tid or tid not in unrev_ids:
                 continue
-            if v.get("valid", True):
+            step_expr = unrev_by_id.get(tid, "")
+            is_step_valid = bool(v.get("valid", True))
+            ev_quote = str(v.get("evidence_quote") or "").strip()
+            has_verified_quote = False
+            if not is_step_valid:
+                if "evidence_quote" in v:
+                    has_verified_quote = bool(ev_quote) and verify_literal_evidence(ev_quote, [step_expr], min_len=1)
+                    if not has_verified_quote:
+                        # Reject hallucinated / ungrounded scratchpad error claims
+                        is_step_valid = True
+
+            if is_step_valid:
                 ok_act = normalize_board_action(
                     {
                         "op": "emphasize",
@@ -2448,6 +2478,16 @@ class RuntimeEngine:
                     )
                 ).strip()
                 hint_messages.append(hint_txt)
+                concept_name = str(v.get("concept") or "").strip()
+                if has_verified_quote and concept_name and self.graph_db is not None:
+                    persist_verified_misconception(
+                        self.graph_db,
+                        concept_name,
+                        reason,
+                        user_id=user_id,
+                        evidence_quote=ev_quote,
+                        source="scratchpad",
+                    )
                 bad_act = normalize_board_action(
                     {
                         "op": "strike_out",
