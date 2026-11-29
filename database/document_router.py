@@ -21,6 +21,7 @@ from database.page_validator import PageBoundsValidator
 from database.ppt_ole_parser import extract_ppt_ole_slides
 
 logger = logging.getLogger(__name__)
+_UNSET = object()
 
 
 class DocumentRouter:
@@ -28,13 +29,15 @@ class DocumentRouter:
 
     def __init__(
         self,
-        gemini_extractor: Optional[GeminiStructureExtractor] = None,
+        gemini_extractor: Any = _UNSET,
         page_validator: Optional[PageBoundsValidator] = None,
         fallback_processor: Optional[MathAwareDocumentProcessor] = None,
         asset_store: Optional[Any] = None,
     ):
         """Initialize the router with extractor, page validator, fallback processor, and asset store."""
-        self.gemini_extractor = gemini_extractor or GeminiStructureExtractor()
+        self.gemini_extractor = (
+            GeminiStructureExtractor() if gemini_extractor is _UNSET else gemini_extractor
+        )
         self.page_validator = page_validator or PageBoundsValidator()
         self.fallback_processor = fallback_processor or MathAwareDocumentProcessor()
         self.asset_store = asset_store
@@ -234,6 +237,22 @@ class DocumentRouter:
         )
         return self.fallback_processor.process_markdown(clean_md)
 
+    @staticmethod
+    def _prepend_section_heading(title: str, body: str) -> str:
+        """Preserve meaningful section/slide titles inside body text after context stripping."""
+        t = (title or "").strip()
+        b = (body or "").strip()
+        if not b:
+            return f"## {t}" if t else ""
+        if not t or re.match(r"^Slide\s+\d+$", t, re.IGNORECASE):
+            return b
+        clean_t = re.sub(r"^Slide\s+\d+\s*:\s*", "", t, flags=re.IGNORECASE).strip() or t
+        first_line = b.splitlines()[0].strip().lstrip("#").strip()
+        first_l = first_line.lower()
+        if first_l.startswith(t.lower()) or first_l.startswith(clean_t.lower()):
+            return b
+        return f"## {t}\n\n{b}"
+
     def _process_pptx(
         self,
         file_bytes: bytes,
@@ -312,6 +331,7 @@ class DocumentRouter:
 
             if not slide_body:
                 slide_body = slide_title
+            slide_body = self._prepend_section_heading(slide_title, slide_body)
 
             if slide_title not in toc[topic]:
                 toc[topic].append(slide_title)
@@ -393,10 +413,11 @@ class DocumentRouter:
         for slide in slides:
             idx = int(slide.get("slide_number") or (len(toc[topic]) + 1))
             slide_title = str(slide.get("title") or f"Slide {idx}").strip()
-            slide_body = str(slide.get("body") or slide_title).strip()
+            raw_body = str(slide.get("body") or "").strip()
             notes_text = str(slide.get("notes") or "").strip()
             if notes_text:
-                slide_body = f"{slide_body}\n\n**Speaker Notes:**\n{notes_text}" if slide_body else f"**Speaker Notes:**\n{notes_text}"
+                raw_body = f"{raw_body}\n\n**Speaker Notes:**\n{notes_text}" if raw_body else f"**Speaker Notes:**\n{notes_text}"
+            slide_body = self._prepend_section_heading(slide_title, raw_body) or slide_title
 
             if slide_title not in toc[topic]:
                 toc[topic].append(slide_title)
@@ -498,6 +519,14 @@ class DocumentRouter:
         current_figures: List[Dict[str, Any]] = []
         fig_counter = 0
 
+        def _flush_docx_section() -> None:
+            if any(not b.lstrip().startswith("#") for b in current_blocks) or current_figures:
+                nodes_content.append(
+                    (current_chapter, current_section, current_subsection, list(current_blocks), list(current_figures))
+                )
+                current_blocks.clear()
+                current_figures.clear()
+
         for child in doc.element.body:
             if child.tag.endswith("}p"):
                 p = Paragraph(child, doc)
@@ -506,34 +535,23 @@ class DocumentRouter:
                 is_heading = False
                 if txt and "heading 1" in style_name:
                     is_heading = True
-                    if current_blocks or current_figures:
-                        nodes_content.append(
-                            (current_chapter, current_section, current_subsection, list(current_blocks), list(current_figures))
-                        )
-                        current_blocks = []
-                        current_figures = []
+                    _flush_docx_section()
+                    current_blocks.clear()
                     current_chapter = txt
                     current_section = f"{txt} (Overview)"
                     current_subsection = ""
+                    current_blocks.append(f"# {txt}")
                 elif txt and "heading 2" in style_name:
                     is_heading = True
-                    if current_blocks or current_figures:
-                        nodes_content.append(
-                            (current_chapter, current_section, current_subsection, list(current_blocks), list(current_figures))
-                        )
-                        current_blocks = []
-                        current_figures = []
+                    _flush_docx_section()
                     current_section = txt
                     current_subsection = ""
+                    current_blocks.append(f"## {txt}")
                 elif txt and "heading 3" in style_name:
                     is_heading = True
-                    if current_blocks or current_figures:
-                        nodes_content.append(
-                            (current_chapter, current_section, current_subsection, list(current_blocks), list(current_figures))
-                        )
-                        current_blocks = []
-                        current_figures = []
+                    _flush_docx_section()
                     current_subsection = txt
+                    current_blocks.append(f"### {txt}")
 
                 # Extract images AFTER heading switch so graphics on/adjacent to headings stay in the new section.
                 section_label = f"{current_section} > {current_subsection}" if current_subsection else current_section
@@ -675,7 +693,7 @@ class DocumentRouter:
                     pass
 
     @staticmethod
-    def _extract_pdf_page_text_ordered(page: Any) -> str:
+    def _extract_pdf_page_text_ordered(page: Any, *, total_pages: int = 1) -> str:
         """Extract PDF page text in reading order, separating 2-column blocks cleanly."""
         try:
             raw_blocks = page.get_text("blocks")
@@ -683,14 +701,19 @@ class DocumentRouter:
             raw_blocks = None
 
         if isinstance(raw_blocks, list):
-            text_blocks = [
-                b for b in raw_blocks
-                if isinstance(b, (list, tuple)) and len(b) >= 7 and b[6] == 0 and str(b[4] or "").strip()
-            ]
+            rect = getattr(page, "rect", None)
+            width = float(getattr(rect, "width", 595.0) or 595.0)
+            height = float(getattr(rect, "height", 842.0) or 842.0)
+            text_blocks: List[Any] = []
+            for b in raw_blocks:
+                if not (isinstance(b, (list, tuple)) and len(b) >= 7 and b[6] == 0 and str(b[4] or "").strip()):
+                    continue
+                txt_b = str(b[4]).strip()
+                if total_pages >= 3 and (float(b[3]) <= height * 0.065 or float(b[1]) >= height * 0.935):
+                    if re.match(r"^(?:page\s*)?\d{1,4}(?:\s*/\s*\d{1,4})?$", txt_b, re.IGNORECASE):
+                        continue
+                text_blocks.append(b)
             if text_blocks:
-                rect = getattr(page, "rect", None)
-                width = float(getattr(rect, "width", 595.0) or 595.0)
-                height = float(getattr(rect, "height", 842.0) or 842.0)
                 top_banners: List[Any] = []
                 bottom_banners: List[Any] = []
                 body_blocks: List[Any] = []
@@ -749,7 +772,7 @@ class DocumentRouter:
                 h = float(getattr(rect, "height", 842.0) or 842.0)
                 if w > h * 1.12:
                     landscape_count += 1
-                txt = self._extract_pdf_page_text_ordered(page)
+                txt = self._extract_pdf_page_text_ordered(page, total_pages=total_pages)
                 page_texts.append(txt)
                 word_counts.append(len(txt.split()))
                 first_ln = txt.splitlines()[0].strip() if txt.strip() else ""
@@ -899,80 +922,114 @@ class DocumentRouter:
                 })
                 global_seq_id += 1
 
+        page_cache: Dict[int, str] = {}
+        for p_num in range(1, pdf_doc.page_count + 1):
+            try:
+                txt = self._extract_pdf_page_text_ordered(
+                    pdf_doc[p_num - 1], total_pages=pdf_doc.page_count
+                )
+                if txt and txt.strip():
+                    page_cache[p_num] = txt.strip()
+            except Exception:
+                pass
+
         def get_pages_text(start_p: int, end_p: int) -> str:
-            texts = []
             s = max(1, min(start_p, pdf_doc.page_count))
             e = max(s, min(end_p, pdf_doc.page_count))
-            for p_num in range(s, e + 1):
-                try:
-                    p = pdf_doc[p_num - 1]
-                    t = self._extract_pdf_page_text_ordered(p)
-                    if t and t.strip():
-                        texts.append(t.strip())
-                except Exception:
-                    pass
-            return "\n\n".join(texts)
+            return "\n\n".join(page_cache[p] for p in range(s, e + 1) if page_cache.get(p))
 
-        def partition_page_text_by_titles(
-            page_num: int,
-            nodes: List[Any],
-        ) -> Dict[str, str]:
-            """Partition text of a single physical page among candidate nodes based on their titles.
+        def find_title_pos(page_text: str, titles: List[str], min_pos: int) -> int:
+            tail = page_text[min_pos:]
+            if not tail:
+                return -1
+            cleaned: List[str] = []
+            for raw_t in titles:
+                t = " ".join(str(raw_t or "").split())
+                if t and t not in cleaned:
+                    cleaned.append(t)
 
-            Preserves preamble text before the first section heading in the first chunk,
-            and handles partial title matches without discarding unmatched sections.
-            """
-            p_idx = max(1, min(page_num, pdf_doc.page_count)) - 1
-            try:
-                page_text = self._extract_pdf_page_text_ordered(pdf_doc[p_idx])
-            except Exception:
-                return {}
+            # Pass 1: Line-start heading match (avoids mid-sentence prose false positives)
+            best_pos: Optional[int] = None
+            for t in cleaned:
+                words = t.split()
+                lengths = [len(words)] + [k for k in (4, 3, 2, 1) if k < len(words)]
+                for k in lengths:
+                    cand = " ".join(words[:k])
+                    if k == 1 and len(words) > 1 and not (
+                        re.match(r"^\d+(?:\.\d+)*\.?$", cand) or len(cand) >= 4
+                    ):
+                        continue
+                    pat_body = re.sub(r"\s+", r"\\s+", re.escape(cand))
+                    m = re.search(rf"(?im)^[ \t#*]*{pat_body}(?=\s|$|[:.\-])", tail)
+                    if m:
+                        abs_idx = min_pos + m.start()
+                        if best_pos is None or abs_idx < best_pos:
+                            best_pos = abs_idx
+                        break
+            if best_pos is not None:
+                return best_pos
 
-            if not page_text or not page_text.strip():
-                return {}
-
-            locations = []
+            # Pass 2: Fallback substring match >= min_pos
             lower_page = page_text.lower()
-            for node in nodes:
-                node_title = getattr(node, "title", None) or getattr(node, "name", "")
-                title = node_title.strip()
-                if not title:
+            for t in cleaned:
+                words = t.split()
+                lengths = [len(words)] + [k for k in (4, 3, 2, 1) if k < len(words)]
+                for k in lengths:
+                    if k == 1 and len(words) > 1 and not (
+                        re.match(r"^\d+(?:\.\d+)*\.?$", words[0]) or len(words[0]) >= 4
+                    ):
+                        continue
+                    short = " ".join(words[:k]).lower()
+                    idx = lower_page.find(short, min_pos)
+                    if idx != -1:
+                        if best_pos is None or idx < best_pos:
+                            best_pos = idx
+                        break
+            return best_pos if best_pos is not None else -1
+
+        def partition_ordered_leaves(leaf_items: List[Dict[str, Any]]) -> None:
+            """Assign disjoint page slices to ordered leaf units, splitting every shared boundary page."""
+            if not leaf_items:
+                return
+            for item in leaf_items:
+                s = max(1, min(int(item["start_page"]), pdf_doc.page_count))
+                e = max(s, min(int(item["end_page"]), pdf_doc.page_count))
+                item["start_page"] = s
+                item["end_page"] = e
+                item["parts"] = []
+
+            for p in range(1, pdf_doc.page_count + 1):
+                raw_page = page_cache.get(p) or ""
+                if not raw_page:
                     continue
-                # Try exact case-insensitive match
-                idx = lower_page.find(title.lower())
-                if idx != -1:
-                    locations.append((idx, title, node))
-                else:
-                    # Fallback to word prefix match (4, 3, 2, or 1 words)
-                    words = title.split()
-                    for count in (4, 3, 2, 1):
-                        if len(words) >= count:
-                            short_title = " ".join(words[:count]).lower()
-                            idx = lower_page.find(short_title)
-                            if idx != -1:
-                                locations.append((idx, title, node))
-                                break
+                active = [it for it in leaf_items if it["start_page"] <= p <= it["end_page"]]
+                if not active:
+                    continue
+                if len(active) == 1:
+                    active[0]["parts"].append(raw_page)
+                    continue
 
-            # Deduplicate by title, preserving earliest occurrence
-            unique_locations = []
-            seen_titles = set()
-            locations.sort(key=lambda x: x[0])
-            for idx, title, node in locations:
-                if title not in seen_titles:
-                    seen_titles.add(title)
-                    unique_locations.append((idx, title, node))
+                min_search = 0
+                if active[0]["start_page"] == p:
+                    pos_0 = find_title_pos(raw_page, active[0]["search_titles"], 0)
+                    if pos_0 != -1:
+                        min_search = pos_0 + 1
 
-            result = {}
-            if unique_locations:
-                for i, (idx, title, node) in enumerate(unique_locations):
-                    # CRITICAL FIX: start_idx is 0 for first section on page to preserve preamble
-                    start_idx = 0 if i == 0 else idx
-                    end_idx = unique_locations[i + 1][0] if i + 1 < len(unique_locations) else len(page_text)
-                    chunk_text = page_text[start_idx:end_idx].strip()
-                    if chunk_text:
-                        result[title] = chunk_text
+                cuts: List[Tuple[int, int]] = [(0, 0)]
+                prev_pos = 0
+                for j in range(1, len(active)):
+                    search_from = max(prev_pos, min_search)
+                    pos_j = find_title_pos(raw_page, active[j]["search_titles"], search_from)
+                    if pos_j != -1:
+                        cuts.append((j, pos_j))
+                        prev_pos = pos_j
+                        min_search = pos_j + 1
 
-            return result
+                for c_idx, (leaf_idx, start_off) in enumerate(cuts):
+                    end_off = cuts[c_idx + 1][1] if c_idx + 1 < len(cuts) else len(raw_page)
+                    piece = raw_page[start_off:end_off].strip()
+                    if piece:
+                        active[leaf_idx]["parts"].append(piece)
 
         if doc_type == DocumentType.SLIDE:
             # SLIDE: Topic > Slide Title (1 atomic chunk per slide)
@@ -999,195 +1056,94 @@ class DocumentRouter:
                         end_page=section.end_page,
                     )
 
-        elif doc_type == DocumentType.BOOK:
-            # BOOK: Deep Chapter > Section > Subsection slicing
+        else:
+            # BOOK & PAPER: Boundary-aware leaf slicing (zero cross-section overlap on shared pages)
+            is_book = doc_type == DocumentType.BOOK
+            doc_type_str = "BOOK" if is_book else "PAPER"
+            leaf_items: List[Dict[str, Any]] = []
+
             for chapter in structure.hierarchy:
                 chap_name = chapter.name
-                if chap_name not in toc:
-                    toc[chap_name] = []
+                sections = chapter.sections or []
+                if not sections:
+                    leaf_items.append({
+                        "chapter": chap_name if is_book else doc_title,
+                        "section_label": chap_name,
+                        "start_page": chapter.start_page,
+                        "end_page": chapter.end_page,
+                        "search_titles": [chap_name],
+                        "extra_meta": None,
+                    })
+                    continue
 
-                for section in chapter.sections:
+                for sec_idx, section in enumerate(sections):
                     sec_name = section.title
                     subsections = section.subsections or []
-
                     if subsections:
-                        # CRITICAL FIX: Group same-page subsections by page number to support
-                        # multiple distinct single-page subsection groups in the same section.
-                        page_to_subs: Dict[int, List[SubSectionNode]] = {}
-                        for s in subsections:
-                            if s.start_page == s.end_page:
-                                page_to_subs.setdefault(s.start_page, []).append(s)
-
-                        same_page_map: Dict[str, str] = {}
-                        for p_num, p_subs in page_to_subs.items():
-                            if len(p_subs) > 1 or any(sb.is_same_page for sb in p_subs):
-                                partitioned = partition_page_text_by_titles(p_num, p_subs)
-                                same_page_map.update(partitioned)
-
                         for sub_idx_in_sec, sub in enumerate(subsections):
-                            sub_title = sub.title
-                            full_sec_path = f"{sec_name} > {sub_title}"
-
-                            if sub_title in same_page_map and same_page_map[sub_title]:
-                                sub_text = same_page_map[sub_title]
-                            else:
-                                sub_text = get_pages_text(sub.start_page, sub.end_page)
-
-                            if not sub_text.strip():
-                                sub_text = f"{full_sec_path}\n[Pages {sub.start_page}-{sub.end_page}]"
-
-                            if full_sec_path not in toc[chap_name]:
-                                toc[chap_name].append(full_sec_path)
-
-                            emit_sub_chunks(
-                                chapter=chap_name,
-                                section_label=full_sec_path,
-                                raw_text=sub_text,
-                                document_type="BOOK",
-                                start_page=sub.start_page,
-                                end_page=sub.end_page,
-                                extra_meta={
+                            full_sec_path = f"{sec_name} > {sub.title}"
+                            search_titles = []
+                            if (
+                                not is_book
+                                and sec_idx == 0
+                                and sub_idx_in_sec == 0
+                                and chapter.start_page == sub.start_page
+                            ):
+                                search_titles.append(chap_name)
+                            if sub_idx_in_sec == 0 and section.start_page == sub.start_page:
+                                search_titles.append(sec_name)
+                            search_titles.append(sub.title)
+                            leaf_items.append({
+                                "chapter": chap_name,
+                                "section_label": full_sec_path,
+                                "start_page": sub.start_page,
+                                "end_page": sub.end_page,
+                                "search_titles": search_titles,
+                                "extra_meta": {
                                     "parent_section": sec_name,
-                                    "subsection_title": sub_title,
+                                    "subsection_title": sub.title,
                                     "subsection_index": sub_idx_in_sec,
                                     "section_start_page": section.start_page,
                                     "section_end_page": section.end_page,
                                 },
-                            )
+                            })
                     else:
-                        sec_text = get_pages_text(section.start_page, section.end_page)
-                        if not sec_text.strip():
-                            sec_text = f"{sec_name}\n[Pages {section.start_page}-{section.end_page}]"
+                        search_titles = []
+                        if not is_book and sec_idx == 0 and chapter.start_page == section.start_page:
+                            search_titles.append(chap_name)
+                        search_titles.append(sec_name)
+                        leaf_items.append({
+                            "chapter": chap_name,
+                            "section_label": sec_name,
+                            "start_page": section.start_page,
+                            "end_page": section.end_page,
+                            "search_titles": search_titles,
+                            "extra_meta": None,
+                        })
 
-                        if sec_name not in toc[chap_name]:
-                            toc[chap_name].append(sec_name)
+            partition_ordered_leaves(leaf_items)
 
-                        emit_sub_chunks(
-                            chapter=chap_name,
-                            section_label=sec_name,
-                            raw_text=sec_text,
-                            document_type="BOOK",
-                            start_page=section.start_page,
-                            end_page=section.end_page,
-                        )
+            for item in leaf_items:
+                chap = item["chapter"]
+                label = item["section_label"]
+                if chap not in toc:
+                    toc[chap] = []
+                if label not in toc[chap]:
+                    toc[chap].append(label)
 
-        else:
-            # PAPER: [Pedagogical Context: {Paper Title} > {Section}]
-            paper_title = doc_title
+                raw_text = "\n\n".join(item["parts"]).strip()
+                if not raw_text:
+                    raw_text = f"{label}\n[Pages {item['start_page']}-{item['end_page']}]"
 
-            # Pre-partition root chapters sharing a single physical page (when chapters lack child sections)
-            chap_page_map: Dict[str, str] = {}
-            chap_by_page: Dict[int, List[Any]] = {}
-            for chap in structure.hierarchy:
-                if not chap.sections and chap.start_page == chap.end_page:
-                    chap_by_page.setdefault(chap.start_page, []).append(chap)
-            for p_num, c_nodes in chap_by_page.items():
-                if len(c_nodes) > 1:
-                    chap_page_map.update(partition_page_text_by_titles(p_num, c_nodes))
-
-            for chapter in structure.hierarchy:
-                major_sec = chapter.name
-                if not chapter.sections:
-                    if major_sec in chap_page_map and chap_page_map[major_sec]:
-                        sec_text = chap_page_map[major_sec]
-                    else:
-                        sec_text = get_pages_text(chapter.start_page, chapter.end_page)
-
-                    if not sec_text.strip():
-                        sec_text = f"{major_sec}\n[Pages {chapter.start_page}-{chapter.end_page}]"
-
-                    if paper_title not in toc:
-                        toc[paper_title] = []
-                    if major_sec not in toc[paper_title]:
-                        toc[paper_title].append(major_sec)
-
-                    emit_sub_chunks(
-                        chapter=paper_title,
-                        section_label=major_sec,
-                        raw_text=sec_text,
-                        document_type="PAPER",
-                        start_page=chapter.start_page,
-                        end_page=chapter.end_page,
-                    )
-                else:
-                    if major_sec not in toc:
-                        toc[major_sec] = []
-
-                    # Pre-partition sibling sections sharing the same physical page
-                    sec_page_map: Dict[str, str] = {}
-                    sec_by_page: Dict[int, List[Any]] = {}
-                    for s in chapter.sections:
-                        if not s.subsections and s.start_page == s.end_page:
-                            sec_by_page.setdefault(s.start_page, []).append(s)
-                    for p_num, s_nodes in sec_by_page.items():
-                        if len(s_nodes) > 1 or any(sn.is_same_page for sn in s_nodes):
-                            sec_page_map.update(partition_page_text_by_titles(p_num, s_nodes))
-
-                    for section in chapter.sections:
-                        sec_name = section.title
-                        subsections = section.subsections or []
-
-                        if subsections:
-                            # Pre-partition sibling subsections sharing the same physical page
-                            sub_page_map: Dict[str, str] = {}
-                            sub_by_page: Dict[int, List[SubSectionNode]] = {}
-                            for sub in subsections:
-                                if sub.start_page == sub.end_page:
-                                    sub_by_page.setdefault(sub.start_page, []).append(sub)
-                            for p_num, sub_nodes in sub_by_page.items():
-                                if len(sub_nodes) > 1 or any(sb.is_same_page for sb in sub_nodes):
-                                    sub_page_map.update(partition_page_text_by_titles(p_num, sub_nodes))
-
-                            for sub_idx_in_sec, sub in enumerate(subsections):
-                                sub_name = sub.title
-                                full_sec = f"{sec_name} > {sub_name}"
-
-                                if sub_name in sub_page_map and sub_page_map[sub_name]:
-                                    sub_text = sub_page_map[sub_name]
-                                else:
-                                    sub_text = get_pages_text(sub.start_page, sub.end_page)
-
-                                if not sub_text.strip():
-                                    sub_text = f"{full_sec}\n[Pages {sub.start_page}-{sub.end_page}]"
-
-                                if full_sec not in toc[major_sec]:
-                                    toc[major_sec].append(full_sec)
-
-                                emit_sub_chunks(
-                                    chapter=major_sec,
-                                    section_label=full_sec,
-                                    raw_text=sub_text,
-                                    document_type="PAPER",
-                                    start_page=sub.start_page,
-                                    end_page=sub.end_page,
-                                    extra_meta={
-                                        "parent_section": sec_name,
-                                        "subsection_title": sub_name,
-                                        "subsection_index": sub_idx_in_sec,
-                                        "section_start_page": section.start_page,
-                                        "section_end_page": section.end_page,
-                                    },
-                                )
-                        else:
-                            if sec_name in sec_page_map and sec_page_map[sec_name]:
-                                sec_text = sec_page_map[sec_name]
-                            else:
-                                sec_text = get_pages_text(section.start_page, section.end_page)
-
-                            if not sec_text.strip():
-                                sec_text = f"{sec_name}\n[Pages {section.start_page}-{section.end_page}]"
-
-                            if sec_name not in toc[major_sec]:
-                                toc[major_sec].append(sec_name)
-
-                            emit_sub_chunks(
-                                chapter=major_sec,
-                                section_label=sec_name,
-                                raw_text=sec_text,
-                                document_type="PAPER",
-                                start_page=section.start_page,
-                                end_page=section.end_page,
-                            )
+                emit_sub_chunks(
+                    chapter=chap,
+                    section_label=label,
+                    raw_text=raw_text,
+                    document_type=doc_type_str,
+                    start_page=item["start_page"],
+                    end_page=item["end_page"],
+                    extra_meta=item["extra_meta"],
+                )
 
         return final_documents, toc
 

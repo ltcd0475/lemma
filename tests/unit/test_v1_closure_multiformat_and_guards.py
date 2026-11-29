@@ -23,6 +23,7 @@ import pptx
 from pptx.util import Inches
 import pytest
 
+from agents.assessment_agents import QuizAgent
 from agents.base import BaseAgent
 from api.dependencies import get_learning_app
 from api.app import create_app
@@ -35,6 +36,8 @@ from core.evidence_guard import (
     verify_literal_evidence,
 )
 from core.schemas import (
+    AgentTask,
+    BlackboardState,
     ChapterOrTopicNode,
     DocumentStructure,
     DocumentType,
@@ -49,7 +52,7 @@ from database.ppt_ole_parser import build_minimal_ppt_ole_bytes, extract_ppt_ole
 from database.semantic_dag import Neo4jManager
 from runtime.agent_runtime import MultiAgentRuntime
 from runtime.engine import RuntimeEngine, SupportAgent
-from runtime.protocols import slice_section_into_beats
+from runtime.protocols import parse_json_object, slice_section_into_beats
 from runtime.sleep_consolidator import SleepTimeConsolidator
 
 
@@ -814,3 +817,239 @@ def test_source_cropped_visual_practice_on_chalkboard_and_quiz(tmp_path):
     assert questions[0]["image_url"].startswith("/api/assets/")
     assert questions[0]["page_number"] == 1
     assert "tần số cộng hưởng" in questions[0]["reference_quote"]
+
+
+def test_document_router_explicit_none_stays_offline():
+    router_off = DocumentRouter(gemini_extractor=None, page_validator=PageBoundsValidator())
+    assert router_off.gemini_extractor is None
+    router_default = DocumentRouter(page_validator=PageBoundsValidator())
+    assert router_default.gemini_extractor is not None
+
+
+def test_pdf_multipage_boundary_partitioning_eliminates_duplicate_overlap(tmp_path):
+    pdf_doc = fitz.open()
+    p1 = pdf_doc.new_page(width=612, height=792)
+    p1.insert_text((50, 70), "3.1 Intro\nEncoder stack overview.\n3.2 Attention\nScaled dot-product attention begins.")
+    p2 = pdf_doc.new_page(width=612, height=792)
+    p2.insert_text((50, 70), "Attention middle page equations Q K V.")
+    p3 = pdf_doc.new_page(width=612, height=792)
+    p3.insert_text((50, 70), "Attention tail summary on page three.\n3.3 Feed-Forward\nTwo linear transformations.\n3.4 Embeddings\nWeight tying across softmax.")
+    pdf_bytes = pdf_doc.tobytes()
+    pdf_doc.close()
+
+    mock_gemini = MagicMock()
+    mock_gemini.extract_structure.return_value = DocumentStructure(
+        document_type=DocumentType.PAPER,
+        document_title="Transformer Paper",
+        total_pages=3,
+        hierarchy=[
+            ChapterOrTopicNode(
+                name="3 Model Architecture",
+                start_page=1,
+                end_page=3,
+                sections=[
+                    SectionNode(title="3.1 Intro", start_page=1, end_page=1),
+                    SectionNode(title="3.2 Attention", start_page=1, end_page=3),
+                    SectionNode(title="3.3 Feed-Forward", start_page=3, end_page=3),
+                    SectionNode(title="3.4 Embeddings", start_page=3, end_page=3),
+                ],
+            )
+        ],
+    )
+    router = DocumentRouter(gemini_extractor=mock_gemini, page_validator=PageBoundsValidator())
+    chunks, _ = router.process_document(file_bytes=pdf_bytes, filename="paper_overlap.pdf")
+    by_sec = {c["metadata"]["Section"]: c["page_content"].split("]\n\n", 1)[-1] for c in chunks}
+
+    assert "Encoder stack overview" in by_sec["3.1 Intro"]
+    assert "Scaled dot-product" not in by_sec["3.1 Intro"]
+    assert "Attention middle page" in by_sec["3.2 Attention"]
+    assert "Attention tail summary" in by_sec["3.2 Attention"]
+    assert "Two linear transformations" not in by_sec["3.2 Attention"]
+    assert "Two linear transformations" in by_sec["3.3 Feed-Forward"]
+    assert "Weight tying" not in by_sec["3.3 Feed-Forward"]
+    assert "Weight tying across softmax" in by_sec["3.4 Embeddings"]
+    assert "Two linear transformations" not in by_sec["3.4 Embeddings"]
+
+
+def test_crop_from_page_image_and_visual_practice_never_overwrite_existing_assets(tmp_path):
+    store = AssetStore(base_dir=tmp_path / "assets")
+    doc_dir = store._doc_dir("slides.pdf")
+    page_path = doc_dir / "page_3.png"
+    Image.new("RGB", (800, 600), color=(240, 240, 240)).save(page_path)
+
+    res = store.crop_from_page_image(
+        file_name="slides.pdf",
+        page_number=3,
+        box_2d=[100, 100, 500, 500],
+        crop_id="page_3",
+    )
+    assert res is not None
+    crop_url, crop_path = res
+    assert not crop_url.endswith("/page_3.png")
+    assert "_crop_" in crop_path
+    with Image.open(page_path) as orig:
+        assert orig.size == (800, 600)
+
+    fig_path = doc_dir / "sec_0_fig_1.png"
+    Image.new("RGB", (300, 300), color=(20, 40, 60)).save(fig_path)
+    fig_url = f"{store.url_prefix}/{store.doc_slug('slides.pdf')}/sec_0_fig_1.png"
+    resolved = resolve_visual_exercise_source(
+        asset_store=store,
+        file_name="slides.pdf",
+        visual_spec={
+            "figure_id": "sec_0_fig_1",
+            "page_number": 3,
+            "box_2d": [100, 100, 500, 900],
+            "reference_quote": "Diagram overview of the classifier.",
+        },
+        section_figures=[{
+            "figure_id": "sec_0_fig_1",
+            "page_number": 3,
+            "box_2d": [50, 50, 800, 950],
+            "image_url": fig_url,
+            "local_path": str(fig_path),
+            "title": "Linear Classifier",
+            "caption": "Schematic.",
+        }],
+        page_images=[{"page_number": 3, "image_url": f"{store.url_prefix}/{store.doc_slug('slides.pdf')}/page_3.png", "local_path": str(page_path)}],
+        section_markdown="Diagram overview of the classifier.",
+        expected_answer="3072",
+        crop_prefix="quiz_1",
+    )
+    assert resolved is not None
+    assert resolved["image_url"] == fig_url
+    assert resolved["box_2d"] == [50, 50, 800, 950]
+    with Image.open(fig_path) as kept_fig:
+        assert kept_fig.size == (300, 300)
+
+
+def test_quiz_agent_excludes_bare_page_images_and_box_2d_schema():
+    prompts = []
+
+    def _capture_llm(messages):
+        sys_txt = messages[0][1] if isinstance(messages[0], tuple) else messages[0].content
+        hum_txt = messages[1][1] if isinstance(messages[1], tuple) else messages[1].content
+        prompts.append((sys_txt, hum_txt))
+        return SimpleNamespace(content=json.dumps({
+            "title": "Quiz",
+            "questions": [{
+                "question": "Q1?",
+                "options": ["A", "B", "C", "D"],
+                "answer_idx": 0,
+                "explanation": "A",
+                "concept_id": "C1",
+                "difficulty": "easy",
+            }],
+        }))
+
+    agent = QuizAgent(llm_service=SimpleNamespace(chat_llm=SimpleNamespace(invoke=_capture_llm)), tools={})
+    task = AgentTask(task_id="t1", agent_name="quiz_agent", instruction="Create 1 question")
+
+    # 1. Bare page_images without visual_figures -> must NOT expose visual catalog or visual_source schema
+    bb_no_figs = BlackboardState(
+        lesson_goal="Test",
+        macro_context="Text only lesson.",
+        target_concepts=["C1"],
+        artifacts={"visual_figures": [], "page_images": [{"page_number": 1, "image_url": "/api/assets/d/page_1.png"}]},
+    )
+    agent.run(task, bb_no_figs)
+    assert "[AVAILABLE VISUAL FIGURES" not in prompts[0][1]
+    assert '"visual_source"' not in prompts[0][0]
+
+    # 2. With visual_figures -> exposes figure_id catalog, NEVER exposes box_2d guessing example
+    bb_with_figs = BlackboardState(
+        lesson_goal="Test",
+        macro_context="Diagram lesson.",
+        target_concepts=["C1"],
+        artifacts={"visual_figures": [{"figure_id": "sec_1_fig_1", "page_number": 2, "title": "Transformer", "caption": "Arch"}]},
+    )
+    agent.run(task, bb_with_figs)
+    assert "figure_id=sec_1_fig_1" in prompts[1][1]
+    assert '"box_2d":' not in prompts[1][0]
+    assert "[100, 100, 500, 900]" not in prompts[1][0]
+
+
+def test_office_pptx_ppt_and_docx_preserve_titles_in_body_after_strip():
+    router = DocumentRouter(gemini_extractor=None, page_validator=PageBoundsValidator())
+
+    prs = pptx.Presentation()
+    sl = prs.slides.add_slide(prs.slide_layouts[1])
+    sl.shapes.title.text = "Attention Mechanism"
+    sl.placeholders[1].text = "Computes weighted value sums."
+    pptx_buf = io.BytesIO()
+    prs.save(pptx_buf)
+    pptx_chunks, _ = router.process_document(file_bytes=pptx_buf.getvalue(), filename="deck.pptx")
+    pptx_body = pptx_chunks[0]["page_content"].split("]\n\n", 1)[-1]
+    assert "Attention Mechanism" in pptx_body
+
+    ppt_bytes = build_minimal_ppt_ole_bytes([("Linear Classifier", "Maps pixels to class scores.", "")])
+    ppt_chunks, _ = router.process_document(file_bytes=ppt_bytes, filename="legacy.ppt")
+    ppt_body = ppt_chunks[0]["page_content"].split("]\n\n", 1)[-1]
+    assert "Linear Classifier" in ppt_body
+
+    doc = docx.Document()
+    doc.add_heading("Chapter 1: Foundations", level=1)
+    doc.add_heading("1.1 Eigenvalues", level=2)
+    doc.add_heading("1.1.1 Definition", level=3)
+    doc.add_paragraph("Every square matrix has a spectrum.")
+    docx_buf = io.BytesIO()
+    doc.save(docx_buf)
+    docx_chunks, _ = router.process_document(file_bytes=docx_buf.getvalue(), filename="notes.docx")
+    docx_body = docx_chunks[0]["page_content"].split("]\n\n", 1)[-1]
+    assert "# Chapter 1: Foundations" in docx_body
+    assert "## 1.1 Eigenvalues" in docx_body
+    assert "### 1.1.1 Definition" in docx_body
+
+
+def test_ingestion_resolve_abs_page_and_multipanel_stitching():
+    assert IngestionService._resolve_abs_page(2, 3, 5) == 4
+    assert IngestionService._resolve_abs_page(4, 3, 5) == 4
+    assert IngestionService._resolve_abs_page(12, 3, 5) == 5
+
+    assert AssetStore.normalize_box_2d([[100, 100, 400, 500], [450, 120, 800, 600]]) == (100, 100, 800, 600)
+
+    stitched = IngestionService._stitch_window_extractions(
+        [
+            {
+                "win_start": 8,
+                "win_end": 11,
+                "data": {
+                    "rich_markdown": "Part 1",
+                    "figures": [{"title": "Fig A", "page_offset": 2, "box_2d": [[100, 100, 400, 500], [420, 120, 700, 550]]}],
+                },
+            },
+            {
+                "win_start": 12,
+                "win_end": 15,
+                "data": {
+                    "rich_markdown": "Part 2",
+                    "figures": [{"title": "Fig B", "page_offset": 1, "box_2d": [150, 200, 600, 610]}],
+                },
+            },
+        ],
+        section_start_page=8,
+    )
+    assert len(stitched["figures"]) == 2
+    assert stitched["figures"][0]["box_2d"] == [100, 100, 700, 550]
+    assert stitched["figures"][0]["page_offset"] == 2
+    assert stitched["figures"][1]["page_offset"] == 5
+
+
+def test_parse_json_object_mixed_latex_escapes_and_missing_opening_quote():
+    malformed = (
+        '{\n'
+        '  "main_entities": ["Eigenvalue"],\n'
+        '  "teaching_beats": [\n'
+        '    {\n'
+        '      "beat_id": "beat_1",\n'
+        '      "title": "Trị riêng",\n'
+        '      title_en": "Eigenvalue"\n'
+        '    }\n'
+        '  ],\n'
+        '  "rich_markdown": "Solve $\\\\det(A - \\\\lambda I) = 0$ where \\underline{x} \\neq 0."\n'
+        '}'
+    )
+    parsed = parse_json_object(malformed)
+    assert parsed["teaching_beats"][0]["title_en"] == "Eigenvalue"
+    assert "\\lambda" in parsed["rich_markdown"]
+    assert "\\underline" in parsed["rich_markdown"]

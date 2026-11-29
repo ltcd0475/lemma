@@ -43,17 +43,14 @@ class QuizAgent(BaseAgent):
                 visual_catalog_lines.append(
                     f"- figure_id={fig.get('figure_id')} | page={fig.get('page_number')} | title={fig.get('title', '')} | caption={str(fig.get('caption') or '')[:120]}"
                 )
-        for pg in page_images[:8]:
-            if isinstance(pg, dict) and pg.get("page_number") is not None:
-                visual_catalog_lines.append(f"- page_number={pg.get('page_number')} | image_url={pg.get('image_url', '')}")
         has_visuals = bool(visual_catalog_lines)
         visual_schema_line = (
-            ',\n      "visual_source": {"figure_id": "optional_id", "page_number": 1, "box_2d": [100, 100, 500, 900], "reference_quote": "exact quote from lesson"}'
+            ',\n      "visual_source": {"figure_id": "<figure_id_from_list>", "page_number": 1, "reference_quote": "exact quote from lesson"}'
             if has_visuals
             else ""
         )
         visual_rule_line = (
-            "\n- When visual assets are available and help frame a situational diagram/table question, optionally attach `visual_source` citing a literal `reference_quote` from the lesson (do not use `visual_source` on trivial text-only facts)."
+            "\n- When visual assets are available in [AVAILABLE VISUAL FIGURES & PAGES] and help frame a situational diagram/table question, optionally attach `visual_source` reusing an exact `figure_id` and `page_number` with a literal `reference_quote` from the lesson (never invent `box_2d` coordinates; omit `box_2d`, and do not use `visual_source` on trivial text-only facts)."
             if has_visuals
             else ""
         )

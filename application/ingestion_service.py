@@ -336,7 +336,21 @@ class IngestionService:
         }]
 
     @staticmethod
+    def _resolve_abs_page(raw_offset: Any, start_page: int, end_page: Optional[int] = None) -> int:
+        offset = int(raw_offset or 1)
+        s = max(1, int(start_page or 1))
+        e = max(s, int(end_page)) if end_page else None
+        if e is not None and offset > (e - s + 1) and s <= offset <= e:
+            abs_page = offset
+        else:
+            abs_page = max(1, s + offset - 1)
+        if e is not None:
+            abs_page = min(e, max(s, abs_page))
+        return abs_page
+
+    @classmethod
     def _stitch_window_extractions(
+        cls,
         window_outputs: list[dict[str, Any]],
         section_start_page: int,
     ) -> dict[str, Any]:
@@ -357,6 +371,7 @@ class IngestionService:
 
         for win in window_outputs:
             win_start = int(win.get("win_start") or section_start_page)
+            win_end = int(win.get("win_end") or 0) or None
             data = win.get("data") or {}
             md = str(data.get("rich_markdown") or "").strip()
             if md:
@@ -365,15 +380,22 @@ class IngestionService:
             for raw_fig in data.get("figures") or []:
                 if not isinstance(raw_fig, dict):
                     continue
-                local_offset = int(raw_fig.get("page_offset", 1) or 1)
-                abs_page = max(1, win_start + local_offset - 1)
+                abs_page = cls._resolve_abs_page(raw_fig.get("page_offset", 1), win_start, win_end)
                 global_offset = max(1, abs_page - section_start_page + 1)
-                box = tuple(raw_fig.get("box_2d") or [])
-                fig_key = (abs_page, box)
+                norm_box = AssetStore.normalize_box_2d(raw_fig.get("box_2d"))
+                box_key: tuple[Any, ...] = (
+                    norm_box
+                    if norm_box is not None
+                    else (json.dumps(raw_fig.get("box_2d"), sort_keys=True, default=str),)
+                )
+                fig_key = (abs_page, box_key)
                 if fig_key in seen_figs:
                     continue
                 seen_figs.add(fig_key)
-                figures.append({**raw_fig, "page_offset": global_offset})
+                fig_copy = {**raw_fig, "page_offset": global_offset}
+                if norm_box is not None:
+                    fig_copy["box_2d"] = list(norm_box)
+                figures.append(fig_copy)
 
             for ent in data.get("main_entities") or []:
                 clean_ent = str(ent or "").strip()
@@ -529,17 +551,33 @@ class IngestionService:
             subsection_titles=list(win.get("subsection_titles") or []),
         )
         if isinstance(mm_res, dict) and mm_res.get("knowledge_graph") is not None:
-            return {"mode": "multimodal", "win_start": int(win.get("start_page") or 1), "data": mm_res}
+            return {
+                "mode": "multimodal",
+                "win_start": int(win.get("start_page") or 1),
+                "win_end": int(win.get("end_page") or win.get("start_page") or 1),
+                "data": mm_res,
+            }
 
         if not is_text_fallback_allowed:
-            return {"mode": "skip", "win_start": int(win.get("start_page") or 1), "data": {}}
+            return {
+                "mode": "skip",
+                "win_start": int(win.get("start_page") or 1),
+                "win_end": int(win.get("end_page") or win.get("start_page") or 1),
+                "data": {},
+            }
 
         text = str(win.get("text") or "")
         dag_res = self.llm_service.extract_section_curriculum_and_dag(
             text, existing_nodes=existing_nodes
         )
         questions = self.llm_service.generate_hypothetical_questions(text, num_questions=5)
-        return {"mode": "text", "win_start": int(win.get("start_page") or 1), "data": dag_res, "questions": questions}
+        return {
+            "mode": "text",
+            "win_start": int(win.get("start_page") or 1),
+            "win_end": int(win.get("end_page") or win.get("start_page") or 1),
+            "data": dag_res,
+            "questions": questions,
+        }
 
     def _prepare_section_windows_with_bytes(
         self,
@@ -588,6 +626,7 @@ class IngestionService:
         chapter_name = meta.get("Chapter", "Unknown")
         full_section_text = str(section.get("page_content") or "")
         sec_start = int(meta.get("start_page") or 1)
+        sec_end = int(meta.get("end_page") or sec_start)
         section_figures = list(meta.get("figures") or [])
         page_images = list(meta.get("page_images") or [])
         raw_subsections = list(meta.get("subsections") or [])
@@ -616,6 +655,7 @@ class IngestionService:
                     file_name=file_name,
                     section_idx=section_index,
                     start_page=sec_start,
+                    end_page=sec_end,
                     detected_figures=detected_figs,
                 )
                 if cropped_figs:
@@ -811,6 +851,7 @@ class IngestionService:
         section_idx: int,
         start_page: int,
         detected_figures: list[dict[str, Any]],
+        end_page: Optional[int] = None,
     ) -> list[dict[str, Any]]:
         """Crop 250-DPI figure PNGs from PDF pages and transform hotspot boxes to figure coordinates."""
         if pdf_doc is None or self.asset_store is None or not detected_figures:
@@ -820,8 +861,9 @@ class IngestionService:
         for f_idx, raw_fig in enumerate(detected_figures, 1):
             if not isinstance(raw_fig, dict):
                 continue
-            page_offset = int(raw_fig.get("page_offset", 1) or 1)
-            abs_page = max(1, start_page + page_offset - 1)
+            abs_page = self._resolve_abs_page(raw_fig.get("page_offset", 1), start_page, end_page)
+            if getattr(pdf_doc, "page_count", 0):
+                abs_page = min(int(pdf_doc.page_count), max(1, abs_page))
             raw_box = raw_fig.get("box_2d")
             fig_id = f"sec_{section_idx}_fig_{f_idx}"
             crop_res = self.asset_store.crop_pdf_figure(

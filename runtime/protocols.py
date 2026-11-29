@@ -232,7 +232,6 @@ def repair_truncated_json(text: str) -> str:
 
 def _sanitize_json_string_content(text: str) -> str:
     """Escape raw control chars and invalid backslash escapes inside JSON strings."""
-    valid_escapes = {'"', "\\", "/", "b", "f", "n", "r", "t", "u"}
     escaped = []
     in_string = False
     idx = 0
@@ -260,11 +259,22 @@ def _sanitize_json_string_content(text: str) -> str:
 
         if in_string and char == "\\":
             next_char = text[idx + 1] if idx + 1 < len(text) else ""
-            if next_char and next_char in valid_escapes:
-                escaped.append(char)
-            else:
-                # Convert LaTeX-ish invalid JSON escapes like \c, \d, \( into literal backslashes.
+            if next_char == "\\":
                 escaped.append("\\\\")
+                idx += 2
+                continue
+            if next_char == "u":
+                hex4 = text[idx + 2 : idx + 6]
+                if len(hex4) == 4 and all(c in "0123456789abcdefABCDEF" for c in hex4):
+                    escaped.append(text[idx : idx + 6])
+                    idx += 6
+                    continue
+            elif next_char and next_char in {'"', "/", "b", "f", "n", "r", "t"}:
+                escaped.append("\\" + next_char)
+                idx += 2
+                continue
+            # Single unescaped backslash (e.g. \lambda, \underline): double it cleanly.
+            escaped.append("\\\\")
             idx += 1
             continue
 
@@ -283,8 +293,21 @@ def parse_json_object(text: str) -> Dict[str, Any]:
         try:
             parsed = json.loads(candidate, strict=False)
         except json.JSONDecodeError:
-            repaired = repair_truncated_json(_sanitize_json_string_content(candidate))
-            parsed = json.loads(repaired, strict=False)
+            pre_repaired = re.sub(
+                r'([{\[,]\s*)([A-Za-z_][A-Za-z0-9_]*)"\s*:',
+                r'\1"\2":',
+                candidate,
+            )
+            repaired = repair_truncated_json(_sanitize_json_string_content(pre_repaired))
+            try:
+                parsed = json.loads(repaired, strict=False)
+            except json.JSONDecodeError:
+                repaired = re.sub(
+                    r'(?<!\\)\\(?!["\\/bfnrt]|u[0-9a-fA-F]{4})',
+                    r'\\\\',
+                    repaired,
+                )
+                parsed = json.loads(repaired, strict=False)
 
     if not isinstance(parsed, dict):
         raise ValueError("Expected a JSON object from model output.")

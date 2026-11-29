@@ -16,8 +16,8 @@ class GraphNode(BaseModel):
     name: str = Field(description="Canonical singular Academic English concept name (e.g., 'Gradient Descent')")
     name_vn: Optional[str] = Field(default=None, description="Concise friendly Vietnamese label for UI display")
     aliases: List[str] = Field(default_factory=list, description="Alternative English/Vietnamese aliases or acronyms")
-    type: str = Field(description="Type/category of the node (e.g., graph, matrix, concept, algorithm)")
-    description: str = Field(description="A very short description (1 sentence) of the concept based on the text")
+    type: str = Field(default="concept", description="Type/category of the node (e.g., graph, matrix, concept, algorithm)")
+    description: str = Field(default="", description="A very short description (1 sentence) of the concept based on the text")
 
     @model_validator(mode="before")
     @classmethod
@@ -29,13 +29,52 @@ class GraphNode(BaseModel):
             out["name"] = out.get("name_en") or out.get("canonical_name") or out.get("id") or ""
         if out.get("name_vn") is None and out.get("display_label"):
             out["name_vn"] = out.get("display_label")
+        if not out.get("type"):
+            out["type"] = "concept"
+        if out.get("description") is None:
+            out["description"] = ""
+        if not isinstance(out.get("aliases"), list):
+            out["aliases"] = []
         return out
 
 class GraphEdge(BaseModel):
     """Defines the relationships between GraphNodes."""
     source: str
-    relation: str = Field(description="Strictly use: PREREQUISITE_OF, RELATES_TO, PART_OF, DESCRIBES")
+    relation: str = Field(default="RELATES_TO", description="Strictly use: PREREQUISITE_OF, RELATES_TO, PART_OF, DESCRIBES")
     target: str
+
+
+def _sanitize_kg_payload(raw_kg: Any) -> Dict[str, List[Dict[str, Any]]]:
+    """Filter malformed graph items from live LLM JSON so valid extraction slices never drop."""
+    kg = raw_kg if isinstance(raw_kg, dict) else {}
+    nodes: List[Dict[str, Any]] = []
+    for raw_n in kg.get("nodes") or []:
+        if not isinstance(raw_n, dict):
+            continue
+        name = str(raw_n.get("name") or raw_n.get("name_en") or raw_n.get("canonical_name") or raw_n.get("id") or "").strip()
+        if not name:
+            continue
+        nodes.append({
+            **raw_n,
+            "name": name,
+            "type": str(raw_n.get("type") or "concept").strip() or "concept",
+            "description": str(raw_n.get("description") or "").strip(),
+            "aliases": [str(a).strip() for a in (raw_n.get("aliases") or []) if str(a).strip()]
+            if isinstance(raw_n.get("aliases"), list)
+            else [],
+        })
+
+    edges: List[Dict[str, Any]] = []
+    for raw_e in kg.get("edges") or []:
+        if not isinstance(raw_e, dict):
+            continue
+        src = str(raw_e.get("source") or "").strip()
+        tgt = str(raw_e.get("target") or "").strip()
+        if not src or not tgt:
+            continue
+        rel = str(raw_e.get("relation") or "RELATES_TO").strip() or "RELATES_TO"
+        edges.append({"source": src, "relation": rel, "target": tgt})
+    return {"nodes": nodes, "edges": edges}
 
 class KnowledgeGraph(BaseModel):
     """Standard Ontology container for the DAG extraction task."""
@@ -151,6 +190,7 @@ class LLMService(ILLMService):
 
         try:
             parsed_dict = parse_json_object(raw_content)
+            parsed_dict["knowledge_graph"] = _sanitize_kg_payload(parsed_dict.get("knowledge_graph"))
             validated_data = SectionExtraction(**parsed_dict)
             return validated_data.model_dump()
         except Exception as e:
@@ -394,12 +434,12 @@ Perform ALL 5 tasks in ONE valid JSON response:
 1. "rich_markdown": Reconstruct the COMPLETE educational content of this section into clean Markdown without dropping details.
    - Convert ALL mathematical equations/symbols into valid KaTeX LaTeX ($...$ inline, $$...$$ block).
    - Convert ALL tables into clean Markdown tables.{subsection_hint}
-2. "figures": Detect EVERY visual figure, diagram, chart, architecture schematic, or large equation box visible in the pages/images.
+2. "figures": Detect EVERY visual figure, diagram, chart, architecture schematic, or large equation box visible in the attached pages/images.
    - "title": concise title (e.g. "Hình 1: Kiến trúc Transformer").
    - "caption": 1-sentence description of what the figure illustrates.
-   - "page_offset": 1-based page index INSIDE this slice (1 for first page of slice, 2 for second, etc.).
-   - "box_2d": normalized bounding box [ymin, xmin, ymax, xmax] on 0..1000 scale on that page.
-   - "hotspots": list of key semantic sub-components inside that figure, each with {{"id": "hs_1", "label": "...", "box_2d": [ymin, xmin, ymax, xmax]}} normalized 0..1000 relative to the figure's box.
+   - "page_offset": 1-based page index INSIDE this attached slice ONLY (1 for first page of slice, 2 for second, etc.; NEVER use the global textbook page number).
+   - "box_2d": tight normalized bounding box [ymin, xmin, ymax, xmax] on 0..1000 scale on that page enclosing the whole diagram, axes, and labels cleanly without bleeding into surrounding body prose.
+   - "hotspots": list of key semantic sub-components inside that figure, each with {{"id": "hs_1", "label": "...", "box_2d": [ymin, xmin, ymax, xmax]}} normalized 0..1000 on the SAME full-page coordinate frame inside the parent figure's `box_2d`.
 3. "main_entities": singular Canonical Academic English concept names in this section.
 4. "teaching_beats": 1 to 4 semantic teaching beat anchors [{{"beat_id": "beat_1", "title": "Tiêu đề chặng tiếng Việt", "title_en": "Concise English beat title", "archetype": "intuition|definition_formula|derivation_proof|worked_example|algorithm_trace|comparison|synthesis", "start_anchor": "Exact 6-10 words starting this beat in rich_markdown", "needs_simulation": false}}] (NEVER split mid-proof or mid-example).
 5. "knowledge_graph": {{"nodes": [{{"name": "Canonical Singular English Name", "name_vn": "Nhãn Tiếng Việt Thân Thiện", "aliases": ["..."], "type": "...", "description": "..."}}], "edges": [{{"source": "Canonical English A", "relation": "PREREQUISITE_OF|RELATES_TO|PART_OF|DESCRIBES|VERSUS|EXEMPLIFIES|APPLIED_IN", "target": "Canonical English B"}}]}}
@@ -434,10 +474,10 @@ rich_markdown, figures, main_entities, teaching_beats, knowledge_graph, qa_pairs
 
             parsed = parse_json_object(raw_text)
             validated = SectionExtraction(
-                main_entities=list(parsed.get("main_entities") or []),
-                teaching_roadmap=list(parsed.get("teaching_roadmap") or []),
-                teaching_beats=list(parsed.get("teaching_beats") or []),
-                knowledge_graph=parsed.get("knowledge_graph") or {"nodes": [], "edges": []},
+                main_entities=[str(e).strip() for e in (parsed.get("main_entities") or []) if str(e).strip()],
+                teaching_roadmap=[r for r in (parsed.get("teaching_roadmap") or []) if isinstance(r, dict)],
+                teaching_beats=[b for b in (parsed.get("teaching_beats") or []) if isinstance(b, dict)],
+                knowledge_graph=_sanitize_kg_payload(parsed.get("knowledge_graph")),
             )
             result = validated.model_dump()
             result["rich_markdown"] = str(parsed.get("rich_markdown") or "").strip()

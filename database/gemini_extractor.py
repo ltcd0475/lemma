@@ -49,7 +49,7 @@ class GeminiStructureExtractor:
     def __init__(
         self,
         api_key: Optional[str] = None,
-        model_name: str = "gemini-2.5-flash",
+        model_name: Optional[str] = None,
         client: Optional[Any] = None,
     ):
         """Initialize the extractor with optional API key, model name, or pre-configured client."""
@@ -59,7 +59,10 @@ class GeminiStructureExtractor:
             or os.environ.get("GOOGLE_API_KEY", "")
             or os.environ.get("GEMINI_API_KEY", "")
         )
-        self.model_name = model_name
+        provider = str(getattr(settings, "llm_provider", "gemini") or "gemini").lower()
+        cfg_model = str(getattr(settings, "llm_model_name", "") or "").strip()
+        default_model = cfg_model if (provider == "gemini" and cfg_model) else "gemini-2.5-flash"
+        self.model_name = str(model_name or default_model).strip() or "gemini-2.5-flash"
         self._client = client
 
     def _get_client(self) -> Optional[Any]:
@@ -115,29 +118,41 @@ class GeminiStructureExtractor:
                 temperature=0.0,
             )
 
-            logger.info(
-                f"[GeminiStructureExtractor] Calling {self.model_name} for multimodal document structure extraction..."
-            )
-            response = client.models.generate_content(
-                model=self.model_name,
-                contents=[pdf_part, prompt],
-                config=config,
-            )
+            candidates = [self.model_name]
+            if self.model_name != "gemini-2.5-flash":
+                candidates.append("gemini-2.5-flash")
 
-            # Retrieve structured result
-            if hasattr(response, "parsed") and response.parsed is not None:
-                if isinstance(response.parsed, DocumentStructure):
-                    return response.parsed
-                if isinstance(response.parsed, dict):
-                    return DocumentStructure.model_validate(response.parsed)
+            last_exc: Optional[Exception] = None
+            for cand_model in candidates:
+                try:
+                    logger.info(
+                        f"[GeminiStructureExtractor] Calling {cand_model} for multimodal document structure extraction..."
+                    )
+                    response = client.models.generate_content(
+                        model=cand_model,
+                        contents=[pdf_part, prompt],
+                        config=config,
+                    )
+                    if hasattr(response, "parsed") and response.parsed is not None:
+                        if isinstance(response.parsed, DocumentStructure):
+                            return response.parsed
+                        if isinstance(response.parsed, dict):
+                            return DocumentStructure.model_validate(response.parsed)
 
-            if hasattr(response, "text") and response.text:
-                clean_text = response.text.strip()
-                if clean_text.startswith("```"):
-                    clean_text = re.sub(r"^```(?:json)?\s*", "", clean_text)
-                    clean_text = re.sub(r"\s*```$", "", clean_text)
-                return DocumentStructure.model_validate_json(clean_text)
+                    if hasattr(response, "text") and response.text:
+                        clean_text = response.text.strip()
+                        if clean_text.startswith("```"):
+                            clean_text = re.sub(r"^```(?:json)?\s*", "", clean_text)
+                            clean_text = re.sub(r"\s*```$", "", clean_text)
+                        return DocumentStructure.model_validate_json(clean_text)
+                except Exception as inner_exc:
+                    last_exc = inner_exc
+                    logger.warning(
+                        f"[GeminiStructureExtractor] Model {cand_model} failed ({inner_exc}); trying fallback if available."
+                    )
 
+            if last_exc is not None:
+                raise last_exc
             logger.warning(
                 "[GeminiStructureExtractor] Response did not contain parsed DocumentStructure or text."
             )

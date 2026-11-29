@@ -103,11 +103,12 @@ def resolve_visual_exercise_source(
         )
 
     effective_page = page_num or (matched_fig.get("page_number") if isinstance(matched_fig, dict) else None)
-    effective_box = box_2d or (
-        matched_fig.get("box_2d")
+    matched_box = (
+        list(matched_fig["box_2d"])
         if isinstance(matched_fig, dict) and isinstance(matched_fig.get("box_2d"), (list, tuple)) and len(matched_fig["box_2d"]) == 4
         else None
     )
+    effective_box = matched_box or box_2d
 
     caption_text = " ".join(
         part
@@ -152,8 +153,10 @@ def resolve_visual_exercise_source(
     )
     page_img_ref = str((page_entry or {}).get("local_path") or (page_entry or {}).get("image_url") or "")
 
-    image_url = ""
-    local_path = ""
+    image_url = str((matched_fig or {}).get("image_url") or "").strip()
+    local_path = str((matched_fig or {}).get("local_path") or "").strip()
+    if isinstance(matched_fig, dict) and matched_fig.get("figure_id"):
+        fig_id = str(matched_fig["figure_id"]).strip()
     final_box = list(effective_box) if effective_box is not None else None
 
     if cue_status == "visible" and mask_caption_leaks and effective_box is not None and effective_page is not None and asset_store is not None and hasattr(asset_store, "crop_from_page_image"):
@@ -175,7 +178,14 @@ def resolve_visual_exercise_source(
 
     if not image_url and box_2d is not None and effective_page is not None and asset_store is not None and hasattr(asset_store, "crop_from_page_image"):
         crop_key = hashlib.md5(f"{crop_prefix}_{effective_page}_{box_2d}".encode("utf-8")).hexdigest()[:8]
-        crop_id = fig_id or f"{crop_prefix}_p{effective_page}_{crop_key}"
+        raw_fig_id = str(fig_id or "").strip()
+        is_bare_page_id = raw_fig_id.startswith("page_") and raw_fig_id[5:].isdigit()
+        safe_fig_id = (
+            raw_fig_id
+            if (raw_fig_id and not is_bare_page_id and raw_fig_id.startswith(f"{crop_prefix}_"))
+            else f"{crop_prefix}_p{effective_page}_{crop_key}"
+        )
+        crop_id = safe_fig_id
         cropped = asset_store.crop_from_page_image(
             file_name=file_name,
             page_number=int(effective_page),
@@ -186,11 +196,6 @@ def resolve_visual_exercise_source(
         if cropped:
             image_url, local_path = cropped
             fig_id = crop_id
-
-    if not image_url and isinstance(matched_fig, dict):
-        image_url = str(matched_fig.get("image_url") or "").strip()
-        local_path = str(matched_fig.get("local_path") or "").strip()
-        fig_id = str(matched_fig.get("figure_id") or fig_id).strip()
 
     if not image_url and page_img_ref and str((page_entry or {}).get("image_url") or "").strip():
         image_url = str((page_entry or {}).get("image_url") or "").strip()

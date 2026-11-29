@@ -30,10 +30,26 @@ class AssetStore:
         path.mkdir(parents=True, exist_ok=True)
         return path
 
-    @staticmethod
-    def normalize_box_2d(box_2d: Any) -> Optional[Tuple[int, int, int, int]]:
-        """Clamp ``[ymin, xmin, ymax, xmax]`` to ``0..1000`` and ensure non-degenerate bounds."""
-        if not isinstance(box_2d, (list, tuple)) or len(box_2d) != 4:
+    @classmethod
+    def normalize_box_2d(cls, box_2d: Any) -> Optional[Tuple[int, int, int, int]]:
+        """Clamp ``[ymin, xmin, ymax, xmax]`` (or merge multi-panel nested boxes) to ``0..1000``."""
+        if not isinstance(box_2d, (list, tuple)) or not box_2d:
+            return None
+        if all(isinstance(item, (list, tuple)) for item in box_2d):
+            sub_boxes = []
+            for item in box_2d:
+                nb = cls.normalize_box_2d(item)
+                if nb is not None:
+                    sub_boxes.append(nb)
+            if not sub_boxes:
+                return None
+            box_2d = [
+                min(b[0] for b in sub_boxes),
+                min(b[1] for b in sub_boxes),
+                max(b[2] for b in sub_boxes),
+                max(b[3] for b in sub_boxes),
+            ]
+        if len(box_2d) != 4:
             return None
         try:
             y1, x1, y2, x2 = (int(round(float(v))) for v in box_2d)
@@ -66,8 +82,8 @@ class AssetStore:
         outer_box: Sequence[int | float],
     ) -> List[int]:
         """Map a page-relative box inside ``outer_box`` to cropped ``0..1000`` coordinates."""
-        inner = cls.normalize_box_2d(list(inner_box))
-        outer = cls.normalize_box_2d(list(outer_box))
+        inner = cls.normalize_box_2d(inner_box)
+        outer = cls.normalize_box_2d(outer_box)
         if inner is None:
             return [0, 0, 1000, 1000]
         if outer is None:
@@ -148,7 +164,7 @@ class AssetStore:
         """Crop a normalized ``[ymin, xmin, ymax, xmax]`` region from a PDF page at high DPI."""
         if pdf_doc is None or getattr(pdf_doc, "page_count", 0) <= 0:
             return None
-        bounds = self.normalize_box_2d(list(box_2d))
+        bounds = self.normalize_box_2d(box_2d)
         if bounds is None:
             return None
 
@@ -160,7 +176,7 @@ class AssetStore:
         rect_h = float(page.rect.height)
         y1, x1, y2, x2 = bounds
 
-        pad = 6.0
+        pad = 10.0
         clip = fitz.Rect(
             max(0.0, (x1 / 1000.0) * rect_w - pad),
             max(0.0, (y1 / 1000.0) * rect_h - pad),
@@ -195,7 +211,7 @@ class AssetStore:
         if source_path is None:
             return None
 
-        bounds = self.normalize_box_2d(list(box_2d))
+        bounds = self.normalize_box_2d(box_2d)
         if bounds is None:
             return None
 
@@ -216,7 +232,15 @@ class AssetStore:
             cropped = img.crop((left, top, right, bottom))
             safe_id = re.sub(r"[^a-zA-Z0-9_-]+", "_", crop_id).strip("_") or "crop"
             slug = self.doc_slug(file_name)
-            out_path = self._doc_dir(file_name) / f"{safe_id}.png"
+            doc_dir = self._doc_dir(file_name)
+            out_path = doc_dir / f"{safe_id}.png"
+            img_filename = getattr(img, "filename", None)
+            same_as_source = bool(
+                img_filename and type(out_path)(img_filename).resolve() == out_path.resolve()
+            )
+            if re.fullmatch(r"page_\d+", safe_id) or same_as_source:
+                safe_id = f"{safe_id}_crop_{left}_{top}_{right}_{bottom}"
+                out_path = doc_dir / f"{safe_id}.png"
             cropped.save(str(out_path))
             return f"{self.url_prefix}/{slug}/{safe_id}.png", str(out_path)
 
