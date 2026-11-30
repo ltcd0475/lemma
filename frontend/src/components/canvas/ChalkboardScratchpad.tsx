@@ -63,7 +63,7 @@ interface ChalkboardScratchpadProps {
   onAskInkSnapshot: (annotatedImageB64: string) => void;
   onAskFigureInk?: (annotatedImageB64: string, figureId: string) => void;
   onSubmitBlank?: (answer: string, item?: BoardActionItem) => void;
-  onJumpToSource?: (opts: { section?: string; pageNumber?: number }) => void;
+  onJumpToSource?: (opts: { section?: string; pageNumber?: number; sourceFile?: string }) => void;
   onCreateStudentSheet?: () => void;
   onDeleteStudentSheet?: (sheetId: string) => void;
   onAddStudentScratchItem?: (rawInput: string) => void;
@@ -117,7 +117,7 @@ interface PinnedFigureCardProps {
   onToggleSelect: () => void;
   onAskBoardElement: (item: BoardActionItem, customQuestion?: string) => void;
   onAskFigureInk?: (annotatedImageB64: string, figureId: string) => void;
-  onJumpToSource?: (opts: { section?: string; pageNumber?: number }) => void;
+  onJumpToSource?: (opts: { section?: string; pageNumber?: number; sourceFile?: string }) => void;
 }
 
 const PinnedFigureCard: React.FC<PinnedFigureCardProps> = ({
@@ -158,8 +158,8 @@ const PinnedFigureCard: React.FC<PinnedFigureCardProps> = ({
   const activeVis = previewVis || item.visual_action || null;
   const isSocraticTarget = Boolean(
     socraticTargetFigureId &&
-      item.figure_id &&
-      socraticTargetFigureId === item.figure_id
+    item.figure_id &&
+    socraticTargetFigureId === item.figure_id
   );
   const isStudentCrop = item.source_kind === "student";
 
@@ -242,23 +242,21 @@ const PinnedFigureCard: React.FC<PinnedFigureCardProps> = ({
 
   return (
     <div
-      className={`p-4 rounded-2xl border space-y-3 transition-all ${
-        isSocraticTarget
+      className={`p-4 rounded-2xl border space-y-3 transition-all ${isSocraticTarget
           ? "bg-[#EFF6FF]/60 border-[#2563EB] ring-2 ring-[#2563EB]/20"
           : isSelected
             ? "bg-white border-[#2563EB] ring-2 ring-[#2563EB]/15"
             : "bg-white border-[#CBD5E1]"
-      }`}
+        }`}
     >
       {/* Header */}
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div className="flex items-center gap-2 min-w-0">
           <span
-            className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[11px] font-semibold border ${
-              isStudentCrop
+            className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[11px] font-semibold border ${isStudentCrop
                 ? "bg-[#0B0D12] border-[#0B0D12] text-white"
                 : "bg-[#EFF6FF] border-[#BFDBFE] text-[#1D4ED8]"
-            }`}
+              }`}
           >
             {isStudentCrop ? (
               <Scissors className="w-3 h-3" strokeWidth={1.75} />
@@ -277,7 +275,11 @@ const PinnedFigureCard: React.FC<PinnedFigureCardProps> = ({
             <button
               type="button"
               onClick={() =>
-                onJumpToSource({ section: item.section_ref || undefined, pageNumber: pageNum })
+                onJumpToSource({
+                  section: item.section_ref || undefined,
+                  pageNumber: pageNum,
+                  sourceFile: item.source_file || matchedFig?.source_file || undefined,
+                })
               }
               className="inline-flex items-center gap-1 px-2 py-0.5 rounded-lg bg-[#EFF6FF] hover:bg-[#1D4ED8] border border-[#BFDBFE] text-[11px] font-medium text-[#1D4ED8] hover:text-white transition-colors"
             >
@@ -290,11 +292,10 @@ const PinnedFigureCard: React.FC<PinnedFigureCardProps> = ({
             <button
               type="button"
               onClick={() => setFigDrawMode((v) => !v)}
-              className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-lg text-[11px] font-medium border transition-colors ${
-                figDrawMode
+              className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-lg text-[11px] font-medium border transition-colors ${figDrawMode
                   ? "bg-[#0B0D12] border-[#0B0D12] text-white"
                   : "bg-[#F8FAFC] border-[#E2E7F0] text-[#4B5565] hover:text-[#0B0D12]"
-              }`}
+                }`}
             >
               <PenTool className="w-3 h-3" strokeWidth={1.75} />
               <span>{figDrawMode ? tx("Tắt bút", "Pen Off") : tx("Khoanh hình", "Draw Ink")}</span>
@@ -334,9 +335,8 @@ const PinnedFigureCard: React.FC<PinnedFigureCardProps> = ({
                 type="button"
                 onClick={() => setFigPenColor(c)}
                 style={{ backgroundColor: c }}
-                className={`w-4 h-4 rounded-full border border-white ${
-                  figPenColor === c ? "ring-2 ring-[#2563EB] scale-110" : ""
-                }`}
+                className={`w-4 h-4 rounded-full border border-white ${figPenColor === c ? "ring-2 ring-[#2563EB] scale-110" : ""
+                  }`}
               />
             ))}
             <button
@@ -365,9 +365,8 @@ const PinnedFigureCard: React.FC<PinnedFigureCardProps> = ({
         <div
           ref={stageRef}
           onClick={handleStageClick}
-          className={`relative w-full rounded-lg bg-[#F8FAFC] ${
-            isSocraticTarget && !figDrawMode ? "cursor-crosshair" : ""
-          }`}
+          className={`relative w-full rounded-lg bg-[#F8FAFC] ${isSocraticTarget && !figDrawMode ? "cursor-crosshair" : ""
+            }`}
         >
           <img
             ref={imgRef}
@@ -971,8 +970,7 @@ export const ChalkboardScratchpad: React.FC<ChalkboardScratchpadProps> = ({
             return (
               <div
                 key={sheet.sheet_id}
-                className={`inline-flex items-center rounded-lg text-[11px] font-medium transition-all border overflow-hidden ${
-                  isActive
+                className={`inline-flex items-center rounded-lg text-[11px] font-medium transition-all border overflow-hidden ${isActive
                     ? isStuSheet
                       ? "bg-[#1D4ED8] border-[#1D4ED8] text-white font-semibold"
                       : isSideSheet
@@ -983,7 +981,7 @@ export const ChalkboardScratchpad: React.FC<ChalkboardScratchpadProps> = ({
                       : isSideSheet
                         ? "bg-[#EFF6FF] border-[#93C5FD] text-[#1D4ED8] hover:border-[#1D4ED8]"
                         : "bg-white border-[#E2E7F0] text-[#4B5565] hover:text-[#0B0D12] hover:border-[#CBD5E1]"
-                }`}
+                  }`}
               >
                 <button
                   type="button"
@@ -1008,9 +1006,8 @@ export const ChalkboardScratchpad: React.FC<ChalkboardScratchpadProps> = ({
                       delete sheetInkMapRef.current[sheet.sheet_id];
                       onDeleteStudentSheet(sheet.sheet_id);
                     }}
-                    className={`pr-1.5 pl-0.5 py-1 transition-colors ${
-                      isActive ? "text-white/80 hover:text-white" : "text-[#1D4ED8] hover:text-[#BE123C]"
-                    }`}
+                    className={`pr-1.5 pl-0.5 py-1 transition-colors ${isActive ? "text-white/80 hover:text-white" : "text-[#1D4ED8] hover:text-[#BE123C]"
+                      }`}
                   >
                     <X className="w-3 h-3" strokeWidth={2} />
                   </button>
@@ -1049,11 +1046,10 @@ export const ChalkboardScratchpad: React.FC<ChalkboardScratchpadProps> = ({
               setDrawingMode((v) => !v);
               setInkTool("pen");
             }}
-            className={`flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-[11px] font-medium border whitespace-nowrap transition-colors ${
-              drawingMode
+            className={`flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-[11px] font-medium border whitespace-nowrap transition-colors ${drawingMode
                 ? "bg-[#0B0D12] border-[#0B0D12] text-white"
                 : "bg-white border-[#CBD5E1] text-[#0B0D12] hover:bg-[#F5F7FA]"
-            }`}
+              }`}
           >
             <PenTool className="w-3.5 h-3.5" strokeWidth={1.75} />
             <span>{drawingMode ? tx("Xong nét vẽ", "Done Ink") : tx("Bút viết", "Pen")}</span>
@@ -1071,19 +1067,17 @@ export const ChalkboardScratchpad: React.FC<ChalkboardScratchpadProps> = ({
                   }}
                   style={{ backgroundColor: col }}
                   aria-label={`${tx("Chọn màu bút", "Pen color")} ${col}`}
-                  className={`w-4 h-4 rounded-full border border-white ${
-                    inkTool === "pen" && penColor === col ? "ring-2 ring-[#2563EB] scale-110" : ""
-                  }`}
+                  className={`w-4 h-4 rounded-full border border-white ${inkTool === "pen" && penColor === col ? "ring-2 ring-[#2563EB] scale-110" : ""
+                    }`}
                 />
               ))}
               <button
                 type="button"
                 onClick={() => setInkTool((t) => (t === "eraser" ? "pen" : "eraser"))}
-                className={`inline-flex items-center gap-1 px-2 py-1 rounded-lg border text-[11px] font-medium ${
-                  inkTool === "eraser"
+                className={`inline-flex items-center gap-1 px-2 py-1 rounded-lg border text-[11px] font-medium ${inkTool === "eraser"
                     ? "bg-[#EFF6FF] border-[#2563EB] text-[#1D4ED8]"
                     : "bg-white border-[#E2E7F0] text-[#4B5565] hover:text-[#0B0D12]"
-                }`}
+                  }`}
                 title={tx("Tẩy từng nét bút trên bảng", "Erase individual strokes on board")}
               >
                 <Eraser className="w-3.5 h-3.5" strokeWidth={1.75} />
@@ -1168,11 +1162,10 @@ export const ChalkboardScratchpad: React.FC<ChalkboardScratchpadProps> = ({
                 "Gia sư tự quan sát im lặng sau 10 giây ngừng tay trên tờ nháp (đúng tích xanh êm, sai mới gợi ý nhẹ)",
                 "Tutor silently reviews after 10s of inactivity (green check if correct, gentle hint if off track)"
               )}
-              className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl border text-xs font-medium whitespace-nowrap transition-colors ${
-                ambientCopilotEnabled
+              className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl border text-xs font-medium whitespace-nowrap transition-colors ${ambientCopilotEnabled
                   ? "bg-[#EFF6FF] border-[#93C5FD] text-[#1D4ED8]"
                   : "bg-white border-[#CBD5E1] text-[#4B5565] hover:text-[#0B0D12]"
-              }`}
+                }`}
             >
               <Eye className="w-3.5 h-3.5 shrink-0" strokeWidth={1.75} />
               <span>
@@ -1246,9 +1239,8 @@ export const ChalkboardScratchpad: React.FC<ChalkboardScratchpadProps> = ({
             persistActiveSheetInk();
             setInkRevision((r) => r + 1);
           }}
-          className={`absolute inset-0 w-full h-full touch-none ${
-            drawingMode ? "z-30 cursor-crosshair pointer-events-auto" : "z-20 pointer-events-none"
-          }`}
+          className={`absolute inset-0 w-full h-full touch-none ${drawingMode ? "z-30 cursor-crosshair pointer-events-auto" : "z-20 pointer-events-none"
+            }`}
         />
 
         {!activeSheet || activeSheet.items.length === 0 ? (
@@ -1275,9 +1267,9 @@ export const ChalkboardScratchpad: React.FC<ChalkboardScratchpadProps> = ({
             const hookQuestion =
               lang === "en"
                 ? (currentSectionDetail?.questions || []).find((q) => isEnQuery(q)) ||
-                  (currentSectionDetail?.questions || [])[0]
+                (currentSectionDetail?.questions || [])[0]
                 : (currentSectionDetail?.questions || []).find((q) => !isEnQuery(q)) ||
-                  (currentSectionDetail?.questions || [])[0];
+                (currentSectionDetail?.questions || [])[0];
             const rawConcepts = (currentSectionDetail?.main_entities || []).slice(0, 4);
             const displayConcepts = rawConcepts.map((cid) => {
               const matched = graphNodes.find(
@@ -1303,12 +1295,12 @@ export const ChalkboardScratchpad: React.FC<ChalkboardScratchpadProps> = ({
                     </h4>
                     <p className="text-sm text-[#4B5565] max-w-xl mx-auto leading-relaxed">
                       {(lang === "en" && hookQuestion && isEnQuery(hookQuestion)) ||
-                      (lang === "vi" && hookQuestion && !isEnQuery(hookQuestion))
+                        (lang === "vi" && hookQuestion && !isEnQuery(hookQuestion))
                         ? hookQuestion
                         : tx(
-                            `Điều gì quyết định bản chất của ${firstConcept}, và khi thông số thay đổi thì trạng thái sẽ biến thiên ra sao?`,
-                            `What governs ${firstConcept}, and how does its state transform as parameters vary?`
-                          )}
+                          `Điều gì quyết định bản chất của ${firstConcept}, và khi thông số thay đổi thì trạng thái sẽ biến thiên ra sao?`,
+                          `What governs ${firstConcept}, and how does its state transform as parameters vary?`
+                        )}
                     </p>
                   </div>
 
@@ -1410,9 +1402,8 @@ export const ChalkboardScratchpad: React.FC<ChalkboardScratchpadProps> = ({
                             onClick={() =>
                               setSelectedItemId(isSelected ? "" : node.id)
                             }
-                            className={`text-left p-3 rounded-xl border transition-all ${statusStyle} ${
-                              isSelected ? "ring-2 ring-[#2563EB]" : "hover:border-[#93C5FD]"
-                            }`}
+                            className={`text-left p-3 rounded-xl border transition-all ${statusStyle} ${isSelected ? "ring-2 ring-[#2563EB]" : "hover:border-[#93C5FD]"
+                              }`}
                           >
                             <div className="flex items-center justify-between gap-2 mb-1">
                               <span className="text-[11px] font-mono text-[#697586]">
@@ -1462,14 +1453,14 @@ export const ChalkboardScratchpad: React.FC<ChalkboardScratchpadProps> = ({
               const prevBlock = bIdx > 0 ? blocks[bIdx - 1] : null;
               const prevMathItem =
                 prevBlock &&
-                prevBlock.kind === "item" &&
-                (prevBlock.item.op === "write_eq" || prevBlock.item.op === "transform_eq")
+                  prevBlock.kind === "item" &&
+                  (prevBlock.item.op === "write_eq" || prevBlock.item.op === "transform_eq")
                   ? prevBlock.item
                   : null;
               const showStepBridge = Boolean(
                 prevMathItem &&
-                  (item.op === "transform_eq" || item.op === "write_eq") &&
-                  !isCurrentStudentSheet
+                (item.op === "transform_eq" || item.op === "write_eq") &&
+                !isCurrentStudentSheet
               );
               const isSelected = selectedItemId === item.id;
               const isActiveStep = Boolean(activeBoardItemId && activeBoardItemId === item.id);
@@ -1489,11 +1480,10 @@ export const ChalkboardScratchpad: React.FC<ChalkboardScratchpadProps> = ({
                     ref={(el) => {
                       itemRefs.current[item.id] = el;
                     }}
-                    className={`group p-4 rounded-2xl border bg-white space-y-2.5 transition-all ${
-                      isActiveStep || isSelected
+                    className={`group p-4 rounded-2xl border bg-white space-y-2.5 transition-all ${isActiveStep || isSelected
                         ? "border-[#2563EB] ring-2 ring-[#2563EB]/15"
                         : "border-[#E2E7F0] hover:border-[#93C5FD]"
-                    }`}
+                      }`}
                   >
                     <div className="flex flex-wrap items-center justify-between gap-2">
                       <div className="flex items-center gap-2 min-w-0">
@@ -1536,7 +1526,7 @@ export const ChalkboardScratchpad: React.FC<ChalkboardScratchpadProps> = ({
                         onGenerateSimulation={() =>
                           onSpawnBoardSimulation?.(item.title || simData.title, item.id)
                         }
-                        onSimulationChange={onSimulationChange || (() => {})}
+                        onSimulationChange={onSimulationChange || (() => { })}
                         onRecordObservation={
                           onRecordLabObservation
                             ? (simTitle, vals) => onRecordLabObservation(simTitle, vals, item.id)
@@ -1593,11 +1583,10 @@ export const ChalkboardScratchpad: React.FC<ChalkboardScratchpadProps> = ({
                       itemRefs.current[item.id] = el;
                     }}
                     onClick={toggleCardSelection}
-                    className={`p-4 rounded-2xl border cursor-pointer transition-all space-y-2.5 ${
-                      isActiveStep || isSelected
+                    className={`p-4 rounded-2xl border cursor-pointer transition-all space-y-2.5 ${isActiveStep || isSelected
                         ? "bg-white border-[#2563EB] ring-2 ring-[#2563EB]/15"
                         : "bg-white border-[#CBD5E1] hover:border-[#2563EB]"
-                    }`}
+                      }`}
                   >
                     <div className="flex flex-wrap items-center justify-between gap-2">
                       <div className="flex items-center gap-2 min-w-0">
@@ -1607,11 +1596,10 @@ export const ChalkboardScratchpad: React.FC<ChalkboardScratchpadProps> = ({
                           </span>
                         )}
                         <span
-                          className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[11px] font-semibold ${
-                            isStudentPin
+                          className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[11px] font-semibold ${isStudentPin
                               ? "bg-[#0B0D12] text-white"
                               : "bg-[#EFF6FF] text-[#1D4ED8]"
-                          }`}
+                            }`}
                         >
                           <BookOpen className="w-3 h-3" strokeWidth={1.75} />
                           <span>{isStudentPin ? tx("Đoạn em ghim hỏi", "Your Pinned Excerpt") : tx("Trích giáo trình", "Textbook Excerpt")}</span>
@@ -1630,6 +1618,7 @@ export const ChalkboardScratchpad: React.FC<ChalkboardScratchpadProps> = ({
                             onJumpToSource({
                               section: item.section_ref || undefined,
                               pageNumber: item.page_number ?? undefined,
+                              sourceFile: item.source_file || undefined,
                             });
                           }}
                           className="inline-flex items-center gap-1 px-2 py-0.5 rounded-lg bg-[#EFF6FF] hover:bg-[#1D4ED8] text-[11px] font-medium text-[#1D4ED8] hover:text-white transition-colors"
@@ -1712,8 +1701,7 @@ export const ChalkboardScratchpad: React.FC<ChalkboardScratchpadProps> = ({
 
                     <div
                       onClick={toggleCardSelection}
-                      className={`group relative p-4 rounded-2xl border cursor-pointer transition-all ${
-                        item.struck_out
+                      className={`group relative p-4 rounded-2xl border cursor-pointer transition-all ${item.struck_out
                           ? "bg-[#FFF1F2] border-[#FECDD3]"
                           : isEmerald
                             ? "bg-[#F0FDF4] border-[#86EFAC] ring-2 ring-[#15803D]/15"
@@ -1724,17 +1712,16 @@ export const ChalkboardScratchpad: React.FC<ChalkboardScratchpadProps> = ({
                                 : isSelected
                                   ? "bg-white border-[#2563EB] ring-2 ring-[#2563EB]/20"
                                   : "bg-white border-[#E2E7F0] hover:border-[#93C5FD]"
-                      }`}
+                        }`}
                     >
                       <div className="flex flex-wrap items-center justify-between gap-2 mb-2">
                         <div className="flex flex-wrap items-center gap-1.5">
                           {item.step_no && (
                             <span
-                              className={`text-[11px] font-mono font-semibold px-2 py-0.5 rounded-md tabular-nums ${
-                                isActiveStep
+                              className={`text-[11px] font-mono font-semibold px-2 py-0.5 rounded-md tabular-nums ${isActiveStep
                                   ? "bg-[#1D4ED8] text-white"
                                   : "bg-[#0B0D12] text-white"
-                              }`}
+                                }`}
                             >
                               {tx("Bước", "Step")} {item.step_no}
                             </span>
@@ -1759,6 +1746,7 @@ export const ChalkboardScratchpad: React.FC<ChalkboardScratchpadProps> = ({
                                 onJumpToSource({
                                   section: item.section_ref || undefined,
                                   pageNumber: item.page_number ?? undefined,
+                                  sourceFile: item.source_file || undefined,
                                 });
                               }}
                               className="opacity-0 group-hover:opacity-100 inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-[#EFF6FF] text-[11px] font-medium text-[#1D4ED8] transition-opacity"
@@ -1805,11 +1793,10 @@ export const ChalkboardScratchpad: React.FC<ChalkboardScratchpadProps> = ({
                           )}
                           {emphAnn?.label && (
                             <span
-                              className={`inline-flex items-center gap-1 text-[11px] px-2.5 py-0.5 rounded-full font-semibold ${
-                                isEmerald
+                              className={`inline-flex items-center gap-1 text-[11px] px-2.5 py-0.5 rounded-full font-semibold ${isEmerald
                                   ? "bg-white text-[#15803D]"
                                   : "bg-[#1D4ED8] text-white"
-                              }`}
+                                }`}
                             >
                               <CircleDot className="w-3 h-3" strokeWidth={2} />
                               {emphAnn.label}
@@ -1825,9 +1812,8 @@ export const ChalkboardScratchpad: React.FC<ChalkboardScratchpadProps> = ({
                       </div>
 
                       <div
-                        className={`text-center text-base text-[#0B0D12] py-1 ${
-                          item.struck_out ? "line-through decoration-[#BE123C] decoration-2" : ""
-                        }`}
+                        className={`text-center text-base text-[#0B0D12] py-1 ${item.struck_out ? "line-through decoration-[#BE123C] decoration-2" : ""
+                          }`}
                       >
                         <KatexMath tex={item.latex || ""} displayMode />
                       </div>
@@ -1921,9 +1907,8 @@ export const ChalkboardScratchpad: React.FC<ChalkboardScratchpadProps> = ({
                     ref={(el) => {
                       itemRefs.current[item.id] = el;
                     }}
-                    className={`p-4 rounded-2xl bg-white border space-y-2.5 overflow-x-auto transition-all ${
-                      isActiveStep ? "border-[#2563EB] ring-2 ring-[#2563EB]/20" : "border-[#E2E7F0]"
-                    }`}
+                    className={`p-4 rounded-2xl bg-white border space-y-2.5 overflow-x-auto transition-all ${isActiveStep ? "border-[#2563EB] ring-2 ring-[#2563EB]/20" : "border-[#E2E7F0]"
+                      }`}
                   >
                     <div className="flex flex-wrap items-center justify-between gap-2 text-xs font-bold text-[#0B0D12]">
                       <div className="flex items-center gap-2">
@@ -1955,11 +1940,10 @@ export const ChalkboardScratchpad: React.FC<ChalkboardScratchpadProps> = ({
                         {rows.map((r, rIdx) => (
                           <tr
                             key={rIdx}
-                            className={`border-b border-[#E2E7F0] font-mono tabular-nums ${
-                              rIdx === rows.length - 1
+                            className={`border-b border-[#E2E7F0] font-mono tabular-nums ${rIdx === rows.length - 1
                                 ? "bg-[#EFF6FF] text-[#1E3A8A] font-semibold"
                                 : "text-[#0B0D12]"
-                            }`}
+                              }`}
                           >
                             {r.map((cell, cIdx) => (
                               <td key={cIdx} className="py-2 px-3">
@@ -1993,15 +1977,14 @@ export const ChalkboardScratchpad: React.FC<ChalkboardScratchpadProps> = ({
                     ref={(el) => {
                       itemRefs.current[item.id] = el;
                     }}
-                    className={`p-4 rounded-2xl border space-y-3 transition-all ${
-                      item.filled_correct
+                    className={`p-4 rounded-2xl border space-y-3 transition-all ${item.filled_correct
                         ? "bg-[#F0FDF4] border-[#86EFAC]"
                         : item.struck_out
                           ? "bg-[#FFF1F2] border-[#FECDD3]"
                           : isActiveStep
                             ? "bg-[#EFF6FF]/85 border-[#2563EB] ring-2 ring-[#2563EB]/20"
                             : "bg-[#EFF6FF]/65 border-[#93C5FD]"
-                    }`}
+                      }`}
                   >
                     <div className="flex flex-wrap items-center justify-between gap-2">
                       <div className="flex flex-wrap items-center gap-2">
@@ -2135,15 +2118,14 @@ export const ChalkboardScratchpad: React.FC<ChalkboardScratchpadProps> = ({
                   ref={(el) => {
                     itemRefs.current[item.id] = el;
                   }}
-                  className={`p-3.5 rounded-xl border text-xs flex items-start gap-2.5 transition-all ${
-                    isWarn
+                  className={`p-3.5 rounded-xl border text-xs flex items-start gap-2.5 transition-all ${isWarn
                       ? "bg-[#FFF1F2] border-[#FECDD3] text-[#BE123C]"
                       : isBridge
                         ? "bg-[#FFFBEB] border-[#FDE68A] text-[#B45309]"
                         : isActiveStep
                           ? "bg-[#EFF6FF] border-[#2563EB] ring-2 ring-[#2563EB]/15 text-[#1E3A8A]"
                           : "bg-[#EFF6FF] border-[#BFDBFE] text-[#1E3A8A]"
-                  }`}
+                    }`}
                 >
                   {isWarn ? (
                     <AlertTriangle className="w-4 h-4 text-[#BE123C] shrink-0 mt-0.5" strokeWidth={1.75} />

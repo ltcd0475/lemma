@@ -66,6 +66,8 @@ export interface SubSectionItem {
   end_page?: number;
   raw_text?: string;
   markdown?: string;
+  source_file?: string;
+  source_label?: string;
 }
 
 export interface IngestionStatusData {
@@ -101,11 +103,15 @@ export interface VisualFigure {
   page_number?: number;
   box_2d?: number[];
   hotspots?: VisualHotspot[];
+  source_file?: string;
+  source_label?: string;
 }
 
 export interface PageImageItem {
   page_number: number;
   image_url: string;
+  source_file?: string;
+  source_label?: string;
 }
 
 export interface VisualActionPayload {
@@ -178,6 +184,8 @@ export interface BoardActionItem {
   markdown?: string;
   section_ref?: string;
   page_number?: number | null;
+  source_file?: string;
+  source_label?: string;
   source_kind?: "ai" | "student";
   figure_id?: string;
   image_url?: string;
@@ -253,8 +261,23 @@ export interface InteractiveSimulationData {
   target_tolerance?: number;
 }
 
+export type SyllabusSourceRole = "skeleton" | "deep_theory" | "practice";
+
+export interface SyllabusSourceSlice {
+  doc_id: string;
+  display_name: string;
+  section: string;
+  role: SyllabusSourceRole | string;
+  seq_id?: number;
+  start_page?: number | null;
+  end_page?: number | null;
+  main_entities?: string[];
+  is_supplementary_new?: boolean;
+}
+
 export interface SectionDetail {
   section: string;
+  unit_id?: string;
   chapter?: string;
   parent_id: string;
   seq_id: number;
@@ -280,6 +303,29 @@ export interface SectionDetail {
   } | null;
   handover?: SectionHandoverData | null;
   parked_session?: ParkedSectionSession | null;
+  source_slices?: SyllabusSourceSlice[];
+  has_new_supplement?: boolean;
+  primary_doc_id?: string;
+  dedup_ratio?: number;
+}
+
+export interface CourseSyllabusView {
+  course_id: string;
+  virtual_file_name: string;
+  table_of_contents: Record<string, string[]>;
+  units: Array<{
+    unit_id: string;
+    title: string;
+    chapter: string;
+    seq_id: number;
+    has_new_supplement?: boolean;
+    source_slices: SyllabusSourceSlice[];
+  }>;
+  sections: SectionDetail[];
+  progress: DocumentProgress;
+  handovers?: SectionHandoverData[];
+  parked_sessions?: ParkedSectionSession[];
+  ingestion_status?: IngestionStatusData;
 }
 
 export interface GraphNodeItem {

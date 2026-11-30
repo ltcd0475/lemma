@@ -3,6 +3,7 @@ import type {
   BoardActionItem,
   ChatHistoryTurnItem,
   CourseNavigateTarget,
+  CourseSyllabusView,
   CourseWorkspaceItem,
   DocumentDetails,
   DocumentProgress,
@@ -664,4 +665,21 @@ export async function fetchCourseGraph(
     nodes: Array.isArray(data.nodes) ? data.nodes : [],
     edges: Array.isArray(data.edges) ? data.edges : [],
   };
+}
+
+export async function fetchCourseSyllabus(
+  courseId: string,
+  userId: string = DEFAULT_USER_ID,
+  polish: boolean = false
+): Promise<CourseSyllabusView> {
+  const params = new URLSearchParams({ user_id: userId });
+  if (polish) params.set("polish", "true");
+  const res = await fetch(
+    `${API_BASE}/api/courses/${encodeURIComponent(courseId)}/syllabus?${params.toString()}`
+  );
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({ detail: res.statusText }));
+    throw new Error(err.detail || `Failed to load course syllabus: HTTP ${res.status}`);
+  }
+  return res.json();
 }

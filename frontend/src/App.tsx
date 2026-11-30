@@ -341,6 +341,7 @@ export const App: React.FC = () => {
   const [latestTeacherLoc, setLatestTeacherLoc] = useState<{
     section?: string;
     pageNumber?: number;
+    sourceFile?: string;
   } | null>(null);
 
   const [sessionId] = useState<string>(() => `session_${Math.random().toString(36).substring(2, 9)}`);
@@ -760,6 +761,7 @@ export const App: React.FC = () => {
         seq: readerSeqRef.current,
         section: targetSec,
         pageNumber: sub.start_page,
+        sourceFile: sub.source_file,
       });
     }
   };
@@ -1027,13 +1029,14 @@ export const App: React.FC = () => {
           targetCourse = null;
         }
       }
-      const nextDocId =
-        (preferredDocId &&
-        targetCourse?.documents.some((d) => d.doc_id === preferredDocId)
+      const hasDocs = Boolean(targetCourse?.documents?.length);
+      const nextDocId = !hasDocs
+        ? ""
+        : preferredDocId &&
+            (preferredDocId.startsWith("course::") ||
+              targetCourse?.documents.some((d) => d.doc_id === preferredDocId))
           ? preferredDocId
-          : "") ||
-        targetCourse?.documents[0]?.doc_id ||
-        "";
+          : `course::${courseId}`;
       setSelectedDocument(nextDocId);
       activeContextRef.current = { file: nextDocId, section: "" };
       await Promise.all([
@@ -1068,6 +1071,12 @@ export const App: React.FC = () => {
     [loadDueFsrs, refreshDocumentWorkspace, selectedDocument]
   );
 
+  const handleSelectUnifiedSyllabus = useCallback(() => {
+    const cid = selectedCourseIdRef.current;
+    if (!cid) return;
+    handleSelectCourseDoc(`course::${cid}`);
+  }, [handleSelectCourseDoc]);
+
   const handleOpenUploadModal = useCallback(
     (mode: "create_course" | "add_to_course", courseId: string = "") => {
       setUploadModalState({ isOpen: true, mode, courseId });
@@ -1101,18 +1110,21 @@ export const App: React.FC = () => {
     await loadDocuments();
     if (cid) {
       const updated = await fetchCourseDetails(cid, uid).catch(() => null);
-      const nextDocId = updated?.documents[0]?.doc_id || "";
-      if (selectedDocument === docId) {
+      const remainingCount = updated?.documents?.length || 0;
+      if (remainingCount === 0) {
+        setSelectedDocument("");
+        activeContextRef.current = { file: "", section: "" };
+        setDocumentDetails(null);
+        setSections([]);
+        setSelectedSection("");
+        setGraphData({ file_name: "", nodes: [], edges: [] });
+      } else if (selectedDocument === docId) {
+        const nextDocId = `course::${cid}`;
         setSelectedDocument(nextDocId);
         activeContextRef.current = { file: nextDocId, section: "" };
-        if (nextDocId) {
-          void refreshDocumentWorkspace(nextDocId, uid);
-        } else {
-          setDocumentDetails(null);
-          setSections([]);
-          setSelectedSection("");
-          setGraphData({ file_name: "", nodes: [], edges: [] });
-        }
+        void refreshDocumentWorkspace(nextDocId, uid);
+      } else if (selectedDocument.startsWith("course::")) {
+        void refreshDocumentWorkspace(selectedDocument, uid);
       }
     }
   }, [loadDocuments, refreshDocumentWorkspace, selectedDocument]);
@@ -1280,7 +1292,7 @@ export const App: React.FC = () => {
         }
         if (navTarget?.course_id) {
           setTimeout(() => {
-            void handleSelectCourseRef.current(navTarget.course_id, navTarget.doc_id);
+            void handleSelectCourseRef.current(navTarget.course_id);
           }, 220);
         }
       } else if (msg.type === "CHAT_STREAM_EVENT") {
@@ -1748,6 +1760,7 @@ export const App: React.FC = () => {
             setLatestTeacherLoc({
               section: pinnedAct.section_ref || activeContextRef.current.section,
               pageNumber: pinnedAct.page_number ?? undefined,
+              sourceFile: pinnedAct.source_file || undefined,
             });
           }
         }
@@ -2341,7 +2354,11 @@ export const App: React.FC = () => {
     setTimeTravelSnapshot(null);
     setSimulation(null);
     setSelectedSocraticBox(null);
-    setLatestTeacherLoc({ section: targetSec, pageNumber: teacherPage });
+    setLatestTeacherLoc({
+      section: targetSec,
+      pageNumber: teacherPage,
+      sourceFile: secDetail?.primary_doc_id || secDetail?.page_images?.[0]?.source_file,
+    });
     setActiveBoardItemId("");
     streamingBoardNarrationRef.current = null;
     if (!preserveBoard) {
@@ -2900,12 +2917,13 @@ export const App: React.FC = () => {
     syncOmniTab("scratchpad");
   };
 
-  const handleJumpToSource = (opts: { section?: string; pageNumber?: number }) => {
+  const handleJumpToSource = (opts: { section?: string; pageNumber?: number; sourceFile?: string }) => {
     readerSeqRef.current += 1;
     setReaderJumpRequest({
       seq: readerSeqRef.current,
       section: opts.section || selectedSection,
       pageNumber: opts.pageNumber,
+      sourceFile: opts.sourceFile,
     });
     setIsReaderOpen(true);
   };
@@ -2931,6 +2949,7 @@ export const App: React.FC = () => {
     markdown: string;
     section: string;
     pageNumber?: number;
+    sourceFile?: string;
     question?: string;
   }) => {
     pinSeqRef.current += 1;
@@ -2942,6 +2961,7 @@ export const App: React.FC = () => {
       markdown: payload.markdown,
       section_ref: payload.section,
       page_number: payload.pageNumber ?? null,
+      source_file: payload.sourceFile,
       source_kind: "student",
     };
     syncBoardState(
@@ -2966,6 +2986,7 @@ export const App: React.FC = () => {
     cropBox: number[];
     croppedImageB64?: string;
     section: string;
+    sourceFile?: string;
     question?: string;
   }) => {
     pinSeqRef.current += 1;
@@ -2980,6 +3001,7 @@ export const App: React.FC = () => {
           : `Vùng cắt Trang ${payload.pageNumber}`,
       section_ref: payload.section,
       page_number: payload.pageNumber,
+      source_file: payload.sourceFile,
       image_url: payload.imageUrl,
       crop_box: payload.cropBox,
       source_kind: "student",
@@ -3018,6 +3040,8 @@ export const App: React.FC = () => {
       caption: fig.caption,
       image_url: fig.image_url,
       page_number: fig.page_number ?? null,
+      source_file: fig.source_file,
+      source_label: fig.source_label,
       section_ref: section,
       source_kind: "student",
     };
@@ -3492,6 +3516,7 @@ export const App: React.FC = () => {
               onOpenCourseUpload={handleOpenUploadModal}
               onRenameCourse={handleRenameCourse}
               onDeleteCourse={handleDeleteCourse}
+              onSelectUnifiedSyllabus={handleSelectUnifiedSyllabus}
               onSelectCourseDoc={handleSelectCourseDoc}
               onRemoveCourseDoc={handleRemoveCourseDoc}
               onOpenCourseFsrs={(cid) => {
@@ -3516,6 +3541,7 @@ export const App: React.FC = () => {
                 >
                   <StudentReferenceReader
                     documentName={documentDetails?.file_name || selectedDocument}
+                    displayTitle={activeCourse?.title || undefined}
                     sections={sections}
                     activeTeacherSection={selectedSection}
                     latestTeacherLoc={latestTeacherLoc}
@@ -3556,7 +3582,7 @@ export const App: React.FC = () => {
           onCompleted={async (result) => {
             await loadDocuments();
             if (result.courseId) {
-              await handleSelectCourse(result.courseId, result.firstDocId);
+              await handleSelectCourse(result.courseId);
             }
             setActiveFeedback(
               result.uploadedCount === 0

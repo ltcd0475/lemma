@@ -21,6 +21,7 @@ interface CourseOutlinePopoverProps {
   activeSubsectionIdx: number;
   completedSubKeys: string[];
   fileName: string;
+  displayTitle?: string;
   ingestionStatus: IngestionStatusData | null;
   progress?: DocumentProgress;
   onSelectSection: (section: string) => void;
@@ -36,6 +37,7 @@ export const CourseOutlinePopover: React.FC<CourseOutlinePopoverProps> = ({
   activeSubsectionIdx,
   completedSubKeys,
   fileName,
+  displayTitle,
   ingestionStatus,
   progress,
   onSelectSection,
@@ -139,10 +141,16 @@ export const CourseOutlinePopover: React.FC<CourseOutlinePopoverProps> = ({
             <div className="flex items-center justify-between gap-2">
               <div className="min-w-0">
                 <h4 className="text-xs font-bold text-[#0B0D12] tracking-[-0.01em]">
-                  {tx("Cây khóa học 3 cấp", "3-Tier Course Outline")}
+                  {fileName.startsWith("course::")
+                    ? tx("Giáo án hợp nhất", "Unified Course Syllabus")
+                    : tx("Cây khóa học 3 cấp", "3-Tier Course Outline")}
                 </h4>
                 <p className="text-xs text-[#4B5565] truncate max-w-[235px]">
-                  {fileName || tx("Học liệu hiện tại", "Current Material")}
+                  {displayTitle ||
+                    (fileName.startsWith("course::")
+                      ? tx("Hợp nhất toàn môn", "Merged Course Syllabus")
+                      : fileName) ||
+                    tx("Học liệu hiện tại", "Current Material")}
                 </p>
               </div>
               {progress && (
@@ -267,6 +275,17 @@ export const CourseOutlinePopover: React.FC<CourseOutlinePopoverProps> = ({
                               </button>
 
                               <div className="flex items-center gap-1.5 shrink-0">
+                                {secObj?.has_new_supplement && (
+                                  <span
+                                    className="px-1.5 py-0.5 rounded bg-[#EFF6FF] border border-[#BFDBFE] text-[9.5px] font-semibold text-[#1D4ED8] whitespace-nowrap"
+                                    title={tx(
+                                      "Mục này vừa có nội dung bổ sung từ tài liệu mới",
+                                      "New supplementary material was added to this unit"
+                                    )}
+                                  >
+                                    {tx("+ Bổ sung", "+ New")}
+                                  </span>
+                                )}
                                 {pRange && (
                                   <span className="text-[10px] font-mono tabular-nums text-[#697586]">
                                     {pRange}
@@ -287,6 +306,38 @@ export const CourseOutlinePopover: React.FC<CourseOutlinePopoverProps> = ({
                                 )}
                               </div>
                             </div>
+
+                            {secObj?.source_slices && secObj.source_slices.length > 0 && (
+                              <div className="flex flex-wrap items-center gap-1 px-2 pb-0.5">
+                                {secObj.source_slices.slice(0, 3).map((sl, slIdx) => {
+                                  const roleLabel =
+                                    sl.role === "skeleton"
+                                      ? tx("Slide", "Slide")
+                                      : sl.role === "practice"
+                                        ? tx("Bài tập", "Practice")
+                                        : tx("Lý thuyết", "Theory");
+                                  return (
+                                    <span
+                                      key={`${sl.doc_id}_${slIdx}`}
+                                      title={`${sl.display_name} · ${sl.section}`}
+                                      className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded border text-[9.5px] leading-none max-w-[140px] ${
+                                        sl.is_supplementary_new
+                                          ? "bg-[#EFF6FF] border-[#BFDBFE] text-[#1D4ED8] font-medium"
+                                          : "bg-[#F8FAFC] border-[#E2E7F0] text-[#4B5565]"
+                                      }`}
+                                    >
+                                      <span className="font-semibold shrink-0">{roleLabel}</span>
+                                      <span className="truncate opacity-80">· {sl.display_name}</span>
+                                    </span>
+                                  );
+                                })}
+                                {secObj.source_slices.length > 3 && (
+                                  <span className="text-[9.5px] font-mono text-[#697586]">
+                                    +{secObj.source_slices.length - 3}
+                                  </span>
+                                )}
+                              </div>
+                            )}
 
                             {/* Tier 3: Subsections */}
                             {subs.length > 0 && (
@@ -324,6 +375,16 @@ export const CourseOutlinePopover: React.FC<CourseOutlinePopoverProps> = ({
                                       </button>
 
                                       <div className="flex items-center gap-1.5 shrink-0">
+                                        {sub.source_label && (secObj?.source_slices?.length || 0) > 1 && (
+                                          <span
+                                            title={sub.source_label}
+                                            className={`max-w-[68px] truncate text-[9px] ${
+                                              isSubActive ? "text-[#CBD5E1]" : "text-[#697586]"
+                                            }`}
+                                          >
+                                            {sub.source_label}
+                                          </span>
+                                        )}
                                         {sub.start_page != null && (
                                           <span
                                             className={`text-[9.5px] font-mono tabular-nums ${

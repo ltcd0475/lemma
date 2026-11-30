@@ -173,6 +173,31 @@ def get_course_graph(
         raise HTTPException(status_code=500, detail=f"Failed to load course knowledge graph: {str(exc)}")
 
 
+@router.get("/courses/{course_id}/syllabus")
+def get_course_syllabus(
+    course_id: str,
+    user_id: str = "guest_01",
+    polish: bool = False,
+    facade: LearningApplication = Depends(get_learning_app),
+) -> Dict[str, Any]:
+    """Return merged Unified Course Syllabus view (sections, TOC, progress, call-stack) for a course."""
+    try:
+        view = facade.get_course_syllabus_view(
+            course_id=course_id,
+            user_id=user_id.strip() or "guest_01",
+            polish_with_llm=polish,
+        )
+        if view is None:
+            raise HTTPException(status_code=404, detail="Course not found.")
+        return view
+    except HTTPException:
+        raise
+    except ValidationError as val_err:
+        raise HTTPException(status_code=400, detail=str(val_err))
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"Failed to build unified course syllabus: {str(exc)}")
+
+
 @router.get("/documents")
 def list_documents(
     facade: LearningApplication = Depends(get_learning_app),

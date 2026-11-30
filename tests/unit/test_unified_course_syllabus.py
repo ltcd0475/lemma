@@ -1,0 +1,537 @@
+"""Unit tests for Unified Multi-File Course Syllabus merger, API, and RuntimeEngine dispatch."""
+
+import json
+import threading
+import uuid
+from typing import Any, Dict, List
+from unittest.mock import MagicMock
+
+from fastapi.testclient import TestClient
+
+from api.app import create_app
+from api.dependencies import get_learning_app
+from application.contracts import IngestDocumentRequest
+from application.facade import LearningApplication
+from application.syllabus_merger import (
+    CourseSyllabusBuilder,
+    _strip_container_prefix,
+    classify_slice_role,
+)
+from database.semantic_dag import Neo4jManager
+from database.structural_db import QdrantVectorStore
+from runtime.engine import RuntimeEngine
+
+
+class _TopicBandEmbedder:
+    """Deterministic multi-band 384-d embedder for offline unit testing."""
+
+    BANDS = {
+        "linalg": ("linear algebra", "vector space", "matrix", "đại số tuyến tính", "ma trận", "inner product"),
+        "svm": ("svm", "support vector", "máy vector hỗ trợ", "hyperplane", "margin", "siêu phẳng"),
+        "kernel": ("kernel", "rbf", "dual formulation", "mercer", "hàm nhân"),
+        "l1": ("l1", "lasso", "sparsity", "l1 regularization"),
+        "l2": ("l2", "ridge", "weight decay", "l2 regularization"),
+        "bfs": ("bfs", "breadth first", "breadth-first"),
+        "dfs": ("dfs", "depth first", "depth-first"),
+    }
+
+    def embed_query(self, text: str) -> List[float]:
+        low = str(text or "").lower()
+        vec = [0.0] * 384
+        matched_any = False
+        band_keys = list(self.BANDS.keys())
+        for b_idx, b_key in enumerate(band_keys):
+            if any(tok in low for tok in self.BANDS[b_key]):
+                matched_any = True
+                start = b_idx * 48
+                for i in range(start, start + 48):
+                    vec[i] = 1.0
+        if not matched_any:
+            for i in range(336, 384):
+                vec[i] = 1.0
+        return vec
+
+    def embed_documents(self, texts: List[str]) -> List[List[float]]:
+        return [self.embed_query(t) for t in texts]
+
+
+def _make_offline_dag(tmp_path) -> Neo4jManager:
+    dag = Neo4jManager.__new__(Neo4jManager)
+    dag.driver = None
+    dag.is_connected = False
+    dag.local_data_dir = str(tmp_path)
+    dag._local_snapshot_path = str(tmp_path / "graph_local.json")
+    dag._snapshot_lock = threading.RLock()
+    dag._memory_sessions = {}
+    dag._memory_misconceptions = {}
+    dag._memory_concepts = {}
+    dag._memory_edges = []
+    dag._memory_learned = {}
+    dag._memory_profiles = {}
+    dag._memory_handovers = {}
+    dag._memory_bridges = {}
+    dag._memory_tocs = {}
+    dag._memory_turns = {}
+    dag._memory_courses = {}
+    return dag
+
+
+def _pid(key: str) -> str:
+    return str(uuid.uuid5(uuid.NAMESPACE_DNS, key))
+
+
+def _make_mock_llm_service():
+    llm = MagicMock()
+    llm.chat_llm = None
+    llm.fast_llm = None
+    llm.generate_source_briefing.return_value = (
+        {"synopsis": "Unified course synopsis", "key_themes": ["SVM", "Linear Algebra"], "podcast_script": "Script"},
+        None,
+    )
+    llm.chat_completion.return_value = json.dumps({"response": "Synthesized answer.", "verified_concepts": []})
+    return llm
+
+
+def _make_harness(monkeypatch, tmp_path):
+    monkeypatch.setattr("database.structural_db.LocalFastEmbedder", _TopicBandEmbedder)
+    dag = _make_offline_dag(tmp_path)
+    vector = QdrantVectorStore(host="127.0.0.1", port=19996, local_data_dir=str(tmp_path))
+    llm = _make_mock_llm_service()
+    runtime = RuntimeEngine(vector_db=vector, graph_db=dag, llm_service=llm)
+
+    ingestion = MagicMock()
+    prioritized_calls: list[tuple[str, str]] = []
+
+    def _get_status(fn: str) -> Dict[str, Any]:
+        rows = [
+            r for r in (vector.get_section_exact(fn, "") or [])
+            if (r.get("metadata") or {}).get("type", "section_anchor") != "curriculum_group"
+        ]
+        sec_map = {
+            str((r.get("metadata") or {}).get("section") or ""): str((r.get("metadata") or {}).get("ingestion_status") or "ready")
+            for r in rows
+            if (r.get("metadata") or {}).get("section")
+        }
+        ready_cnt = sum(1 for v in sec_map.values() if v == "ready")
+        total = len(sec_map)
+        return {
+            "file_name": fn,
+            "status": "processing" if any(v == "pending" for v in sec_map.values()) else "completed",
+            "completed": ready_cnt,
+            "total": total,
+            "percent": round((ready_cnt / total) * 100.0, 1) if total else 100.0,
+            "sections": sec_map,
+        }
+
+    def _prioritize(fn: str, sec: str, wait_seconds: float = 0.0) -> Dict[str, Any]:
+        prioritized_calls.append((fn, sec))
+        return {"file_name": fn, "section": sec, "status": "prioritized"}
+
+    ingestion.get_ingestion_status.side_effect = _get_status
+    ingestion.prioritize_section.side_effect = _prioritize
+    ingestion.llm_service = llm
+
+    app_facade = LearningApplication(
+        ingestion=ingestion,
+        runtime_engine=runtime,
+        vector_store=vector,
+        graph_store=dag,
+    )
+    return app_facade, dag, vector, runtime, prioritized_calls
+
+
+def test_cross_lingual_alignment_role_synthesis_and_collision_safe_assets(monkeypatch, tmp_path):
+    facade, dag, vector, _, _ = _make_harness(monkeypatch, tmp_path)
+    course = dag.create_course("Machine Learning CS101", course_id="course_ml_01")
+    cid = course["course_id"]
+
+    slide_doc = "doc_slide__Lecture3_SVM.pdf"
+    textbook_doc = "doc_book__Giao_Trinh_ML.pdf"
+    practice_doc = "doc_ex__Bai_Tap_SVM.docx"
+    dag.attach_document_to_course(course_id=cid, doc_id=slide_doc, display_name="Lecture 3 Slides")
+    dag.attach_document_to_course(course_id=cid, doc_id=textbook_doc, display_name="Giáo trình ML")
+    dag.attach_document_to_course(course_id=cid, doc_id=practice_doc, display_name="Bài tập SVM")
+
+    shared_para = "Support Vector Machine finds the maximum margin hyperplane separating two classes in feature space."
+    vector.upsert_section(
+        f"{shared_para}\n\nSlide key takeaway: Support vectors lie directly on the margin boundaries.",
+        {
+            "source": slide_doc,
+            "section": "Tuần 3: Support Vector Machine (SVM)",
+            "Chapter": "Week 3 Slides",
+            "seq_id": 0,
+            "start_page": 1,
+            "end_page": 2,
+            "main_entities": ["Support Vector Machine", "Margin"],
+            "visual_figures_json": json.dumps([
+                {"figure_id": "fig_s1", "title": "SVM Slide Diagram", "page_number": 1, "image_url": "/assets/slide/p1.png"}
+            ]),
+            "page_images_json": json.dumps([
+                {"page_number": 1, "image_url": "/assets/slide/page_1.png"},
+                {"page_number": 2, "image_url": "/assets/slide/page_2.png"},
+            ]),
+        },
+        _pid("slide_svm"),
+    )
+    vector.upsert_section(
+        f"{shared_para}\n\nMathematical proof: Minimize 0.5 ||w||^2 subject to y_i (w^T x_i + b) >= 1 via Lagrangian duality.",
+        {
+            "source": textbook_doc,
+            "section": "Chương 4: Máy Vector Hỗ Trợ (SVM)",
+            "Chapter": "Chương 4: Phân lớp biên cực đại",
+            "seq_id": 0,
+            "start_page": 1,
+            "end_page": 2,
+            "main_entities": ["Máy vector hỗ trợ", "SVM"],
+            "visual_figures_json": json.dumps([
+                {"figure_id": "fig_b1", "title": "Lagrange Margin Geometry", "page_number": 1, "image_url": "/assets/book/p1.png"}
+            ]),
+            "page_images_json": json.dumps([
+                {"page_number": 1, "image_url": "/assets/book/page_1.png"},
+                {"page_number": 2, "image_url": "/assets/book/page_2.png"},
+            ]),
+        },
+        _pid("book_svm"),
+    )
+    vector.upsert_section(
+        "Bài 1: Tính siêu phẳng phân tách và các support vectors cho tập 4 điểm dữ liệu tuyến tính.\nCâu 2: Giải bài toán đối ngẫu Lagrange.",
+        {
+            "source": practice_doc,
+            "section": "Bài tập SVM",
+            "Chapter": "Bài tập tuần 3",
+            "seq_id": 0,
+            "main_entities": ["SVM", "Support Vector"],
+        },
+        _pid("ex_svm"),
+    )
+
+    assert (
+        classify_slice_role(
+            doc_id=slide_doc,
+            display_name="Lecture 3 Slides",
+            section_title="Tuần 3: Support Vector Machine (SVM)",
+            content="",
+        )
+        == "skeleton"
+    )
+    assert (
+        classify_slice_role(
+            doc_id=practice_doc,
+            display_name="Bài tập SVM",
+            section_title="Bài tập SVM",
+            content="Bài 1: Tính siêu phẳng",
+        )
+        == "practice"
+    )
+
+    view = facade.get_course_syllabus_view(cid, user_id="u_test")
+    assert view is not None
+    assert view["virtual_file_name"] == f"course::{cid}"
+    assert len(view["units"]) == 1, f"Expected all 3 SVM files to merge into 1 unit, got {len(view['units'])}"
+
+    unit = view["units"][0]
+    roles = {sl["role"] for sl in unit["source_slices"]}
+    assert roles == {"skeleton", "deep_theory", "practice"}
+
+    sec = view["sections"][0]
+    assert sec["dedup_ratio"] > 0.0
+    assert sec["macro_context"] if "macro_context" in sec else sec["page_content"]
+    assert sec["page_content"].count(shared_para) == 1
+
+    # Page 1 and Page 2 from BOTH PDFs must survive with distinct (source_file, page_number) identities
+    page_keys = {(pg.get("source_file"), pg.get("page_number")) for pg in sec["page_images"]}
+    assert len(page_keys) == 4
+    assert (slide_doc, 1) in page_keys
+    assert (textbook_doc, 1) in page_keys
+
+    fig_sources = {fg.get("source_file"): fg.get("source_label") for fg in sec["figures"]}
+    assert fig_sources[slide_doc] == "Lecture 3 Slides"
+    assert fig_sources[textbook_doc] == "Giáo trình ML"
+
+    # Role-aware synthesized beats should order skeleton -> deep_theory -> practice
+    beats = sec["teaching_beats"]
+    assert len(beats) >= 3
+    assert any(b.get("archetype") == "worked_example" for b in beats)
+
+
+def test_sibling_contrast_guard_and_same_file_barrier(monkeypatch, tmp_path):
+    facade, dag, vector, _, _ = _make_harness(monkeypatch, tmp_path)
+    course = dag.create_course("Algorithms & Regularization", course_id="course_sib")
+    cid = course["course_id"]
+
+    d1 = "doc_a__notes.md"
+    d2 = "doc_b__slides.pdf"
+    dag.attach_document_to_course(course_id=cid, doc_id=d1, display_name="Notes")
+    dag.attach_document_to_course(course_id=cid, doc_id=d2, display_name="Slides")
+
+    # Contrasting siblings across different files: BFS vs DFS, L1 vs L2, plus two sections inside d1
+    vector.upsert_section(
+        "L1 Regularization (Lasso) uses sum of |w_i| encouraging sparsity.",
+        {"source": d1, "section": "Week 2: L1 Regularization", "Chapter": "Reg", "seq_id": 0, "main_entities": ["L1 Regularization"]},
+        _pid("l1_d1"),
+    )
+    vector.upsert_section(
+        "BFS (Breadth-First Search) traverses graphs level by level with a queue.",
+        {"source": d1, "section": "BFS Graph Traversal", "Chapter": "Graphs", "seq_id": 1, "main_entities": ["BFS"]},
+        _pid("bfs_d1"),
+    )
+    vector.upsert_section(
+        "Another summary of SVM inside Notes file.",
+        {"source": d1, "section": "SVM Overview", "Chapter": "SVM", "seq_id": 2, "main_entities": ["SVM"]},
+        _pid("svm_d1_a"),
+    )
+    vector.upsert_section(
+        "Yet another SVM section in the SAME Notes file must stay separate.",
+        {"source": d1, "section": "SVM Margin Notes", "Chapter": "SVM", "seq_id": 3, "main_entities": ["SVM"]},
+        _pid("svm_d1_b"),
+    )
+    vector.upsert_section(
+        "L2 Regularization (Ridge) penalizes sum of w_i^2 for weight decay.",
+        {"source": d2, "section": "Chapter 2: L2 Regularization", "Chapter": "Reg", "seq_id": 0, "main_entities": ["L2 Regularization"]},
+        _pid("l2_d2"),
+    )
+    vector.upsert_section(
+        "DFS (Depth-First Search) explores deepest branch first using a stack.",
+        {"source": d2, "section": "DFS Graph Traversal", "Chapter": "Graphs", "seq_id": 1, "main_entities": ["DFS"]},
+        _pid("dfs_d2"),
+    )
+
+    view = facade.get_course_syllabus_view(cid, user_id="u_test")
+    assert view is not None
+    # None of (L1 vs L2), (BFS vs DFS), or (SVM Overview vs SVM Margin Notes in same doc) should merge!
+    assert len(view["units"]) == 6
+    for u in view["units"]:
+        doc_ids_in_unit = [sl["doc_id"] for sl in u["source_slices"]]
+        assert len(doc_ids_in_unit) == len(set(doc_ids_in_unit))
+
+
+def test_topological_prerequisite_ordering_independent_of_upload_order(monkeypatch, tmp_path):
+    facade, dag, vector, _, _ = _make_harness(monkeypatch, tmp_path)
+    course = dag.create_course("Topological ML", course_id="course_topo")
+    cid = course["course_id"]
+
+    # Deliberately attach Advanced topic FIRST and foundational Linear Algebra LAST!
+    adv_doc = "doc_1__kernel.md"
+    mid_doc = "doc_2__svm.md"
+    base_doc = "doc_3__linalg.md"
+    dag.attach_document_to_course(course_id=cid, doc_id=adv_doc, display_name="Kernel")
+    dag.attach_document_to_course(course_id=cid, doc_id=mid_doc, display_name="SVM")
+    dag.attach_document_to_course(course_id=cid, doc_id=base_doc, display_name="LinAlg")
+
+    vector.upsert_section(
+        "Kernel Trick maps data into higher dimensions using Mercer theorem.",
+        {"source": adv_doc, "section": "Kernel Trick", "Chapter": "Advanced", "seq_id": 0, "main_entities": ["Kernel Trick"]},
+        _pid("topo_kernel"),
+    )
+    vector.upsert_section(
+        "SVM maximizes separating margin using inner products.",
+        {"source": mid_doc, "section": "Support Vector Machine", "Chapter": "Core", "seq_id": 0, "main_entities": ["SVM"]},
+        _pid("topo_svm"),
+    )
+    vector.upsert_section(
+        "Linear Algebra inner products and vector spaces.",
+        {"source": base_doc, "section": "Linear Algebra Foundations", "Chapter": "Foundations", "seq_id": 0, "main_entities": ["Linear Algebra"]},
+        _pid("topo_linalg"),
+    )
+
+    dag._memory_concepts["c_linalg"] = {"id": "c_linalg", "canonical_name": "Linear Algebra", "display_label": "Linear Algebra"}
+    dag._memory_concepts["c_svm"] = {"id": "c_svm", "canonical_name": "SVM", "display_label": "SVM"}
+    dag._memory_concepts["c_kernel"] = {"id": "c_kernel", "canonical_name": "Kernel Trick", "display_label": "Kernel Trick"}
+    dag._memory_edges.extend([
+        {"source": "c_linalg", "target": "c_svm", "relation": "PREREQUISITE_OF"},
+        {"source": "c_svm", "target": "c_kernel", "relation": "PREREQUISITE_OF"},
+    ])
+
+    view = facade.get_course_syllabus_view(cid, user_id="u_test")
+    ordered_titles = [u["title"] for u in view["units"]]
+    assert ordered_titles == [
+        "Linear Algebra Foundations",
+        "Support Vector Machine",
+        "Kernel Trick",
+    ]
+
+
+def test_incremental_attach_preserves_unit_id_marks_supplement_and_prunes_on_delete(monkeypatch, tmp_path):
+    facade, dag, vector, _, _ = _make_harness(monkeypatch, tmp_path)
+    course = dag.create_course("Incremental Course", course_id="course_inc")
+    cid = course["course_id"]
+
+    d1 = "doc_1__svm_intro.pdf"
+    dag.attach_document_to_course(course_id=cid, doc_id=d1, display_name="SVM Intro")
+    vector.upsert_section(
+        "SVM basics and margin geometry.",
+        {"source": d1, "section": "Support Vector Machine (SVM)", "Chapter": "Ch1", "seq_id": 0, "main_entities": ["SVM"]},
+        _pid("inc_d1"),
+    )
+
+    v1 = facade.get_course_syllabus_view(cid, user_id="u_inc")
+    orig_unit_id = v1["units"][0]["unit_id"]
+    orig_title = v1["units"][0]["title"]
+
+    # Student finishes studying this unit on the virtual course document
+    dag.save_section_handover(
+        "u_inc",
+        f"course::{cid}",
+        orig_title,
+        {"summary_text": "Mastered SVM basics", "from_section": orig_title},
+    )
+
+    # Attach supplementary practice file later
+    d2 = "doc_2__svm_exercises.docx"
+    dag.attach_document_to_course(course_id=cid, doc_id=d2, display_name="SVM Exercises")
+    vector.upsert_section(
+        "Bài 1: Chứng minh lề hình học SVM bằng 1/||w||.",
+        {"source": d2, "section": "Bài tập SVM", "Chapter": "Practice", "seq_id": 0, "main_entities": ["SVM"]},
+        _pid("inc_d2"),
+    )
+
+    v2 = facade.get_course_syllabus_view(cid, user_id="u_inc")
+    assert len(v2["units"]) == 1
+    u2 = v2["units"][0]
+    assert u2["unit_id"] == orig_unit_id
+    assert u2["title"] == orig_title
+    assert u2["has_new_supplement"] is True
+    new_flags = {sl["doc_id"]: sl.get("is_supplementary_new") for sl in u2["source_slices"]}
+    assert new_flags[d1] is False
+    assert new_flags[d2] is True
+
+    # Delete the supplementary file -> unit remains intact without the deleted slice or stale supplement flag
+    facade.delete_document(d2)
+    v3 = facade.get_course_syllabus_view(cid, user_id="u_inc")
+    assert len(v3["units"]) == 1
+    assert [sl["doc_id"] for sl in v3["units"][0]["source_slices"]] == [d1]
+    assert v3["units"][0]["has_new_supplement"] is False
+
+
+def test_virtual_course_api_routes_and_runtime_auto_qa_scoping(monkeypatch, tmp_path):
+    facade, dag, vector, runtime, prioritized_calls = _make_harness(monkeypatch, tmp_path)
+    course = dag.create_course("GNN Seminar", course_id="course_gnn")
+    cid = course["course_id"]
+    vfile = f"course::{cid}"
+
+    d_slide = "doc_1__gnn_slide.pdf"
+    d_book = "doc_2__gnn_book.pdf"
+    dag.attach_document_to_course(course_id=cid, doc_id=d_slide, display_name="GNN Slides")
+    dag.attach_document_to_course(course_id=cid, doc_id=d_book, display_name="GNN Book")
+
+    vector.upsert_section(
+        "Graph Neural Networks pass messages along edges.",
+        {
+            "source": d_slide,
+            "section": "Message Passing GNN",
+            "Chapter": "Ch1",
+            "seq_id": 0,
+            "ingestion_status": "pending",
+            "main_entities": ["SVM"],
+        },
+        _pid("gnn_s1"),
+    )
+    vector.upsert_section(
+        "Deep theory of Message Passing Neural Networks and neighborhood aggregation.",
+        {
+            "source": d_book,
+            "section": "Chương 1: Message Passing Neural Networks",
+            "Chapter": "Ch1",
+            "seq_id": 0,
+            "ingestion_status": "ready",
+            "main_entities": ["SVM"],
+        },
+        _pid("gnn_b1"),
+    )
+
+    app = create_app()
+    app.dependency_overrides[get_learning_app] = lambda: facade
+    client = TestClient(app)
+
+    res = client.get(f"/api/courses/{cid}/syllabus", params={"user_id": "u_api"})
+    assert res.status_code == 200
+    payload = res.json()
+    assert payload["course_id"] == cid
+    assert payload["virtual_file_name"] == vfile
+    assert len(payload["sections"]) == 1
+    unit_title = payload["sections"][0]["section"]
+    assert payload["ingestion_status"]["sections"][unit_title] == "pending"
+
+    res_doc = client.get(f"/api/documents/{vfile}", params={"user_id": "u_api"})
+    assert res_doc.status_code == 200
+    assert unit_title in [sec for secs in res_doc.json()["table_of_contents"].values() for sec in secs]
+
+    res_prio = client.post(f"/api/documents/{vfile}/prioritize", json={"section": unit_title, "wait_seconds": 0.0})
+    assert res_prio.status_code == 200
+    assert len(prioritized_calls) == 2
+
+    # RuntimeEngine AUTO_QA on virtual course + unit must treat slices inside the active unit as in-section (no false foreign expansion)
+    monkeypatch.setattr(
+        runtime,
+        "_probe_across_files",
+        lambda query, doc_ids, limit=5: [
+            {
+                "source": d_book,
+                "section": "Chương 1: Message Passing Neural Networks",
+                "page_content": "Neighborhood aggregation formula.",
+                "score": 0.92,
+                "metadata": {"source": d_book, "section": "Chương 1: Message Passing Neural Networks"},
+            }
+        ],
+    )
+    ctx = runtime._resolve_auto_qa_context(
+        action_mode="AUTO_QA",
+        query="Explain neighborhood aggregation",
+        target_file=vfile,
+        target_section=unit_title,
+        user_id="u_api",
+    )
+    assert ctx["scope_tier"] == "section"
+    assert set(ctx["sources"]) == {d_slide, d_book}
+
+    briefing, err = runtime.get_source_briefing(vfile, language="en")
+    assert err is None
+    assert briefing["synopsis"] == "Unified course synopsis"
+
+
+def test_prefix_boilerplate_guards_and_untaught_title_upgrade(monkeypatch, tmp_path):
+    assert (
+        _strip_container_prefix("Bài tập: Support Vector Machine (SVM) (Overview)")
+        == "Support Vector Machine (SVM)"
+    )
+    assert _strip_container_prefix("Section 12.4.") == "Section 12.4"
+
+    facade, dag, vector, _, _ = _make_harness(monkeypatch, tmp_path)
+    course = dag.create_course("Title Upgrade Course", course_id="course_upg")
+    cid = course["course_id"]
+
+    doc_ex = "doc_1__svm_ex.docx"
+    doc_book = "doc_2__svm_book.pdf"
+    doc_intro = "doc_3__svm_intro.pdf"
+    dag.attach_document_to_course(course_id=cid, doc_id=doc_ex, display_name="Bài tập SVM")
+
+    vector.upsert_section(
+        "Bài 1: Tính biên SVM.",
+        {"source": doc_ex, "section": "Bài tập: Support Vector Machine (SVM)", "Chapter": "Bài tập", "seq_id": 0, "main_entities": ["SVM"]},
+        _pid("upg_ex"),
+    )
+    v1 = facade.get_course_syllabus_view(cid, user_id="u_upg")
+    orig_uid = v1["units"][0]["unit_id"]
+    assert v1["units"][0]["title"] == "Support Vector Machine (SVM)"
+
+    # Attach textbook later while unit is still untaught -> title upgrades to deep_theory textbook title while unit_id stays identical!
+    dag.attach_document_to_course(course_id=cid, doc_id=doc_book, display_name="Giáo trình SVM")
+    vector.upsert_section(
+        "Lý thuyết chuyên sâu về Máy Vector Hỗ Trợ (SVM).",
+        {"source": doc_book, "section": "Chương 4: Máy Vector Hỗ Trợ (SVM)", "Chapter": "Chương 4: SVM", "seq_id": 0, "main_entities": ["SVM"]},
+        _pid("upg_book"),
+    )
+    dag.attach_document_to_course(course_id=cid, doc_id=doc_intro, display_name="Slide Giới thiệu")
+    vector.upsert_section(
+        "Tổng quan tài liệu môn học.",
+        {"source": doc_intro, "section": "General Chapter: Introduction (Overview)", "Chapter": "Mở đầu", "seq_id": 0, "main_entities": ["SVM"]},
+        _pid("upg_intro"),
+    )
+
+    v2 = facade.get_course_syllabus_view(cid, user_id="u_upg")
+    assert len(v2["units"]) == 2
+    svm_unit = next(u for u in v2["units"] if u["unit_id"] == orig_uid)
+    assert svm_unit["title"] == "Máy Vector Hỗ Trợ (SVM)"
+    intro_unit = next(u for u in v2["units"] if u["unit_id"] != orig_uid)
+    assert len(intro_unit["source_slices"]) == 1
+

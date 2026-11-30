@@ -31,6 +31,8 @@ export function visualActionToBoardActionClient(
     caption: matchedFig?.caption || "",
     image_url: matchedFig?.image_url || "",
     page_number: matchedFig?.page_number ?? null,
+    source_file: matchedFig?.source_file,
+    source_label: matchedFig?.source_label,
     label: vis.label || "",
     visual_action: normalizedVis,
     source_kind: "ai",

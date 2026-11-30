@@ -8,6 +8,7 @@ from typing import Any, Dict, Iterable, List, Optional
 
 from core.evidence_guard import persist_verified_misconception, verify_literal_evidence
 from core.i18n import normalize_lang, resolve_qa_response_lang, tr, tutor_language_rule
+from application.syllabus_merger import CourseSyllabusBuilder
 from runtime.protocols import (
     StreamingBeatExtractor,
     apply_board_actions,
@@ -960,39 +961,90 @@ class RuntimeEngine:
         resolved_lang = self._resolve_lang(user_id, language or (step_data or {}).get("language") or "")
         if action_mode == "LEARNING":
             print("\n[ENGINE] Dispatching to MultiAgentRuntime (Streaming)...")
-            raw_context = self.vector_db.get_section_exact(target_file, target_section)
-            anchor_records = (
-                [
-                    r for r in raw_context
-                    if not isinstance(r, dict) or r.get("metadata", {}).get("type", "section_anchor") != "curriculum_group"
-                ]
-                if isinstance(raw_context, list)
-                else raw_context
-            )
+            virtual_resolved = self._resolve_virtual_course_section(target_file, target_section, user_id=user_id)
             macro_context_str = ""
             section_meta: Dict[str, Any] = {}
-            if anchor_records and isinstance(anchor_records, list):
-                if isinstance(anchor_records[0], dict):
-                    macro_context_str = anchor_records[0].get("page_content", "")
-                    section_meta = anchor_records[0].get("metadata", {}) or {}
-                else:
-                    macro_context_str = str(anchor_records[0])
-            elif isinstance(raw_context, str):
-                macro_context_str = raw_context
-
             enriched_step = dict(step_data or {})
-            if hasattr(self.vector_db, "get_curriculum_groups") and (
-                not enriched_step.get("content_focus") or not enriched_step.get("required_agents")
-            ):
-                try:
-                    groups = self.vector_db.get_curriculum_groups(target_file, target_section)
-                    if groups:
-                        first_group = groups[0]
-                        enriched_step.setdefault("step_title", first_group.get("step_title", target_section))
-                        enriched_step.setdefault("content_focus", first_group.get("content_focus", ""))
-                        enriched_step.setdefault("required_agents", first_group.get("required_agents", ["concept", "example"]))
-                except Exception:
-                    pass
+
+            if virtual_resolved is not None:
+                composed = virtual_resolved["composed"]
+                unit = virtual_resolved["unit"]
+                syllabus = virtual_resolved["syllabus"]
+                macro_context_str = str(composed.get("macro_context") or "")
+                unit_title = str(composed.get("title") or unit.get("title") or target_section).strip()
+                section_meta = {
+                    "type": "section_anchor",
+                    "section": unit_title,
+                    "unit_id": composed.get("unit_id"),
+                    "main_entities": composed.get("main_entities") or [],
+                    "anchor_nodes": composed.get("anchor_nodes") or [],
+                    "visual_figures_json": json.dumps(composed.get("figures") or [], ensure_ascii=False),
+                    "page_images_json": json.dumps(composed.get("page_images") or [], ensure_ascii=False),
+                    "subsections_json": json.dumps(composed.get("subsections") or [], ensure_ascii=False),
+                    "teaching_beats_json": json.dumps(composed.get("teaching_beats") or [], ensure_ascii=False),
+                    "start_page": composed.get("start_page"),
+                    "end_page": composed.get("end_page"),
+                }
+                enriched_step.setdefault("step_title", unit_title)
+                enriched_step.setdefault("required_agents", ["concept", "example"])
+                enriched_step.setdefault("unit_id", composed.get("unit_id"))
+                enriched_step.setdefault("source_slices", composed.get("source_slices") or [])
+                enriched_step.setdefault("primary_doc_id", composed.get("primary_doc_id") or "")
+                enriched_step.setdefault("dedup_ratio", composed.get("dedup_ratio", 0.0))
+                if not enriched_step.get("content_focus"):
+                    slices_desc = ", ".join(
+                        f"{sl.get('display_name') or sl.get('doc_id')} ({sl.get('role')})"
+                        for sl in (composed.get("source_slices") or [])
+                    )
+                    enriched_step["content_focus"] = (
+                        f"Unified syllabus unit '{unit_title}' merged from: {slices_desc}"
+                        if slices_desc
+                        else f"Teach unified syllabus unit '{unit_title}'"
+                    )
+                if not enriched_step.get("next_section"):
+                    toc_map = syllabus.get("table_of_contents") or {}
+                    flat_secs = [
+                        str(s).strip()
+                        for secs in (toc_map.values() if isinstance(toc_map, dict) else [])
+                        if isinstance(secs, list)
+                        for s in secs
+                        if str(s).strip()
+                    ]
+                    if unit_title in flat_secs:
+                        pos = flat_secs.index(unit_title)
+                        if pos + 1 < len(flat_secs):
+                            enriched_step["next_section"] = flat_secs[pos + 1]
+            else:
+                raw_context = self.vector_db.get_section_exact(target_file, target_section)
+                anchor_records = (
+                    [
+                        r for r in raw_context
+                        if not isinstance(r, dict) or r.get("metadata", {}).get("type", "section_anchor") != "curriculum_group"
+                    ]
+                    if isinstance(raw_context, list)
+                    else raw_context
+                )
+                if anchor_records and isinstance(anchor_records, list):
+                    if isinstance(anchor_records[0], dict):
+                        macro_context_str = anchor_records[0].get("page_content", "")
+                        section_meta = anchor_records[0].get("metadata", {}) or {}
+                    else:
+                        macro_context_str = str(anchor_records[0])
+                elif isinstance(raw_context, str):
+                    macro_context_str = raw_context
+
+                if hasattr(self.vector_db, "get_curriculum_groups") and (
+                    not enriched_step.get("content_focus") or not enriched_step.get("required_agents")
+                ):
+                    try:
+                        groups = self.vector_db.get_curriculum_groups(target_file, target_section)
+                        if groups:
+                            first_group = groups[0]
+                            enriched_step.setdefault("step_title", first_group.get("step_title", target_section))
+                            enriched_step.setdefault("content_focus", first_group.get("content_focus", ""))
+                            enriched_step.setdefault("required_agents", first_group.get("required_agents", ["concept", "example"]))
+                    except Exception:
+                        pass
 
             if not enriched_step.get("main_entities"):
                 enriched_step["main_entities"] = _parse_concept_list(
@@ -1074,6 +1126,7 @@ class RuntimeEngine:
 
                 sub_start = merged_sub.get("start_page")
                 sub_end = merged_sub.get("end_page")
+                sub_src = str(merged_sub.get("source_file") or "").strip()
                 all_figs = list(enriched_step.get("figures") or [])
                 if sub_start is not None and sub_end is not None and all_figs:
                     if any(f.get("page_number") is not None for f in all_figs if isinstance(f, dict)):
@@ -1082,6 +1135,7 @@ class RuntimeEngine:
                             if isinstance(f, dict)
                             and f.get("page_number") is not None
                             and int(sub_start) <= int(f["page_number"]) <= int(sub_end)
+                            and (not sub_src or not f.get("source_file") or str(f.get("source_file")).strip() == sub_src)
                         ]
             elif not enriched_step.get("teaching_beats"):
                 if stored_beats:
@@ -1438,17 +1492,29 @@ class RuntimeEngine:
     ) -> tuple[Dict[str, Any], Optional[str]]:
         """Generate an on-demand interactive simulation widget for a target section."""
         resolved_lang = self._resolve_lang(user_id, language)
-        section_data = self.vector_db.get_section_exact(target_file, target_section)
-        anchor_records = [
-            r for r in (section_data or [])
-            if isinstance(r, dict) and (r.get("metadata") or {}).get("type", "section_anchor") != "curriculum_group"
-        ]
-        if not anchor_records:
-            return {}, "Lesson content not found in database."
+        virtual_resolved = self._resolve_virtual_course_section(target_file, target_section, user_id=user_id)
+        if virtual_resolved is not None:
+            composed = virtual_resolved["composed"]
+            full_text = str(composed.get("macro_context") or "")
+            meta = {
+                "main_entities": composed.get("main_entities") or [],
+                "anchor_nodes": composed.get("anchor_nodes") or [],
+            }
+            figures = list(composed.get("figures") or [])
+        else:
+            section_data = self.vector_db.get_section_exact(target_file, target_section)
+            anchor_records = [
+                r for r in (section_data or [])
+                if isinstance(r, dict) and (r.get("metadata") or {}).get("type", "section_anchor") != "curriculum_group"
+            ]
+            if not anchor_records:
+                return {}, "Lesson content not found in database."
 
-        full_text = anchor_records[0].get("page_content", "")
-        meta = anchor_records[0].get("metadata", {}) or {}
-        figures = parse_json_list(meta.get("visual_figures_json"))
+            full_text = anchor_records[0].get("page_content", "")
+            meta = anchor_records[0].get("metadata", {}) or {}
+            figures = parse_json_list(meta.get("visual_figures_json"))
+        if not full_text:
+            return {}, "Lesson content not found in database."
         clean_focus = str(focus or "").strip()
         focus_prefix = f"[SPECIFIC SIMULATION FOCUS]: {clean_focus}\n\n" if clean_focus else ""
         step_data = {
@@ -1526,11 +1592,26 @@ class RuntimeEngine:
         macro_context = ""
         micro_context = ""
         section_figures: List[Dict[str, Any]] = []
-        search_results = self.vector_db.search_candidates_and_fetch_parent(
-            query=query,
-            llm_service=self.llm_service,
-            target_file=target_file,
-        )
+        cmeta_qa = self._resolve_course_context_meta(target_file=target_file)
+        if self._virtual_course_id(target_file) and cmeta_qa.get("doc_ids"):
+            search_results = []
+            for did in cmeta_qa["doc_ids"]:
+                try:
+                    search_results.extend(
+                        self.vector_db.search_candidates_and_fetch_parent(
+                            query=query,
+                            llm_service=self.llm_service,
+                            target_file=did,
+                        ) or []
+                    )
+                except Exception:
+                    pass
+        else:
+            search_results = self.vector_db.search_candidates_and_fetch_parent(
+                query=query,
+                llm_service=self.llm_service,
+                target_file=target_file,
+            )
 
         if search_results:
             macro_list = []
@@ -1549,13 +1630,11 @@ class RuntimeEngine:
             micro_context = "\n---\n".join(micro_list)
             anchor_nodes = list(all_anchors)
 
-        if not section_figures and target_file and target_section and hasattr(self.vector_db, "get_section_exact"):
+        if not section_figures and target_file and target_section:
             try:
-                sec_records = self.vector_db.get_section_exact(target_file, target_section) or []
-                for rec in sec_records:
-                    meta = rec.get("metadata", {}) if isinstance(rec, dict) else {}
-                    if meta.get("type", "section_anchor") != "curriculum_group":
-                        section_figures.extend(parse_json_list(meta.get("visual_figures_json")))
+                _, _, exact_figs = self._collect_section_exact(target_file, target_section)
+                if exact_figs:
+                    section_figures.extend(exact_figs)
             except Exception:
                 pass
 
@@ -1588,12 +1667,89 @@ class RuntimeEngine:
         except Exception:
             return []
 
+    @staticmethod
+    def _virtual_course_id(target_file: str) -> str:
+        clean = str(target_file or "").strip()
+        if clean.startswith("course::"):
+            return clean[len("course::"):].strip()
+        return ""
+
+    def _get_syllabus_builder(self) -> CourseSyllabusBuilder:
+        return CourseSyllabusBuilder(
+            vector_store=self.vector_db,
+            graph_store=self.graph_db,
+            llm_service=self.llm_service,
+        )
+
+    def _resolve_virtual_course_section(
+        self,
+        target_file: str,
+        target_section: str,
+        user_id: str = "guest_01",
+    ) -> Optional[Dict[str, Any]]:
+        cid = self._virtual_course_id(target_file)
+        if not cid or self.graph_db is None or not hasattr(self.graph_db, "get_course"):
+            return None
+        try:
+            course = self.graph_db.get_course(cid)
+        except Exception:
+            course = None
+        if not isinstance(course, dict):
+            return None
+        syllabus = (
+            self.graph_db.get_course_syllabus(cid)
+            if hasattr(self.graph_db, "get_course_syllabus")
+            else course.get("syllabus")
+        )
+        builder = self._get_syllabus_builder()
+        if not isinstance(syllabus, dict) or not syllabus.get("units"):
+            syllabus = builder.build_or_update_syllabus(course, user_id=user_id, polish_with_llm=False)
+            if hasattr(self.graph_db, "save_course_syllabus"):
+                self.graph_db.save_course_syllabus(cid, syllabus)
+        units = list(syllabus.get("units") or [])
+        if not units:
+            return None
+        clean_target = str(target_section or "").strip()
+        if not clean_target:
+            return {"course": course, "syllabus": syllabus, "unit": None, "composed": None}
+        low_target = clean_target.lower()
+        matched_unit = next(
+            (
+                u for u in units
+                if isinstance(u, dict)
+                and (
+                    str(u.get("unit_id") or "").strip() == clean_target
+                    or str(u.get("title") or "").strip().lower() == low_target
+                    or any(
+                        str(sl.get("section") or "").strip().lower() == low_target
+                        for sl in (u.get("source_slices") or [])
+                        if isinstance(sl, dict)
+                    )
+                )
+            ),
+            None,
+        )
+        if not matched_unit:
+            return None
+        composed = builder.compose_unit_learning_material(cid, matched_unit)
+        return {"course": course, "syllabus": syllabus, "unit": matched_unit, "composed": composed}
+
     def _collect_section_exact(
         self,
         target_file: str,
         target_section: str,
     ) -> tuple[str, List[str], List[Dict[str, Any]]]:
-        if not target_file or not target_section or not hasattr(self.vector_db, "get_section_exact"):
+        if not target_file or not target_section:
+            return "", [], []
+        virtual_resolved = self._resolve_virtual_course_section(target_file, target_section)
+        if virtual_resolved is not None and isinstance(virtual_resolved.get("composed"), dict):
+            composed = virtual_resolved["composed"]
+            return (
+                str(composed.get("macro_context") or ""),
+                list(composed.get("main_entities") or composed.get("anchor_nodes") or []),
+                list(composed.get("figures") or []),
+            )
+        if not hasattr(self.vector_db, "get_section_exact"):
             return "", [], []
         try:
             records = self.vector_db.get_section_exact(target_file, target_section) or []
@@ -1621,6 +1777,8 @@ class RuntimeEngine:
     def _resolve_course_context_meta(self, *, course_id: str = "", target_file: str = "") -> Dict[str, Any]:
         clean_cid = str(course_id or "").strip()
         clean_file = str(target_file or "").strip()
+        if not clean_cid and clean_file.startswith("course::"):
+            clean_cid = clean_file[len("course::"):].strip()
         course_obj: Optional[Dict[str, Any]] = None
         if clean_cid and self.graph_db is not None and hasattr(self.graph_db, "get_course"):
             try:
@@ -1919,16 +2077,23 @@ class RuntimeEngine:
                 except Exception:
                     pass
 
+        state_docs: List[str] = []
+        if cmeta.get("course_id"):
+            state_docs.append(f"course::{cmeta['course_id']}")
+        for d in doc_ids:
+            if d not in state_docs:
+                state_docs.append(d)
+
         if hasattr(self.graph_db, "list_lesson_sessions"):
             p_lines: List[str] = []
-            for did in doc_ids:
-                disp = doc_names.get(did) or self._format_source_label(did)
+            for did in state_docs:
+                disp = "Giáo án hợp nhất" if did.startswith("course::") else (doc_names.get(did) or self._format_source_label(did))
                 try:
                     parked = self.graph_db.list_lesson_sessions(user_id, did) or []
                     if isinstance(parked, list):
                         for p in parked[:3]:
                             if isinstance(p, dict) and p.get("section"):
-                                prefix = f"{disp} · " if len(doc_ids) > 1 else ""
+                                prefix = f"{disp} · " if len(state_docs) > 1 else ""
                                 p_lines.append(
                                     tr(
                                         lang,
@@ -1944,14 +2109,14 @@ class RuntimeEngine:
 
         if hasattr(self.graph_db, "list_section_handovers"):
             ho_lines: List[str] = []
-            for did in doc_ids:
-                disp = doc_names.get(did) or self._format_source_label(did)
+            for did in state_docs:
+                disp = "Giáo án hợp nhất" if did.startswith("course::") else (doc_names.get(did) or self._format_source_label(did))
                 try:
                     handovers = self.graph_db.list_section_handovers(user_id, did) or []
                     if isinstance(handovers, list):
                         for h in handovers[-5:]:
                             if isinstance(h, dict) and h.get("from_section"):
-                                prefix = f"{disp} · " if len(doc_ids) > 1 else ""
+                                prefix = f"{disp} · " if len(state_docs) > 1 else ""
                                 ho_lines.append(f"- {prefix}{h.get('from_section')}: {str(h.get('summary_text') or '')[:200]}")
                 except Exception:
                     pass
@@ -2044,12 +2209,39 @@ class RuntimeEngine:
         else:
             tier = "section"
 
+        virtual_slice_keys: set[tuple[str, str]] = set()
+        virtual_unit_docs: List[str] = []
+        is_virtual_eff = bool(self._virtual_course_id(eff_file))
+        if is_virtual_eff and target_section:
+            vres = self._resolve_virtual_course_section(eff_file, target_section, user_id=user_id)
+            if isinstance(vres, dict) and isinstance(vres.get("unit"), dict):
+                for sl in (vres["unit"].get("source_slices") or []):
+                    if isinstance(sl, dict) and sl.get("doc_id"):
+                        did_s = str(sl["doc_id"]).strip()
+                        sec_s = str(sl.get("section") or "").strip()
+                        virtual_slice_keys.add((did_s, sec_s))
+                        if did_s not in virtual_unit_docs:
+                            virtual_unit_docs.append(did_s)
+
+        def _is_in_active_unit(hit: Dict[str, Any]) -> bool:
+            h_src = str(hit.get("source") or (hit.get("metadata") or {}).get("source") or eff_file).strip()
+            h_sec = str(hit.get("section") or (hit.get("metadata") or {}).get("section") or "").strip()
+            if virtual_slice_keys:
+                return (h_src, h_sec) in virtual_slice_keys or any(
+                    d == h_src and (not s or not h_sec or s == h_sec)
+                    for d, s in virtual_slice_keys
+                )
+            if h_src != eff_file:
+                return False
+            return not h_sec or h_sec == target_section
+
+        base_unit_sources = virtual_unit_docs if is_virtual_eff else ([eff_file] if eff_file else [])
         macro_parts: List[str] = []
         micro_parts: List[str] = []
         anchors: set[str] = set()
         section_figures: List[Dict[str, Any]] = []
         matched_sections: List[str] = []
-        sources: List[str] = list(course_doc_ids) if tier == "document" else ([eff_file] if eff_file else [])
+        sources: List[str] = list(course_doc_ids) if tier == "document" else list(base_unit_sources or course_doc_ids)
         scope_label = ""
         navigate_to: Optional[Dict[str, str]] = None
         matched_courses_extra: List[Dict[str, str]] = []
@@ -2071,7 +2263,7 @@ class RuntimeEngine:
                     if target_section
                     else tr(lang, "Mục hiện tại", "Current section")
                 )
-                ctx["sources"] = [eff_file] if eff_file else []
+                ctx["sources"] = list(base_unit_sources or course_doc_ids)
                 src_labels, matched_courses = self._collect_course_badges(ctx["sources"])
                 ctx["source_labels"] = src_labels
                 ctx["matched_courses"] = matched_courses
@@ -2094,21 +2286,12 @@ class RuntimeEngine:
 
             if action_mode == "AUTO_QA":
                 hits = self._probe_across_files(query, course_doc_ids or [eff_file], limit=5)
-                foreign_hits = [
-                    h for h in hits
-                    if (
-                        str(h.get("source") or (h.get("metadata") or {}).get("source") or eff_file).strip() != eff_file
-                        or (
-                            str(h.get("section") or "").strip()
-                            and str(h.get("section") or "").strip() != target_section
-                        )
-                    )
-                ]
+                foreign_hits = [h for h in hits if not _is_in_active_unit(h)]
                 threshold = 0.45 if workspace_wide else 0.72
                 strong_foreign = [h for h in foreign_hits if float(h.get("score", 0.0) or 0.0) >= threshold][:2]
                 if strong_foreign:
                     tier = "document"
-                    hit_sources: List[str] = [eff_file] if eff_file else []
+                    hit_sources: List[str] = list(base_unit_sources)
                     for fh in strong_foreign:
                         fmeta = fh.get("metadata") or {}
                         fsrc = str(fh.get("source") or fmeta.get("source") or eff_file).strip()
@@ -2155,12 +2338,7 @@ class RuntimeEngine:
                 section_figures.extend(sec_figs)
 
             hits = self._probe_across_files(query, course_doc_ids, limit=5) if course_doc_ids else []
-            extra_hits = [
-                h for h in hits
-                if not target_section
-                or str(h.get("source") or (h.get("metadata") or {}).get("source") or eff_file).strip() != eff_file
-                or str((h.get("section") or (h.get("metadata") or {}).get("section") or "")).strip() != target_section
-            ]
+            extra_hits = [h for h in hits if not target_section or not _is_in_active_unit(h)]
             chosen = extra_hits[:3] if extra_hits else hits[:3]
             in_course_max = max((float(h.get("score", 0.0) or 0.0) for h in chosen), default=0.0)
 
@@ -2651,17 +2829,24 @@ class RuntimeEngine:
     ) -> Dict[str, Any]:
         """Inspect learned vs. unlearned prerequisites in Neo4j for a target section."""
         concepts: List[str] = []
-        if self.vector_db is not None and target_file:
-            try:
-                records = self.vector_db.get_section_exact(target_file, target_section) or []
-                for rec in records:
-                    meta = rec.get("metadata", {}) if isinstance(rec, dict) else {}
-                    if meta.get("type") == "curriculum_group":
-                        continue
-                    concepts.extend(_parse_concept_list(meta.get("main_entities")))
-                    concepts.extend(_parse_concept_list(meta.get("anchor_nodes")))
-            except Exception as exc:
-                print(f"[!] Prerequisite section lookup failed: {exc}")
+        if target_file:
+            if self._virtual_course_id(target_file):
+                virtual_resolved = self._resolve_virtual_course_section(target_file, target_section, user_id=user_id)
+                if virtual_resolved and isinstance(virtual_resolved.get("composed"), dict):
+                    comp = virtual_resolved["composed"]
+                    concepts.extend(comp.get("main_entities") or [])
+                    concepts.extend(comp.get("anchor_nodes") or [])
+            elif self.vector_db is not None:
+                try:
+                    records = self.vector_db.get_section_exact(target_file, target_section) or []
+                    for rec in records:
+                        meta = rec.get("metadata", {}) if isinstance(rec, dict) else {}
+                        if meta.get("type") == "curriculum_group":
+                            continue
+                        concepts.extend(_parse_concept_list(meta.get("main_entities")))
+                        concepts.extend(_parse_concept_list(meta.get("anchor_nodes")))
+                except Exception as exc:
+                    print(f"[!] Prerequisite section lookup failed: {exc}")
 
         unique_concepts = list(dict.fromkeys(concepts))
         learned: List[str] = []
@@ -2707,22 +2892,35 @@ class RuntimeEngine:
         - Returns: (Quiz List, Error Message)
         """
         resolved_lang = self._resolve_lang(user_id, language)
-        section_data = self.vector_db.get_section_exact(target_file, target_section)
-        anchor_records = [
-            r for r in (section_data or [])
-            if r.get("metadata", {}).get("type", "section_anchor") != "curriculum_group"
-        ]
-        if not anchor_records:
-            return [], "Lesson content not found in database."
+        virtual_resolved = self._resolve_virtual_course_section(target_file, target_section, user_id=user_id)
+        if virtual_resolved is not None and isinstance(virtual_resolved.get("composed"), dict):
+            composed = virtual_resolved["composed"]
+            full_text = str(composed.get("macro_context") or "")
+            if not full_text:
+                return [], "Lesson content not found in database."
+            meta = {
+                "main_entities": composed.get("main_entities") or [],
+                "anchor_nodes": composed.get("anchor_nodes") or [],
+            }
+            parsed_figures = list(composed.get("figures") or [])
+            parsed_pages = list(composed.get("page_images") or [])
+        else:
+            section_data = self.vector_db.get_section_exact(target_file, target_section)
+            anchor_records = [
+                r for r in (section_data or [])
+                if r.get("metadata", {}).get("type", "section_anchor") != "curriculum_group"
+            ]
+            if not anchor_records:
+                return [], "Lesson content not found in database."
 
-        full_text = anchor_records[0]["page_content"]
-        meta = anchor_records[0].get("metadata", {})
-        parsed_figures = meta.get("figures")
-        if not parsed_figures and meta.get("visual_figures_json"):
-            parsed_figures = parse_json_list(meta.get("visual_figures_json"))
-        parsed_pages = meta.get("page_images")
-        if not parsed_pages and meta.get("page_images_json"):
-            parsed_pages = parse_json_list(meta.get("page_images_json"))
+            full_text = anchor_records[0]["page_content"]
+            meta = anchor_records[0].get("metadata", {})
+            parsed_figures = meta.get("figures")
+            if not parsed_figures and meta.get("visual_figures_json"):
+                parsed_figures = parse_json_list(meta.get("visual_figures_json"))
+            parsed_pages = meta.get("page_images")
+            if not parsed_pages and meta.get("page_images_json"):
+                parsed_pages = parse_json_list(meta.get("page_images_json"))
         try:
             step_data = {
                 "step_title": target_section,
@@ -2786,12 +2984,40 @@ class RuntimeEngine:
         - Returns: (Briefing Dict, Error Message)
         """
         resolved_lang = normalize_lang(language)
-        section_records = self.vector_db.get_section_exact(target_file, "")
-        if not section_records:
-            return {}, "No content found for this file."
-            
-        section_records.sort(key=lambda x: x["metadata"].get("seq_id", 0))
-        full_content = "\n\n".join([r["page_content"] for r in section_records])
+        full_content = ""
+        cid = self._virtual_course_id(target_file)
+        if cid:
+            virtual_root = self._resolve_virtual_course_section(target_file, "")
+            if virtual_root and isinstance(virtual_root.get("syllabus"), dict):
+                builder = self._get_syllabus_builder()
+                units = [u for u in (virtual_root["syllabus"].get("units") or []) if isinstance(u, dict)]
+                unit_parts: List[str] = []
+                for u in units:
+                    comp = builder.compose_unit_learning_material(cid, u)
+                    body = str(comp.get("macro_context") or "").strip()
+                    if body:
+                        unit_parts.append(f"## {u.get('title') or 'Unit'}\n{body}")
+                full_content = "\n\n".join(unit_parts)
+            if not full_content:
+                cmeta = self._resolve_course_context_meta(course_id=cid, target_file=target_file)
+                fallback_records: List[Dict[str, Any]] = []
+                for did in cmeta.get("doc_ids") or []:
+                    try:
+                        fallback_records.extend(self.vector_db.get_section_exact(did, "") or [])
+                    except Exception:
+                        pass
+                if fallback_records:
+                    fallback_records.sort(key=lambda x: (x.get("metadata") or {}).get("seq_id", 0))
+                    full_content = "\n\n".join([str(r.get("page_content") or "") for r in fallback_records if r.get("page_content")])
+            if not full_content:
+                return {}, "No content found for this course."
+        else:
+            section_records = self.vector_db.get_section_exact(target_file, "")
+            if not section_records:
+                return {}, "No content found for this file."
+
+            section_records.sort(key=lambda x: x["metadata"].get("seq_id", 0))
+            full_content = "\n\n".join([r["page_content"] for r in section_records])
         try:
             if resolved_lang != "vi":
                 try:

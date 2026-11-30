@@ -724,12 +724,52 @@ class Neo4jManager(IGraphStore):
             if len(filtered) != len(docs):
                 touched_cid = cid
                 course["documents"] = filtered
+                # Prune removed document slices from cached Unified Course Syllabus cleanly
+                syl = course.get("syllabus")
+                if isinstance(syl, dict) and isinstance(syl.get("units"), list):
+                    pruned_units: List[Dict[str, Any]] = []
+                    for u in syl["units"]:
+                        if not isinstance(u, dict):
+                            continue
+                        slices = [
+                            s for s in (u.get("source_slices") or [])
+                            if isinstance(s, dict) and str(s.get("doc_id") or "") != clean_doc
+                        ]
+                        if not slices:
+                            continue
+                        u_copy = dict(u)
+                        u_copy["source_slices"] = slices
+                        u_copy["has_new_supplement"] = any(bool(s.get("is_supplementary_new")) for s in slices)
+                        pruned_units.append(u_copy)
+                    syl["units"] = pruned_units
+                    syl["updated_at"] = int(time.time() * 1000)
                 course["updated_at"] = int(time.time() * 1000)
                 if not filtered and cid.startswith("course_auto_"):
                     courses.pop(cid, None)
         if touched_cid is not None:
             self._save_local_snapshot()
         return touched_cid
+
+    def get_course_syllabus(self, course_id: str) -> Optional[Dict[str, Any]]:
+        cid = str(course_id or "").strip()
+        course = self._courses_store().get(cid)
+        if not isinstance(course, dict):
+            return None
+        syl = course.get("syllabus")
+        return json.loads(json.dumps(syl)) if isinstance(syl, dict) else None
+
+    def save_course_syllabus(self, course_id: str, syllabus: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+        cid = str(course_id or "").strip()
+        courses = self._courses_store()
+        course = courses.get(cid)
+        if not isinstance(course, dict) or not isinstance(syllabus, dict):
+            return None
+        stored = json.loads(json.dumps(syllabus))
+        stored["updated_at"] = int(time.time() * 1000)
+        course["syllabus"] = stored
+        course["updated_at"] = stored["updated_at"]
+        self._save_local_snapshot()
+        return json.loads(json.dumps(stored))
 
     def delete_course(self, course_id: str) -> List[str]:
         cid = str(course_id or "").strip()
@@ -2623,7 +2663,7 @@ class Neo4jManager(IGraphStore):
             self._sessions_store().pop(key, None)
         for key in [k for k in self._bridges_store() if k[1] == source_name]:
             self._bridges_store().pop(key, None)
-        for key in [k for k in self._handovers_store() if f"::{source_name}" == key[key.find("::"):]]:
+        for key in [k for k in self._handovers_store() if isinstance(k, str) and (k.endswith(f"::{source_name}") or f"::{source_name}::" in k)]:
             self._handovers_store().pop(key, None)
         prefix = f"{source_name}::"
         for cid in list(self._concepts_store().keys()):

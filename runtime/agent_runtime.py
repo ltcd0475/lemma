@@ -558,13 +558,20 @@ class MultiAgentRuntime:
             return src_id
 
         course_doc_ids = [target_file] if target_file else []
-        if target_file and self.graph_db is not None and hasattr(self.graph_db, "find_course_by_doc"):
+        if target_file and self.graph_db is not None:
             try:
-                parent_course = self.graph_db.find_course_by_doc(target_file)
-                if isinstance(parent_course, dict) and parent_course.get("course_id") and hasattr(self.graph_db, "get_course_doc_ids"):
-                    c_docs = list(self.graph_db.get_course_doc_ids(str(parent_course["course_id"])) or [])
+                clean_tf = str(target_file).strip()
+                if clean_tf.startswith("course::") and hasattr(self.graph_db, "get_course_doc_ids"):
+                    cid = clean_tf[len("course::"):].strip()
+                    c_docs = list(self.graph_db.get_course_doc_ids(cid) or []) if cid else []
                     if c_docs:
                         course_doc_ids = c_docs
+                elif hasattr(self.graph_db, "find_course_by_doc"):
+                    parent_course = self.graph_db.find_course_by_doc(clean_tf)
+                    if isinstance(parent_course, dict) and parent_course.get("course_id") and hasattr(self.graph_db, "get_course_doc_ids"):
+                        c_docs = list(self.graph_db.get_course_doc_ids(str(parent_course["course_id"])) or [])
+                        if c_docs:
+                            course_doc_ids = c_docs
             except Exception:
                 pass
 
@@ -1122,17 +1129,29 @@ class MultiAgentRuntime:
         """Bounded 1-hop cross-chapter verbatim lookup over Qdrant/TOC."""
         if self.vector_db is None:
             return ""
+        search_files = [target_file] if target_file else []
+        clean_tf = str(target_file or "").strip()
+        if clean_tf.startswith("course::") and self.graph_db is not None and hasattr(self.graph_db, "get_course_doc_ids"):
+            cid = clean_tf[len("course::"):].strip()
+            c_docs = list(self.graph_db.get_course_doc_ids(cid) or []) if cid else []
+            if c_docs:
+                search_files = c_docs
+
         passages: List[str] = []
         try:
             if (
                 self.llm_service is not None
                 and hasattr(self.vector_db, "search_candidates_and_fetch_parent")
             ):
-                results = self.vector_db.search_candidates_and_fetch_parent(
-                    query=query,
-                    llm_service=self.llm_service,
-                    target_file=target_file,
-                ) or []
+                results: List[Dict[str, Any]] = []
+                for sf in search_files or [""]:
+                    results.extend(
+                        self.vector_db.search_candidates_and_fetch_parent(
+                            query=query,
+                            llm_service=self.llm_service,
+                            target_file=sf,
+                        ) or []
+                    )
                 for res in results:
                     meta = res.get("metadata") or {}
                     sec = str(meta.get("section") or "").strip()
@@ -1146,7 +1165,9 @@ class MultiAgentRuntime:
 
         if not passages and hasattr(self.vector_db, "get_section_exact"):
             try:
-                rows = self.vector_db.get_section_exact(target_file, "") or []
+                rows: List[Dict[str, Any]] = []
+                for sf in search_files or [""]:
+                    rows.extend(self.vector_db.get_section_exact(sf, "") or [])
                 q_terms = {w.lower() for w in query.split() if len(w) >= 3}
                 scored: List[Tuple[int, str, str]] = []
                 for r in rows:

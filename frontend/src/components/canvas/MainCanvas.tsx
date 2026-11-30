@@ -77,7 +77,7 @@ interface MainCanvasProps {
   onOmniTabChange: (tab: OmniBoardTab) => void;
   isReaderOpen: boolean;
   onToggleReader: () => void;
-  onJumpToSource: (opts: { section?: string; pageNumber?: number }) => void;
+  onJumpToSource: (opts: { section?: string; pageNumber?: number; sourceFile?: string }) => void;
   boardState: BoardStateData;
   activeBoardItemId?: string;
   onSelectBoardItem?: (itemId: string) => void;
@@ -135,6 +135,7 @@ interface MainCanvasProps {
   onOpenCourseUpload?: (mode: "create_course" | "add_to_course", courseId?: string) => void;
   onRenameCourse?: (courseId: string, newTitle: string) => Promise<void> | void;
   onDeleteCourse?: (courseId: string) => Promise<void> | void;
+  onSelectUnifiedSyllabus?: () => void;
   onSelectCourseDoc?: (docId: string) => void;
   onRemoveCourseDoc?: (docId: string) => Promise<void> | void;
   onOpenCourseFsrs?: (courseId: string) => void;
@@ -224,6 +225,7 @@ export const MainCanvas: React.FC<MainCanvasProps> = ({
   onOpenCourseUpload,
   onRenameCourse,
   onDeleteCourse,
+  onSelectUnifiedSyllabus,
   onSelectCourseDoc,
   onRemoveCourseDoc,
   onOpenCourseFsrs,
@@ -378,8 +380,32 @@ export const MainCanvas: React.FC<MainCanvasProps> = ({
           </div>
 
           <div className="flex items-center gap-1.5 overflow-x-auto max-w-full [scrollbar-width:none] [&::-webkit-scrollbar]:hidden">
+            {onSelectUnifiedSyllabus && (activeCourse?.documents?.length || 0) > 0 && (
+              <button
+                type="button"
+                onClick={() => {
+                  setConfirmRemoveDocId(null);
+                  onSelectUnifiedSyllabus();
+                }}
+                title={tx(
+                  "Giáo án hợp nhất từ tất cả tài liệu trong môn học",
+                  "Unified course syllabus merged across all workspace files"
+                )}
+                className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg border text-xs shrink-0 transition-colors ${
+                  selectedDocument.startsWith("course::")
+                    ? "bg-[#1D4ED8] text-white border-[#1D4ED8] font-semibold"
+                    : "bg-white text-[#1D4ED8] hover:bg-[#EFF6FF] border-[#BFDBFE] font-medium"
+                }`}
+              >
+                <Sparkles className="w-3 h-3 shrink-0" strokeWidth={1.9} />
+                <span>{tx("Giáo án hợp nhất", "Unified Syllabus")}</span>
+              </button>
+            )}
+            {(activeCourse?.documents?.length || 0) > 0 && (
+              <span aria-hidden="true" className="w-px h-4 bg-[#E2E7F0] shrink-0 mx-0.5" />
+            )}
             {(activeCourse?.documents || []).map((doc) => {
-              const isActiveDoc = doc.doc_id === selectedDocument;
+              const isActiveDoc = !selectedDocument.startsWith("course::") && doc.doc_id === selectedDocument;
               const isBusyDoc =
                 doc.ingestion_status === "processing" || doc.ingestion_status === "queued";
               const isConfirmRem = confirmRemoveDocId === doc.doc_id;
@@ -502,7 +528,8 @@ export const MainCanvas: React.FC<MainCanvasProps> = ({
             selectedSection={selectedSection}
             activeSubsectionIdx={safeSubIdx}
             completedSubKeys={completedSubKeys}
-            fileName={documentDetails?.file_name || ""}
+            fileName={documentDetails?.file_name || selectedDocument || ""}
+            displayTitle={activeCourse?.title || undefined}
             ingestionStatus={ingestionStatus}
             progress={documentDetails?.progress}
             onSelectSection={handleSectionSelect}

@@ -28,6 +28,7 @@ from application.contracts import (
 from application.events import ApplicationEvent, EventKind
 from application.exceptions import InvalidModeError, OperationFailedError, ValidationError
 from application.ingestion_service import IngestionService
+from application.syllabus_merger import CourseSyllabusBuilder
 from core.evidence_guard import persist_verified_misconception
 from core.i18n import normalize_lang, tr
 from application.mappers import (
@@ -192,17 +193,83 @@ class LearningApplication:
             "The question stream could not be completed.",
         )
 
+    @staticmethod
+    def _virtual_course_id(file_name: str) -> str:
+        clean = str(file_name or "").strip()
+        if clean.startswith("course::"):
+            return clean[len("course::"):].strip()
+        return ""
+
+    def _get_syllabus_builder(self) -> CourseSyllabusBuilder:
+        llm = getattr(self.runtime_engine, "llm_service", None) or getattr(self.ingestion, "llm_service", None)
+        return CourseSyllabusBuilder(
+            vector_store=self.vector_store,
+            graph_store=self.graph_store,
+            llm_service=llm,
+        )
+
+    def refresh_course_syllabus(
+        self,
+        course_id: str,
+        *,
+        user_id: str = "guest_01",
+        polish_with_llm: bool = False,
+    ) -> dict[str, Any] | None:
+        clean_cid = str(course_id or "").strip()
+        if not clean_cid or not hasattr(self.graph_store, "get_course"):
+            return None
+        course = self.graph_store.get_course(clean_cid)
+        if not isinstance(course, dict):
+            return None
+        builder = self._get_syllabus_builder()
+        syllabus = builder.build_or_update_syllabus(
+            course,
+            user_id=user_id.strip() or "guest_01",
+            polish_with_llm=polish_with_llm,
+        )
+        if hasattr(self.graph_store, "save_course_syllabus"):
+            self.graph_store.save_course_syllabus(clean_cid, syllabus)
+        return syllabus
+
     def ingest(self, request: IngestDocumentRequest) -> Iterable[ApplicationEvent]:
-        self._finalize_course_attachment(request)
-        return self.ingestion.ingest(request)
+        meta = self._finalize_course_attachment(request)
+        cid = str(getattr(request, "course_id", "") or meta.get("course_id") or "").strip()
+
+        def _stream_and_sync() -> Iterable[ApplicationEvent]:
+            synced = False
+            for ev in self.ingestion.ingest(request):
+                if ev.kind == EventKind.FINAL and cid and not synced:
+                    synced = True
+                    try:
+                        self.refresh_course_syllabus(
+                            cid,
+                            user_id=getattr(request, "user_id", "guest_01") or "guest_01",
+                            polish_with_llm=False,
+                        )
+                    except Exception:
+                        pass
+                yield ev
+
+        return _stream_and_sync()
 
     def ingest_fast_start(self, request: IngestDocumentRequest) -> dict[str, Any]:
         if not request.file_name or not request.file_name.strip():
             raise ValidationError("Document file_name is required.")
         if not request.content or not request.content.strip():
             raise ValidationError("Document content cannot be empty.")
-        self._finalize_course_attachment(request)
-        return self.ingestion.ingest_fast_start(request)
+        meta = self._finalize_course_attachment(request)
+        result = self.ingestion.ingest_fast_start(request)
+        cid = str(getattr(request, "course_id", "") or meta.get("course_id") or "").strip()
+        if cid:
+            try:
+                self.refresh_course_syllabus(
+                    cid,
+                    user_id=getattr(request, "user_id", "guest_01") or "guest_01",
+                    polish_with_llm=False,
+                )
+            except Exception:
+                pass
+        return result
 
     @staticmethod
     def _pretty_stem(raw_name: str) -> str:
@@ -328,9 +395,78 @@ class LearningApplication:
             "display_name": final_disp,
         }
 
+    def _aggregate_virtual_slice_status(
+        self,
+        unit: dict[str, Any],
+        raw_status_by_doc: dict[str, dict[str, Any]],
+    ) -> str:
+        states: list[str] = []
+        for sl in (unit.get("source_slices") or []):
+            if not isinstance(sl, dict):
+                continue
+            did = str(sl.get("doc_id") or "").strip()
+            sec = str(sl.get("section") or "").strip()
+            st_map = (raw_status_by_doc.get(did) or {}).get("sections") or {}
+            st = str(st_map.get(sec) or "ready").strip().lower()
+            states.append(st)
+        if any(s in {"processing", "active"} for s in states):
+            return "processing"
+        if any(s in {"pending", "queued"} for s in states):
+            return "pending"
+        return "ready"
+
     def get_ingestion_status(self, file_name: str) -> dict[str, Any]:
         self._require_file_name(file_name)
-        return self.ingestion.get_ingestion_status(file_name)
+        cid = self._virtual_course_id(file_name)
+        if not cid:
+            return self.ingestion.get_ingestion_status(file_name)
+        _, doc_ids = self._resolve_course_scope(cid)
+        raw_by_doc: dict[str, dict[str, Any]] = {}
+        total = 0
+        completed = 0
+        overall_states: list[str] = []
+        for did in doc_ids:
+            try:
+                st = self.ingestion.get_ingestion_status(did) or {}
+            except Exception:
+                st = {}
+            raw_by_doc[did] = st
+            total += int(st.get("total", 0) or 0)
+            completed += int(st.get("completed", 0) or 0)
+            overall_states.append(str(st.get("status") or "idle").lower())
+
+        syllabus = (
+            self.graph_store.get_course_syllabus(cid)
+            if hasattr(self.graph_store, "get_course_syllabus")
+            else None
+        )
+        if not isinstance(syllabus, dict) or not syllabus.get("units"):
+            syllabus = self.refresh_course_syllabus(cid, polish_with_llm=False) or {}
+
+        unit_sections: dict[str, str] = {}
+        for u in (syllabus.get("units") or []):
+            if isinstance(u, dict) and u.get("title"):
+                unit_sections[str(u["title"])] = self._aggregate_virtual_slice_status(u, raw_by_doc)
+
+        if total <= 0 and unit_sections:
+            total = len(unit_sections)
+            completed = sum(1 for v in unit_sections.values() if v == "ready")
+
+        pct = round((completed / total) * 100.0, 1) if total > 0 else 100.0
+        agg_status = (
+            "processing"
+            if any(s in {"processing", "queued", "active"} for s in overall_states)
+            else ("completed" if doc_ids else "idle")
+        )
+        return {
+            "file_name": file_name,
+            "course_id": cid,
+            "status": agg_status,
+            "total": total,
+            "completed": completed,
+            "percent": pct,
+            "sections": unit_sections,
+        }
 
     def prioritize_section(
         self,
@@ -341,7 +477,50 @@ class LearningApplication:
         self._require_file_name(file_name)
         if not section_name.strip():
             raise ValidationError("Section name is required.")
-        return self.ingestion.prioritize_section(file_name, section_name, wait_seconds=wait_seconds)
+        cid = self._virtual_course_id(file_name)
+        if not cid:
+            return self.ingestion.prioritize_section(file_name, section_name, wait_seconds=wait_seconds)
+        syllabus = (
+            self.graph_store.get_course_syllabus(cid)
+            if hasattr(self.graph_store, "get_course_syllabus")
+            else None
+        )
+        if not isinstance(syllabus, dict) or not syllabus.get("units"):
+            syllabus = self.refresh_course_syllabus(cid, polish_with_llm=False) or {}
+        clean_target = section_name.strip()
+        low_target = clean_target.lower()
+        matched_unit = next(
+            (
+                u for u in (syllabus.get("units") or [])
+                if isinstance(u, dict)
+                and (
+                    str(u.get("title") or "").strip().lower() == low_target
+                    or str(u.get("unit_id") or "").strip() == clean_target
+                )
+            ),
+            None,
+        )
+        slice_results: list[dict[str, Any]] = []
+        if isinstance(matched_unit, dict):
+            for sl in (matched_unit.get("source_slices") or []):
+                if not isinstance(sl, dict) or not sl.get("doc_id") or not sl.get("section"):
+                    continue
+                try:
+                    slice_results.append(
+                        self.ingestion.prioritize_section(
+                            str(sl["doc_id"]),
+                            str(sl["section"]),
+                            wait_seconds=wait_seconds,
+                        )
+                    )
+                except Exception:
+                    pass
+        return {
+            "file_name": file_name,
+            "section": section_name,
+            "status": "prioritized" if slice_results else "ready",
+            "results": slice_results,
+        }
 
     def _iter_runtime_events(
         self,
@@ -869,7 +1048,7 @@ class LearningApplication:
         )
 
     def _resolve_course_scope(self, course_id: str = "", file_name: str = "") -> tuple[str, list[str]]:
-        clean_cid = str(course_id or "").strip()
+        clean_cid = str(course_id or "").strip() or self._virtual_course_id(file_name)
         if clean_cid and hasattr(self.graph_store, "get_course_doc_ids"):
             return clean_cid, list(self.graph_store.get_course_doc_ids(clean_cid) or [])
         clean_file = str(file_name or "").strip()
@@ -889,17 +1068,28 @@ class LearningApplication:
             live_sources = []
         for doc_id in live_sources:
             clean = str(doc_id or "").strip()
-            if not clean:
+            if not clean or clean.startswith("course::"):
                 continue
             if self.graph_store.find_course_by_doc(clean) is None:
                 self._finalize_course_attachment(
                     IngestDocumentRequest(file_name=clean, content="", user_id="local_user")
                 )
 
-    def _aggregate_course_stack_state(self, user_id: str, doc_ids: list[str]) -> dict[str, list[dict[str, Any]]]:
+    def _aggregate_course_stack_state(
+        self,
+        user_id: str,
+        doc_ids: list[str],
+        course_id: str = "",
+    ) -> dict[str, list[dict[str, Any]]]:
         handovers: list[dict[str, Any]] = []
         parked_sessions: list[dict[str, Any]] = []
+        target_files: list[str] = []
+        if str(course_id or "").strip():
+            target_files.append(f"course::{str(course_id).strip()}")
         for did in doc_ids:
+            if did not in target_files:
+                target_files.append(did)
+        for did in target_files:
             try:
                 stack = self.list_course_stack_state(user_id, did)
             except Exception:
@@ -948,7 +1138,7 @@ class LearningApplication:
             prog = {"total": 0, "learned": 0, "percent": 0.0}
 
         due_count = len(self.get_due_reviews(user_id, course_id=cid, limit=200)) if doc_ids else 0
-        stack = self._aggregate_course_stack_state(user_id, doc_ids)
+        stack = self._aggregate_course_stack_state(user_id, doc_ids, course_id=cid)
         active_parked = [
             s for s in stack["parked_sessions"]
             if str(s.get("status") or "").upper() != "COMPLETED"
@@ -1039,16 +1229,61 @@ class LearningApplication:
                 pass
         return {"deleted": True, "course_id": clean_cid, "deleted_docs": doc_ids}
 
+    def get_course_syllabus_view(
+        self,
+        course_id: str,
+        user_id: str = "guest_01",
+        polish_with_llm: bool = False,
+    ) -> dict[str, Any] | None:
+        clean_cid = str(course_id or "").strip()
+        if not clean_cid:
+            raise ValidationError("Course ID is required.")
+        clean_uid = user_id.strip() or "guest_01"
+        syllabus = self.refresh_course_syllabus(
+            clean_cid,
+            user_id=clean_uid,
+            polish_with_llm=polish_with_llm,
+        )
+        if not isinstance(syllabus, dict):
+            return None
+        virtual_file = f"course::{clean_cid}"
+        sections = self.get_section_details(user_id=clean_uid, file_name=virtual_file, section_name="")
+        progress = self.get_progress(user_id=clean_uid, course_id=clean_cid)
+        stack = self.list_course_stack_state(user_id=clean_uid, file_name=virtual_file)
+        ingestion_status = self.get_ingestion_status(virtual_file)
+        return {
+            "course_id": clean_cid,
+            "virtual_file_name": virtual_file,
+            "table_of_contents": dict(syllabus.get("table_of_contents") or {}),
+            "units": list(syllabus.get("units") or []),
+            "sections": sections,
+            "progress": {
+                "total": progress.total,
+                "learned": progress.learned,
+                "percent": progress.percent,
+            },
+            "handovers": stack.get("handovers", []),
+            "parked_sessions": stack.get("parked_sessions", []),
+            "ingestion_status": ingestion_status,
+        }
+
     def list_documents(self) -> list[DocumentSummary]:
         return [DocumentSummary(file_name=name) for name in self.vector_store.list_sources()]
 
     def get_curriculum(self, file_name: str) -> CurriculumView:
         self._require_file_name(file_name)
+        cid = self._virtual_course_id(file_name)
+        if cid:
+            syllabus = self.refresh_course_syllabus(cid, polish_with_llm=False) or {}
+            return CurriculumView(
+                file_name=file_name,
+                table_of_contents=dict(syllabus.get("table_of_contents") or {}),
+            )
         toc = self.graph_store.get_table_of_contents(file_name) or {}
         return CurriculumView(file_name=file_name, table_of_contents=toc)
 
     def get_progress(self, user_id: str, file_name: str = "", course_id: str = "") -> LearningProgress:
-        clean_cid = course_id.strip()
+        clean_cid = course_id.strip() or self._virtual_course_id(file_name)
         if clean_cid:
             _, doc_ids = self._resolve_course_scope(clean_cid, file_name)
             if hasattr(self.graph_store, "get_multi_file_learning_progress"):
@@ -1068,10 +1303,10 @@ class LearningApplication:
         chapter_name: str | None = None,
         course_id: str = "",
     ) -> KnowledgeGraphView:
-        if chapter_name and file_name.strip():
+        clean_cid = course_id.strip() or self._virtual_course_id(file_name)
+        if chapter_name and file_name.strip() and not clean_cid:
             raw = self.graph_store.get_chapter_visual_graph(user_id, file_name, chapter_name)
             return map_knowledge_graph(raw)
-        clean_cid = course_id.strip()
         if clean_cid:
             _, doc_ids = self._resolve_course_scope(clean_cid, file_name)
             if hasattr(self.graph_store, "get_course_visual_graph"):
@@ -1174,6 +1409,153 @@ class LearningApplication:
             raise ValidationError("Section name is required.")
         return self.runtime_engine.inspect_section_prerequisites(user_id, file_name, section_name)
 
+    def _get_virtual_course_section_details(
+        self,
+        *,
+        course_id: str,
+        user_id: str,
+        section_name: str = "",
+    ) -> list[dict[str, Any]]:
+        syllabus = self.refresh_course_syllabus(
+            course_id,
+            user_id=user_id.strip() or "guest_01",
+            polish_with_llm=False,
+        ) or {}
+        units = [u for u in (syllabus.get("units") or []) if isinstance(u, dict)]
+        if not units:
+            return []
+
+        ordered_titles = [str(u.get("title") or "").strip() for u in units if str(u.get("title") or "").strip()]
+        clean_filter = str(section_name or "").strip()
+        if clean_filter:
+            low_f = clean_filter.lower()
+            target_units = [
+                u for u in units
+                if str(u.get("title") or "").strip().lower() == low_f
+                or str(u.get("unit_id") or "").strip() == clean_filter
+                or any(
+                    str(sl.get("section") or "").strip().lower() == low_f
+                    for sl in (u.get("source_slices") or [])
+                    if isinstance(sl, dict)
+                )
+            ]
+        else:
+            target_units = units
+
+        _, doc_ids = self._resolve_course_scope(course_id)
+        raw_status_by_doc: dict[str, dict[str, Any]] = {}
+        for did in doc_ids:
+            try:
+                raw_status_by_doc[did] = self.ingestion.get_ingestion_status(did) or {}
+            except Exception:
+                raw_status_by_doc[did] = {}
+
+        virtual_file = f"course::{course_id}"
+        stack_state = self.list_course_stack_state(user_id=user_id, file_name=virtual_file)
+        handovers_by_sec = {
+            str(h.get("from_section") or ""): h
+            for h in stack_state.get("handovers", [])
+            if h.get("from_section")
+        }
+        parked_by_sec = {
+            str(s.get("section") or ""): s
+            for s in stack_state.get("parked_sessions", [])
+            if s.get("section")
+        }
+
+        builder = self._get_syllabus_builder()
+        composed_pairs: list[tuple[dict[str, Any], dict[str, Any]]] = []
+        all_concepts: list[str] = []
+        for u in target_units:
+            comp = builder.compose_unit_learning_material(course_id, u)
+            composed_pairs.append((u, comp))
+            all_concepts.extend(comp.get("main_entities") or comp.get("anchor_nodes") or [])
+
+        batch_prereqs: dict[str, dict[str, list[str]]] | None = None
+        if all_concepts and hasattr(self.graph_store, "get_batch_prerequisites"):
+            try:
+                batch_prereqs = self.graph_store.get_batch_prerequisites(list(dict.fromkeys(all_concepts)), user_id=user_id)
+            except Exception:
+                batch_prereqs = None
+
+        details: list[dict[str, Any]] = []
+        for idx, (u, comp) in enumerate(composed_pairs):
+            unit_title = str(comp.get("title") or u.get("title") or "").strip()
+            ents = list(comp.get("main_entities") or [])
+            ancs = list(comp.get("anchor_nodes") or [])
+            learned_prereqs: list[str] = []
+            unlearned_prereqs: list[str] = []
+            for concept in (ents or ancs):
+                if batch_prereqs is not None:
+                    entry = batch_prereqs.get(concept) or {}
+                    learned_prereqs.extend(entry.get("learned") or [])
+                    unlearned_prereqs.extend(entry.get("unlearned") or [])
+                elif hasattr(self.graph_store, "get_learned_prerequisites"):
+                    try:
+                        learned_prereqs.extend(self.graph_store.get_learned_prerequisites(concept, user_id=user_id))
+                        unlearned_prereqs.extend(self.graph_store.get_unlearned_prerequisites(concept, user_id=user_id))
+                    except Exception:
+                        pass
+
+            next_section = ""
+            if unit_title and unit_title in ordered_titles:
+                pos = ordered_titles.index(unit_title)
+                if pos + 1 < len(ordered_titles):
+                    next_section = ordered_titles[pos + 1]
+
+            bridge_note: dict[str, Any] | None = None
+            if next_section and hasattr(self.graph_store, "get_anticipatory_bridge"):
+                try:
+                    raw_bridge = self.graph_store.get_anticipatory_bridge(user_id, virtual_file, next_section)
+                    if isinstance(raw_bridge, dict) and raw_bridge.get("bridge_note"):
+                        bridge_note = raw_bridge
+                except Exception:
+                    bridge_note = None
+
+            source_slices = list(comp.get("source_slices") or [])
+            unit_status = self._aggregate_virtual_slice_status(u, raw_status_by_doc)
+            learned_set = sorted(set(learned_prereqs))
+            unlearned_set = sorted(set(unlearned_prereqs) - set(learned_set))
+            details.append({
+                "section": unit_title,
+                "unit_id": u.get("unit_id"),
+                "chapter": str(u.get("chapter") or ""),
+                "parent_id": str(u.get("unit_id") or ""),
+                "seq_id": u.get("seq_id", idx),
+                "start_page": comp.get("start_page"),
+                "end_page": comp.get("end_page"),
+                "ingestion_status": unit_status,
+                "subsections": list(comp.get("subsections") or []),
+                "teaching_beats": list(comp.get("teaching_beats") or []),
+                "page_content": str(comp.get("macro_context") or ""),
+                "main_entities": ents,
+                "anchor_nodes": ancs,
+                "curriculum_steps": [
+                    {
+                        "step_title": unit_title,
+                        "content_focus": ", ".join(
+                            f"{sl.get('display_name') or sl.get('doc_id')} ({sl.get('role')})"
+                            for sl in source_slices
+                        ),
+                        "required_agents": ["concept", "example"],
+                    }
+                ],
+                "questions": list(comp.get("questions") or []),
+                "figures": list(comp.get("figures") or []),
+                "page_images": list(comp.get("page_images") or []),
+                "learned_prerequisites": learned_set,
+                "unlearned_prerequisites": unlearned_set,
+                "next_section": next_section,
+                "anticipatory_bridge": bridge_note,
+                "handover": handovers_by_sec.get(unit_title),
+                "parked_session": parked_by_sec.get(unit_title),
+                "source_slices": source_slices,
+                "has_new_supplement": bool(u.get("has_new_supplement")),
+                "primary_doc_id": str(comp.get("primary_doc_id") or ""),
+                "dedup_ratio": float(comp.get("dedup_ratio", 0.0) or 0.0),
+            })
+        return details
+
     def get_section_details(
         self,
         user_id: str,
@@ -1181,6 +1563,13 @@ class LearningApplication:
         section_name: str = "",
     ) -> list[dict[str, Any]]:
         self._require_file_name(file_name)
+        cid = self._virtual_course_id(file_name)
+        if cid:
+            return self._get_virtual_course_section_details(
+                course_id=cid,
+                user_id=user_id,
+                section_name=section_name,
+            )
         records = self.vector_store.get_section_exact(file_name, section_name) or []
         section_records = [
             rec for rec in records
@@ -1374,7 +1763,13 @@ class LearningApplication:
         self.graph_store.delete_source(file_name)
         self.graph_store.delete_table_of_contents(file_name)
         if hasattr(self.graph_store, "remove_document_from_course"):
-            self.graph_store.remove_document_from_course(file_name)
+            affected_courses = self.graph_store.remove_document_from_course(file_name) or []
+            for ac in affected_courses:
+                if isinstance(ac, dict) and ac.get("course_id") and ac.get("documents"):
+                    try:
+                        self.refresh_course_syllabus(str(ac["course_id"]), polish_with_llm=False)
+                    except Exception:
+                        pass
         if self.asset_store is not None:
             self.asset_store.delete_document_assets(file_name)
 

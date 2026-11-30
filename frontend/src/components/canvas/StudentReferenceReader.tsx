@@ -25,13 +25,15 @@ export interface ReaderJumpTarget {
   seq: number;
   section?: string;
   pageNumber?: number;
+  sourceFile?: string;
 }
 
 interface StudentReferenceReaderProps {
   documentName: string;
+  displayTitle?: string;
   sections: SectionDetail[];
   activeTeacherSection: string;
-  latestTeacherLoc?: { section?: string; pageNumber?: number } | null;
+  latestTeacherLoc?: { section?: string; pageNumber?: number; sourceFile?: string } | null;
   activeBoardItem?: BoardActionItem | null;
   jumpRequest?: ReaderJumpTarget | null;
   onClose: () => void;
@@ -39,6 +41,7 @@ interface StudentReferenceReaderProps {
     markdown: string;
     section: string;
     pageNumber?: number;
+    sourceFile?: string;
     question?: string;
   }) => void;
   onPinPdfCropToBoard: (payload: {
@@ -47,6 +50,7 @@ interface StudentReferenceReaderProps {
     cropBox: number[];
     croppedImageB64?: string;
     section: string;
+    sourceFile?: string;
     question?: string;
   }) => void;
   onPinFigureToBoard: (fig: VisualFigure, section: string, question?: string) => void;
@@ -68,6 +72,7 @@ type ReaderMode = "pdf" | "markdown" | "figures";
 
 export const StudentReferenceReader: React.FC<StudentReferenceReaderProps> = ({
   documentName,
+  displayTitle,
   sections,
   activeTeacherSection,
   latestTeacherLoc,
@@ -84,29 +89,52 @@ export const StudentReferenceReader: React.FC<StudentReferenceReaderProps> = ({
   const reqSeq = jumpRequest?.seq ?? 0;
 
   const { allPages, allFigures } = useMemo(() => {
-    const pageMap = new Map<number, { pageNumber: number; imageUrl: string; section: string }>();
+    const pageMap = new Map<
+      string,
+      {
+        key: string;
+        pageNumber: number;
+        imageUrl: string;
+        section: string;
+        sourceFile?: string;
+        sourceLabel?: string;
+      }
+    >();
     const figMap = new Map<string, { fig: VisualFigure; section: string }>();
 
     for (const sec of sections) {
       for (const pg of sec.page_images || []) {
-        if (pg && typeof pg.page_number === "number" && !pageMap.has(pg.page_number)) {
-          pageMap.set(pg.page_number, {
-            pageNumber: pg.page_number,
-            imageUrl: pg.image_url,
-            section: sec.section,
-          });
+        if (pg && typeof pg.page_number === "number") {
+          const srcFile = pg.source_file || sec.primary_doc_id || "";
+          const key = `${srcFile}::${pg.page_number}`;
+          if (!pageMap.has(key)) {
+            pageMap.set(key, {
+              key,
+              pageNumber: pg.page_number,
+              imageUrl: pg.image_url,
+              section: sec.section,
+              sourceFile: srcFile || undefined,
+              sourceLabel: pg.source_label,
+            });
+          }
         }
       }
       for (const fig of sec.figures || []) {
-        if (fig && fig.figure_id && !figMap.has(fig.figure_id)) {
-          figMap.set(fig.figure_id, { fig, section: sec.section });
+        if (fig && fig.figure_id) {
+          const fKey = `${fig.source_file || sec.primary_doc_id || ""}::${fig.figure_id}`;
+          if (!figMap.has(fKey)) {
+            figMap.set(fKey, { fig, section: sec.section });
+          }
         }
       }
     }
 
-    const sortedPages = Array.from(pageMap.values()).sort(
-      (a, b) => a.pageNumber - b.pageNumber
-    );
+    const sortedPages = Array.from(pageMap.values()).sort((a, b) => {
+      const sa = a.sourceFile || "";
+      const sb = b.sourceFile || "";
+      if (sa !== sb) return sa.localeCompare(sb);
+      return a.pageNumber - b.pageNumber;
+    });
     return {
       allPages: sortedPages,
       allFigures: Array.from(figMap.values()),
@@ -119,6 +147,8 @@ export const StudentReferenceReader: React.FC<StudentReferenceReaderProps> = ({
     mode: ReaderMode;
     section: string;
     pageNumber: number;
+    sourceFile?: string;
+    sourceFilter?: string;
   } | null>(null);
 
   const [zoomPct, setZoomPct] = useState<number>(100);
@@ -135,10 +165,20 @@ export const StudentReferenceReader: React.FC<StudentReferenceReaderProps> = ({
 
   const matchedItemFig = useMemo(() => {
     if (!activeBoardItem?.figure_id) return null;
+    if (activeBoardItem.source_file) {
+      const exact = allFigures.find(
+        (f) =>
+          f.fig.figure_id === activeBoardItem.figure_id &&
+          f.fig.source_file === activeBoardItem.source_file
+      );
+      if (exact) return exact.fig;
+    }
     return allFigures.find((f) => f.fig.figure_id === activeBoardItem.figure_id)?.fig || null;
   }, [activeBoardItem, allFigures]);
 
   const liveBoardPage = activeBoardItem?.page_number ?? matchedItemFig?.page_number ?? null;
+  const liveBoardSource =
+    activeBoardItem?.source_file || matchedItemFig?.source_file || undefined;
   const liveBoardSection = activeBoardItem?.section_ref || activeTeacherSection;
   const teacherSpotlightBox = useMemo(() => {
     if (!activeBoardItem || !liveBoardPage) return null;
@@ -160,11 +200,24 @@ export const StudentReferenceReader: React.FC<StudentReferenceReaderProps> = ({
     jumpRequest?.section || liveBoardSection || activeTeacherSection || sections[0]?.section || "";
   const fallbackSecObj =
     sections.find((s) => s.section === fallbackSection) || sections[0] || null;
+  const effectiveSourceFilter = hasOverride ? navOverride.sourceFilter || "all" : "all";
+  const visiblePages = useMemo(
+    () =>
+      effectiveSourceFilter === "all"
+        ? allPages
+        : allPages.filter((p) => p.sourceFile === effectiveSourceFilter),
+    [allPages, effectiveSourceFilter]
+  );
+  const fallbackSourceFile =
+    jumpRequest?.sourceFile ||
+    liveBoardSource ||
+    fallbackSecObj?.primary_doc_id ||
+    visiblePages[0]?.sourceFile;
   const fallbackPage =
     jumpRequest?.pageNumber ??
     liveBoardPage ??
     fallbackSecObj?.page_images?.[0]?.page_number ??
-    allPages[0]?.pageNumber ??
+    visiblePages[0]?.pageNumber ??
     1;
   const defaultMode: ReaderMode =
     (jumpRequest?.pageNumber || liveBoardPage) && allPages.length > 0
@@ -174,15 +227,22 @@ export const StudentReferenceReader: React.FC<StudentReferenceReaderProps> = ({
         : "markdown";
 
   const effectiveMode: ReaderMode = hasOverride
-    ? navOverride.mode === "pdf" && allPages.length === 0
+    ? navOverride.mode === "pdf" && visiblePages.length === 0
       ? "markdown"
       : navOverride.mode
     : defaultMode;
   const effectiveSection = hasOverride ? navOverride.section : fallbackSection;
   const effectivePageNum = hasOverride ? navOverride.pageNumber : fallbackPage;
+  const effectiveSourceFile = hasOverride ? navOverride.sourceFile : fallbackSourceFile;
 
   const updateNav = (
-    patch: Partial<{ mode: ReaderMode; section: string; pageNumber: number }>
+    patch: Partial<{
+      mode: ReaderMode;
+      section: string;
+      pageNumber: number;
+      sourceFile?: string;
+      sourceFilter?: string;
+    }>
   ) => {
     setNavOverride({
       forSeq: reqSeq,
@@ -190,26 +250,43 @@ export const StudentReferenceReader: React.FC<StudentReferenceReaderProps> = ({
       mode: patch.mode ?? effectiveMode,
       section: patch.section ?? effectiveSection,
       pageNumber: patch.pageNumber ?? effectivePageNum,
+      sourceFile:
+        patch.sourceFile !== undefined ? patch.sourceFile : effectiveSourceFile,
+      sourceFilter:
+        patch.sourceFilter !== undefined ? patch.sourceFilter : effectiveSourceFilter,
     });
   };
 
   const currentSecDetail =
     sections.find((s) => s.section === effectiveSection) || sections[0] || null;
-  const currentPageIdx = allPages.findIndex((p) => p.pageNumber === effectivePageNum);
+  const currentPageIdx = (() => {
+    if (effectiveSourceFile) {
+      const exactIdx = visiblePages.findIndex(
+        (p) => p.pageNumber === effectivePageNum && p.sourceFile === effectiveSourceFile
+      );
+      if (exactIdx >= 0) return exactIdx;
+    }
+    return visiblePages.findIndex((p) => p.pageNumber === effectivePageNum);
+  })();
   const resolvedPageIdx =
-    currentPageIdx >= 0 ? currentPageIdx : allPages.length > 0 ? 0 : -1;
-  const currentPage = resolvedPageIdx >= 0 ? allPages[resolvedPageIdx] : null;
+    currentPageIdx >= 0 ? currentPageIdx : visiblePages.length > 0 ? 0 : -1;
+  const currentPage = resolvedPageIdx >= 0 ? visiblePages[resolvedPageIdx] : null;
 
   const teacherSec = latestTeacherLoc?.section || activeTeacherSection || "";
   const teacherSecObj = sections.find((s) => s.section === teacherSec) || null;
   const teacherPage =
     latestTeacherLoc?.pageNumber ?? teacherSecObj?.page_images?.[0]?.page_number;
+  const teacherSourceFile =
+    latestTeacherLoc?.sourceFile ??
+    teacherSecObj?.primary_doc_id ??
+    teacherSecObj?.page_images?.[0]?.source_file;
 
   const isAwayFromTeacher =
     (effectiveMode === "pdf" &&
       teacherPage != null &&
       currentPage != null &&
-      currentPage.pageNumber !== teacherPage) ||
+      (currentPage.pageNumber !== teacherPage ||
+        (Boolean(teacherSourceFile) && currentPage.sourceFile !== teacherSourceFile))) ||
     (effectiveMode !== "pdf" && Boolean(teacherSec) && effectiveSection !== teacherSec);
 
   const getNormPoint = (clientX: number, clientY: number) => {
@@ -294,6 +371,7 @@ export const StudentReferenceReader: React.FC<StudentReferenceReaderProps> = ({
       cropBox: dragBox,
       croppedImageB64: croppedB64,
       section: currentPage.section || effectiveSection,
+      sourceFile: currentPage.sourceFile,
       question: cropQuestion.trim() || undefined,
     });
     setDragBox(null);
@@ -333,6 +411,7 @@ export const StudentReferenceReader: React.FC<StudentReferenceReaderProps> = ({
       markdown: selectedText.trim(),
       section: currentSecDetail.section,
       pageNumber: currentSecDetail.page_images?.[0]?.page_number,
+      sourceFile: currentSecDetail.primary_doc_id || currentPage?.sourceFile,
       question: excerptQuestion.trim() || undefined,
     });
     setSelectedText("");
@@ -369,7 +448,11 @@ export const StudentReferenceReader: React.FC<StudentReferenceReaderProps> = ({
                 {tx("Giáo Trình", "Textbook Reader")}
               </h3>
               <p className="text-[11px] text-[#4B5565] truncate">
-                {documentName || tx("Chưa chọn học liệu", "No document selected")}
+                {displayTitle ||
+                  (documentName.startsWith("course::")
+                    ? tx("Giáo án hợp nhất", "Unified Course Syllabus")
+                    : documentName) ||
+                  tx("Chưa chọn học liệu", "No document selected")}
               </p>
             </div>
           </div>
@@ -384,6 +467,8 @@ export const StudentReferenceReader: React.FC<StudentReferenceReaderProps> = ({
                     updateNav({
                       section: teacherSec || effectiveSection,
                       pageNumber: teacherPage ?? effectivePageNum,
+                      sourceFile: teacherSourceFile,
+                      sourceFilter: "all",
                       mode: teacherPage && allPages.length > 0 ? "pdf" : "markdown",
                     });
                     setNavOverride(null);
@@ -428,7 +513,7 @@ export const StudentReferenceReader: React.FC<StudentReferenceReaderProps> = ({
                 }`}
               >
                 <FileText className="w-3 h-3" strokeWidth={1.75} />
-                <span>{tx(`Trang PDF (${allPages.length})`, `PDF Pages (${allPages.length})`)}</span>
+                <span>{tx(`Trang PDF (${visiblePages.length})`, `PDF Pages (${visiblePages.length})`)}</span>
               </button>
             )}
             <button
@@ -467,10 +552,13 @@ export const StudentReferenceReader: React.FC<StudentReferenceReaderProps> = ({
               onChange={(e) => {
                 const nextSec = e.target.value;
                 const matched = sections.find((s) => s.section === nextSec);
-                const firstPg = matched?.page_images?.[0]?.page_number;
+                const firstPg = matched?.page_images?.[0];
                 updateNav({
                   section: nextSec,
-                  ...(firstPg != null ? { pageNumber: firstPg } : {}),
+                  sourceFilter: "all",
+                  ...(firstPg
+                    ? { pageNumber: firstPg.page_number, sourceFile: firstPg.source_file }
+                    : {}),
                 });
               }}
               aria-label={tx("Chọn mục trong giáo trình", "Select textbook section")}
@@ -484,6 +572,68 @@ export const StudentReferenceReader: React.FC<StudentReferenceReaderProps> = ({
             </select>
           )}
         </div>
+
+        {/* Multi-Source Slice Switcher Bar */}
+        {currentSecDetail?.source_slices && currentSecDetail.source_slices.length > 1 && (
+          <div className="flex items-center gap-1 overflow-x-auto pb-0.5 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden">
+            <button
+              type="button"
+              onClick={() =>
+                updateNav({
+                  sourceFilter: "all",
+                  sourceFile: currentPage?.sourceFile || allPages[0]?.sourceFile,
+                  section: currentSecDetail.section,
+                })
+              }
+              className={`px-2 py-0.5 rounded-md border text-[10.5px] whitespace-nowrap transition-colors shrink-0 ${
+                effectiveSourceFilter === "all"
+                  ? "bg-[#0B0D12] text-white border-[#0B0D12] font-semibold"
+                  : "bg-white text-[#4B5565] hover:text-[#0B0D12] border-[#E2E7F0]"
+              }`}
+            >
+              {tx(`Tất cả (${allPages.length} tr.)`, `All (${allPages.length} pp.)`)}
+            </button>
+            {currentSecDetail.source_slices.map((sl, idx) => {
+              const isSliceSelected =
+                effectiveSourceFilter === sl.doc_id ||
+                (effectiveSourceFilter === "all" && currentPage?.sourceFile === sl.doc_id);
+              const slicePages = allPages.filter((p) => p.sourceFile === sl.doc_id);
+              const roleBadge =
+                sl.role === "skeleton"
+                  ? tx("Slide", "Slide")
+                  : sl.role === "practice"
+                    ? tx("Bài tập", "Practice")
+                    : tx("Lý thuyết", "Theory");
+              return (
+                <button
+                  key={`${sl.doc_id}_${idx}`}
+                  type="button"
+                  onClick={() => {
+                    const firstPg = slicePages[0];
+                    updateNav({
+                      sourceFilter: sl.doc_id,
+                      sourceFile: sl.doc_id,
+                      section: currentSecDetail.section,
+                      ...(firstPg
+                        ? { mode: "pdf", pageNumber: firstPg.pageNumber }
+                        : { mode: "markdown" }),
+                    });
+                    setDragBox(null);
+                  }}
+                  title={`${sl.display_name} · ${sl.section}`}
+                  className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-md border text-[10.5px] max-w-[175px] shrink-0 transition-colors ${
+                    isSliceSelected
+                      ? "bg-[#EFF6FF] text-[#1D4ED8] border-[#93C5FD] font-semibold"
+                      : "bg-white text-[#4B5565] hover:text-[#0B0D12] border-[#E2E7F0]"
+                  }`}
+                >
+                  <span className="font-mono text-[9.5px] opacity-80 shrink-0">{roleBadge}</span>
+                  <span className="truncate">{sl.display_name}</span>
+                </button>
+              );
+            })}
+          </div>
+        )}
       </div>
 
       {/* Body */}
@@ -500,6 +650,7 @@ export const StudentReferenceReader: React.FC<StudentReferenceReaderProps> = ({
                 onClick={() =>
                   updateNav({
                     section: currentSecDetail.section,
+                    ...(sub.source_file ? { sourceFile: sub.source_file, sourceFilter: "all" } : {}),
                     ...(sub.start_page != null && allPages.length > 0
                       ? { mode: "pdf", pageNumber: sub.start_page }
                       : { mode: "markdown" }),
@@ -543,9 +694,11 @@ export const StudentReferenceReader: React.FC<StudentReferenceReaderProps> = ({
                   disabled={resolvedPageIdx <= 0}
                   onClick={() => {
                     if (resolvedPageIdx > 0) {
+                      const prevPg = visiblePages[resolvedPageIdx - 1];
                       updateNav({
-                        pageNumber: allPages[resolvedPageIdx - 1].pageNumber,
-                        section: allPages[resolvedPageIdx - 1].section,
+                        pageNumber: prevPg.pageNumber,
+                        sourceFile: prevPg.sourceFile,
+                        section: prevPg.section,
                       });
                       setDragBox(null);
                     }
@@ -555,30 +708,38 @@ export const StudentReferenceReader: React.FC<StudentReferenceReaderProps> = ({
                   <ChevronLeft className="w-3.5 h-3.5" strokeWidth={1.75} />
                 </button>
                 <select
-                  value={currentPage.pageNumber}
+                  value={currentPage.key}
                   onChange={(e) => {
-                    const pNum = Number(e.target.value);
-                    const found = allPages.find((p) => p.pageNumber === pNum);
-                    updateNav({ pageNumber: pNum, ...(found ? { section: found.section } : {}) });
+                    const found = visiblePages.find((p) => p.key === e.target.value);
+                    if (found) {
+                      updateNav({
+                        pageNumber: found.pageNumber,
+                        sourceFile: found.sourceFile,
+                        section: found.section,
+                      });
+                    }
                     setDragBox(null);
                   }}
                   aria-label={tx("Chọn trang PDF", "Select PDF page")}
-                  className="bg-[#F8FAFC] border border-[#E2E7F0] rounded-lg px-2 py-0.5 text-[11px] font-mono tabular-nums text-[#0B0D12]"
+                  className="max-w-[180px] bg-[#F8FAFC] border border-[#E2E7F0] rounded-lg px-2 py-0.5 text-[11px] font-mono tabular-nums text-[#0B0D12]"
                 >
-                  {allPages.map((pg) => (
-                    <option key={pg.pageNumber} value={pg.pageNumber}>
+                  {visiblePages.map((pg) => (
+                    <option key={pg.key} value={pg.key}>
                       {tx("Trang", "Page")} {pg.pageNumber}
+                      {pg.sourceLabel ? ` · ${pg.sourceLabel}` : ""}
                     </option>
                   ))}
                 </select>
                 <button
                   type="button"
-                  disabled={resolvedPageIdx >= allPages.length - 1}
+                  disabled={resolvedPageIdx >= visiblePages.length - 1}
                   onClick={() => {
-                    if (resolvedPageIdx < allPages.length - 1) {
+                    if (resolvedPageIdx < visiblePages.length - 1) {
+                      const nxtPg = visiblePages[resolvedPageIdx + 1];
                       updateNav({
-                        pageNumber: allPages[resolvedPageIdx + 1].pageNumber,
-                        section: allPages[resolvedPageIdx + 1].section,
+                        pageNumber: nxtPg.pageNumber,
+                        sourceFile: nxtPg.sourceFile,
+                        section: nxtPg.section,
                       });
                       setDragBox(null);
                     }
@@ -725,13 +886,20 @@ export const StudentReferenceReader: React.FC<StudentReferenceReaderProps> = ({
                   draggable={false}
                   className="w-full h-auto block rounded-lg bg-white"
                 />
-                {(dragBox || (!cropMode && liveBoardPage === currentPage.pageNumber && teacherSpotlightBox)) && (
+                {(dragBox ||
+                  (!cropMode &&
+                    liveBoardPage === currentPage.pageNumber &&
+                    (!liveBoardSource || liveBoardSource === currentPage.sourceFile) &&
+                    teacherSpotlightBox)) && (
                   <svg
                     viewBox="0 0 1000 1000"
                     preserveAspectRatio="none"
                     className="absolute inset-0 w-full h-full pointer-events-none"
                   >
-                    {!dragBox && liveBoardPage === currentPage.pageNumber && teacherSpotlightBox && (
+                    {!dragBox &&
+                      liveBoardPage === currentPage.pageNumber &&
+                      (!liveBoardSource || liveBoardSource === currentPage.sourceFile) &&
+                      teacherSpotlightBox && (
                       <rect
                         x={teacherSpotlightBox[1]}
                         y={teacherSpotlightBox[0]}
@@ -765,7 +933,7 @@ export const StudentReferenceReader: React.FC<StudentReferenceReaderProps> = ({
           <div className="space-y-3">
             {allFigures.map(({ fig, section }) => (
               <div
-                key={fig.figure_id}
+                key={`${fig.source_file || ""}::${fig.figure_id}`}
                 className="p-3 rounded-xl bg-white border border-[#E2E7F0] space-y-2"
               >
                 <div className="flex items-start justify-between gap-2">
@@ -773,6 +941,7 @@ export const StudentReferenceReader: React.FC<StudentReferenceReaderProps> = ({
                     <div className="text-xs font-bold text-[#0B0D12]">{fig.title}</div>
                     <div className="text-[11px] text-[#697586]">
                       {section}
+                      {fig.source_label ? ` · ${fig.source_label}` : ""}
                       {fig.page_number ? ` · ${tx(`Trang ${fig.page_number}`, `Page ${fig.page_number}`)}` : ""}
                     </div>
                   </div>
