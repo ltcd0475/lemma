@@ -2,18 +2,18 @@
 
 [English](../README.md) | **Tiếng Việt**
 
-**Your-Learning** biến sách giáo trình, slide bài giảng và bộ đề rời rạc (`.pdf`, `.pptx`, `.ppt`, `.docx`, `.md`) thành một lớp học tương tác duy nhất. Thay vì chat thụ động với file, bạn học từng bước trên bảng phấn sống, tự viết nháp được thầy chấm từng dòng, kéo mô phỏng trực quan và củng cố đúng chỗ còn hổng.
+**Your-Learning** biến các tài liệu rời rạc (`.pdf`, `.pptx`, `.ppt`, `.docx`, `.md`) thành một lớp học tương tác, nơi gia sư riêng giảng bài trên bảng sống, chấm nháp từng bước và theo dõi sát những gì bạn thực sự hiểu.
 
 ---
 
 ## Điểm Nổi Bật
 
-- **Gộp nhiều tài liệu rời thành một giáo án duy nhất:** Thả chung slide, giáo trình và bài tập vào môn học để nhận một lộ trình liền mạch từ gốc đến ngọn, không học trùng kiến thức.
-- **Giảng trên bảng phấn sống thay vì xả tường chữ:** Thầy giảng tới đâu viết công thức, ghim hình sách giáo khoa và chạy mô phỏng tương tác ngay trên bảng tới đó.
-- **Ngắt lời hỏi ngang mà không bao giờ mất mạch bài:** Thoải mái rẽ nhánh hỏi sâu hoặc ôn lại kiến thức cũ giữa chừng rồi quay về đúng dòng đang học dở.
-- **Chấm nháp từng bước bằng tính toán thật, không đoán mò:** Tự gõ công thức hoặc viết tay trên bảng nháp cá nhân để được chỉ rõ chỗ đúng/sai bằng bộ giải toán chính xác.
-- **Khoanh đâu hiểu đó ngay trên trang sách:** Bôi đen đoạn chữ hoặc cắt bất kỳ hình vẽ nào để xem ngay giải thích tách bước, ví dụ cụ thể hoặc mô phỏng trực quan.
-- **Nhớ đúng chỗ bạn từng sai để nhắc ôn từ gốc:** Lưu lại các điểm hổng qua nhiều ngày và tự lên lịch ôn tập ưu tiên phần nền tảng đang yếu trước.
+- Tải chung slide, giáo trình và bài tập để học trên một giáo án hợp nhất không lặp lại kiến thức.
+- Gia sư giảng từng bước trên bảng phấn sống cùng công thức, hình vẽ từ sách và mô phỏng tương tác.
+- Ngắt lời bất cứ lúc nào để khoanh trang sách hay hỏi rẽ nhánh rồi quay lại đúng dòng đang học.
+- Tự viết công thức và vẽ tay trên giấy nháp riêng để được chấm sửa từng bước bằng toán học chính xác.
+- Gia sư tự nhận ra lúc bạn đang bí, nhớ lỗi sai qua nhiều ngày và ưu tiên ôn lại phần gốc bị hổng.
+- Chuyển đổi tức thì giữa tiếng Anh và tiếng Việt mà vẫn giữ nguyên mục lục cùng thuật ngữ gốc của sách.
 
 ---
 
@@ -80,10 +80,10 @@ docker compose up -d
 
 ## Cách Sử Dụng Thực Tế
 
-1. **Tạo Môn học & Nạp tài liệu:** Từ Sảnh chính, tạo Môn học rồi thả 1 hoặc nhiều file (`.pdf`, `.pptx`, `.docx`, `.md`) — hệ thống tự gộp thành một giáo án liền mạch kèm hình vẽ tách sẵn.
-2. **Học tương tác trên Bảng sống:** Chọn nhịp **Chuyên sâu** hoặc **Cấp tốc**, theo dõi từng bước trên **Bảng**, bôi đen/khoanh vùng ngay trên **Giáo trình** khi cần giải thích thêm, hoặc bấm **`✋ Khoan đã Thầy!`** để hỏi ngang rồi quay lại bài chính.
-3. **Thực hành & Chấm nháp:** Trả lời câu hỏi ngay trên bảng, kéo thanh trượt **Mô phỏng**, hoặc mở **`+ Nháp của em`** để gõ công thức/vẽ tay rồi bấm **Nhờ Thầy chấm nháp**.
-4. **Theo dõi Bản đồ & Ôn tập:** Mở tab **Bản đồ** để xem phần nào đã vững / đang hổng và ôn lại các thẻ nhắc lịch hằng ngày ở tab **Ôn tập**.
+1. **Tạo Môn học & Nạp tài liệu:** Từ Sảnh chính, tạo Course Workspace rồi tải lên 1 hoặc nhiều file (`.pdf`, `.pptx`, `.docx`, `.md`). Hệ thống tự hợp nhất thành **Giáo án Hợp nhất** kèm hình cắt `250 DPI`.
+2. **Học tương tác trên Bảng sống:** Chọn nhịp **Chuyên sâu** hoặc **Cấp tốc**, theo dõi từng bước trên **Bảng**, mở panel **Giáo trình** để đối chiếu trang hoặc khoanh vùng hỏi (**Magic Lens**); bấm **`✋ Khoan đã Thầy!`** khi cần hỏi rẽ nhánh.
+3. **Thực hành & Chấm nháp:** Trả lời câu hỏi điền khuyết trên bảng, kéo thanh trượt **Mô phỏng**, hoặc mở **`+ Nháp của em`** để gõ KaTeX/vẽ tay rồi bấm **Nhờ Thầy chấm nháp**.
+4. **Theo dõi Bản đồ & Ôn tập:** Mở tab **Bản đồ** để kiểm tra khái niệm đã vững / đang hổng và ôn thẻ đến hạn ở tab **Ôn tập** (Graph-FSRS).
 
 ---
 

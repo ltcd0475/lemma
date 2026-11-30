@@ -2,18 +2,18 @@
 
 **English** | [Tiếng Việt](./docs/README.vi.md)
 
-**Your-Learning** turns scattered textbooks, lecture slides, and problem sets (`.pdf`, `.pptx`, `.ppt`, `.docx`, `.md`) into one interactive classroom. Instead of passively chatting with a document, you learn step by step on a live chalkboard, practice on your own scratchpad, explore interactive simulations, and build lasting mastery.
+**Your-Learning** turns scattered study files (`.pdf`, `.pptx`, `.ppt`, `.docx`, `.md`) into an interactive classroom where a personal tutor teaches you on a live board, grades your scratchwork, and tracks what you truly understand.
 
 ---
 
 ## Highlights
 
-- **Turns multiple messy files into one clean course:** Drop slides, textbooks, and exercises together to get one logical study path with zero repeated topics.
-- **Teaches on a live chalkboard, not a chat dump:** Explanations unfold step by step alongside formulas, textbook diagrams, and interactive simulations on the board.
-- **Lets you ask side questions without losing your place:** Interrupt mid-lesson to explore any tangent or forgotten basic, then resume at the exact step you paused.
-- **Checks your scratchwork with real math, not guesswork:** Write or sketch solutions on your own scratchpad for step-by-step grading verified by an exact math engine.
-- **Unpacks any page region with one drag:** Highlight text or crop any diagram in the reader to get a step breakdown, a worked example, or a live simulation.
-- **Remembers what confused you and repairs foundations first:** Tracks your mistakes across days and schedules reviews around the exact concepts holding you back.
+- Upload slides, textbooks, and exercises together to study one unified course syllabus without repeated topics.
+- An AI tutor teaches step by step on a live chalkboard with formulas, book diagrams, and interactive simulations.
+- Pause the lesson anytime to highlight a page or ask a side question, then resume right where you left off.
+- Work out problems on your own math and handwriting scratchpad with step-by-step grading verified by exact math.
+- The tutor spots when you are stuck, remembers past mistakes across days, and reviews weak foundations first.
+- Switch instantly between English and Vietnamese while keeping your textbook's original outline and terms intact.
 
 ---
 
@@ -80,10 +80,10 @@ docker compose up -d
 
 ## How to Use
 
-1. **Create a Course & Upload Files:** From the Hub, create a Course and drop in one or more files (`.pdf`, `.pptx`, `.docx`, `.md`) — they merge automatically into one unified syllabus with extracted figures.
-2. **Learn on the Living Board:** Pick **Deep** or **Express** pacing, follow step-synced **Board** explanations, highlight or crop anything in the **Textbook** reader for instant help, or click **Hold on** anytime to branch off and come back later.
-3. **Practice & Get Graded:** Fill in interactive board checkpoints, tune live **Simulations**, or open **`+ My Scratchpad`** to write or draw your solution for red/green AI grading.
-4. **Track Mastery & Review:** Check the **Graph** tab to see mastered vs. shaky concepts and review daily due flashcards prioritized around your gaps.
+1. **Create a Course & Upload Files:** From the Hub, create a Course Workspace and upload one or multiple files (`.pdf`, `.pptx`, `.docx`, `.md`). They automatically merge into one unified syllabus with `250 DPI` visual assets.
+2. **Learn on the Living Board:** Pick **Deep** or **Express** pacing, follow step-synced **Board** explanations, open the **Textbook** pane to highlight/crop via **Magic Lens**, or click **Hold on** anytime for side clarifications without breaking the main lesson.
+3. **Practice & Scratchpad Grading:** Solve interactive board checkpoints, tune **Simulations**, or open **`+ My Scratchpad`** to type LaTeX/hand-draw solutions for red/green AI grading.
+4. **Track Mastery & Review:** Check the **Graph** tab to inspect mastered vs. misconception concepts and clear due cards in **Review** (Graph-FSRS).
 
 ---
 
