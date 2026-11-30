@@ -1,19 +1,19 @@
-# Your-Learning — Interactive AI Tutor & Unified Course Workspace
+# Your-Learning — Cognitive AI Tutor & Unified Course Workspace
 
 **English** | [Tiếng Việt](./docs/README.vi.md)
 
-**Your-Learning** transforms scattered study materials (`.pdf`, `.pptx`, `.ppt`, `.docx`, `.md`) into unified **Course Workspaces**. It combines a **Socratic Multi-Agent Professor**, **Line-Synced Living Chalkboard**, **Personal Scratchpad**, **Interactive HTML5 Simulations**, **Neo4j Knowledge Graph**, and **Graph-FSRS** spaced repetition to help you learn deeply and retain concepts long-term.
+**Your-Learning** is an AI-native cognitive tutoring studio powered by a **Unified Tri-Graph**, a **4-Tier Call-Stack Runtime**, **Symbolic `SymPy` ReAct Verification**, and **Topology-Aware Graph-FSRS**. It turns scattered slides, textbooks, and problem sets into a living 5-way classroom where the tutor remembers exact misconceptions, writes alongside you on a synced chalkboard, and adapts in real time.
 
 ---
 
 ## Highlights
 
-- **Multimodal Ingestion (`~5s` Instant-Start):** Parses `.pdf`, `.pptx`, `.ppt`, `.docx`, and `.md` with KaTeX formulas, tables, and `250 DPI` cropped figures.
-- **Unified Multi-File Course Workspace:** Merges slides, textbooks, and exercises into one deduplicated syllabus ordered by prerequisites (`PREREQUISITE_OF`) and contrast guards (`VERSUS`).
-- **4-Tier Learning Stack & `AUTO_QA`:** Navigates smoothly across `Global Hub → Course Trunk → Section Pop → Side Scratch` via Neo4j `PUSH/POP` call-stack without losing lesson flow.
-- **5-Way Interactive Classroom & `SymPy` Verification:** Line-synced `[[BOARD]]` chalkboard, PDF **Magic Lens**, HTML5 simulations, and **Personal Scratchpad** graded via an AST-safe `SymPy`/`NumPy` sandbox.
-- **Instant `VI | EN` Bilingual & Graph-FSRS:** `0ms` UI/graph language toggle, verbatim source TOC preservation, and prerequisite-aware spaced repetition.
-- **Zero-Docker Local Mode & Quota-Safe API Layer:** Runs out-of-the-box on local disk (`data/`) with a global sliding-window RPM rate limiter and smart `429`/`503` retry.
+- **Unified Cognitive Tri-Graph & Literal-Evidence Memory Guard:** Fuses a 7-relation Pedagogical DAG (with `VERSUS` sibling-contrast guards that never collapse rivals like `L1` vs `L2`), stateful lesson sessions, and a misconception ledger strictly gated by verbatim student-quote verification (`verify_literal_evidence` — zero hallucinated learner profiles).
+- **Topological Multi-Source Syllabus Synthesis:** Drop slides, textbooks, and problem sets into one Course Workspace — hybrid semantic + entity clustering merges overlapping topics into a single canonical unit, guards against sibling false-merges, and orders the curriculum topologically along `PREREQUISITE_OF` edges.
+- **4-Tier Cognitive Call-Stack (`PUSH/POP`) & Zero-LLM Scope Escalation:** Replaces flat chat threads with program-like execution frames (`Global Hub → Course Trunk → Section → Side Branch`) suspended in Neo4j (`0` idle RAM), paired with `5ms` vector probes + `[[ESCALATE_GLOBAL]]` sentinels so tangents never derail the active lecture cursor.
+- **5-Way Synchronized Omni-Classroom & `SymPy` ReAct Verification:** Couples Socratic dialogue, step-synced `[[BOARD]]` chalkboard DSL, cue-masked visual exercises, closed-loop HTML5 parameter labs, and red/green grading on the student's **Personal Scratchpad** verified through an AST-whitelisted `SymPy`/`NumPy` symbolic sandbox.
+- **Proactive Ambient Co-Pilot & Sleep-Time Compute:** Watches scratchpad ink/LaTeX (`10s`) and struggle signals (`35s` / repeated errors) to auto-branch into prerequisite remediation or counterexample labs, while idle-time background compute consolidates learner profiles and pre-builds `0ms` **Anticipatory Bridge Notes** for the next section.
+- **Topology-Aware `Graph-FSRS` Spaced Repetition:** Extends FSRS beyond isolated flashcards by coupling memory retrievability to the Knowledge DAG — propagating `0.35x` review urgency across `PREREQUISITE_OF` ancestors and prioritizing active `:HAS_MISCONCEPTION` nodes before downstream topics decay.
 
 ---
 

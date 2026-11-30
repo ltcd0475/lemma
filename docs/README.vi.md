@@ -1,19 +1,19 @@
-# Your-Learning — Gia Sư AI Tương Tác & Không Gian Môn Học Hợp Nhất
+# Your-Learning — Gia Sư AI Nhận Thức & Không Gian Môn Học Hợp Nhất
 
 [English](../README.md) | **Tiếng Việt**
 
-**Your-Learning** biến tài liệu học tập rời rạc (`.pdf`, `.pptx`, `.ppt`, `.docx`, `.md`) thành các **Không gian Môn học (Course Workspaces)** hợp nhất. Hệ thống kết hợp **Gia sư Socratic đa tác tử**, **Bảng phấn sống đồng bộ dòng**, **Nháp cá nhân**, **Mô phỏng HTML5**, **Đồ thị tri thức Neo4j** và **Ôn tập giãn cách Graph-FSRS** giúp học sâu, hỏi đáp tự nhiên và ghi nhớ dài hạn.
+**Your-Learning** là nền tảng gia sư AI bản địa xây trên **Đồ thị Tri-Graph hợp nhất**, **Call-Stack Nhận thức 4 Tầng**, **Sandbox kiểm chứng đại số `SymPy`**, và **Graph-FSRS**. Hệ thống biến slide, giáo trình và bài tập rời rạc thành một lớp học sống động 5 chiều — nơi AI nhớ chính xác lỗi sai có bằng chứng, viết bảng phấn cùng bạn và tự điều chỉnh nhịp giảng theo thời gian thực.
 
 ---
 
 ## Điểm Nổi Bật
 
-- **Nạp đa định dạng & Thị giác `250 DPI` (`~5s` Instant-Start):** Phân tích `.pdf`, `.pptx`, `.ppt`, `.docx`, `.md` kèm công thức KaTeX, bảng biểu và cắt hình minh họa chuẩn tọa độ.
-- **Course Workspace & Giáo án Hợp nhất:** Gom slide, giáo trình và bài tập cùng môn thành một lộ trình duy nhất, sắp thứ tự tiên quyết (`PREREQUISITE_OF`) và tách biệt cặp khái niệm dễ nhầm (`VERSUS`).
-- **Không gian học 4 tầng & `AUTO_QA`:** Điều phối mượt giữa `Sảnh chính → Mạch chính môn → Section Pop → Pop nháp` qua Call-Stack `PUSH/POP` trên Neo4j mà không loãng mạch giảng.
-- **Lớp học 5 chiều & Kiểm chứng Toán `SymPy`:** Đồng bộ từng bước trên **Bảng sống `[[BOARD]]`**, khoanh vùng PDF (**Magic Lens**), **Mô phỏng HTML5**, và **Nháp của em** được chấm bằng sandbox đại số `SymPy`/`NumPy`.
-- **Song ngữ `VI | EN` `0ms` & Graph-FSRS:** Đổi ngôn ngữ giao diện/đồ thị tức thì, giữ nguyên mục lục gốc, lưu lỗi sai xuyên ngày và lan truyền lịch ôn dọc đồ thị tiên quyết.
-- **Chạy không cần Docker & Chống chết Quota API:** Lưu cục bộ bền vững tại `data/` kèm **Global RPM Rate Limiter** + **Smart `429`/`503` Retry**.
+- **Đồ thị Tri-Graph Nhận thức & Chốt chặn Bằng chứng Nguyên văn (`Literal-Evidence Guard`):** Hợp nhất Đồ thị Sư phạm 7 quan hệ (có chốt `VERSUS` chống gộp nhầm các cặp dễ lú như `L1` vs `L2`), phiên học có trạng thái, và hồ sơ lỗi sai bắt buộc đối chiếu trích dẫn nguyên văn từ bài làm của người học (`0` ảo giác hồ sơ năng lực).
+- **Tổng hợp Giáo án Đa nguồn theo Tô-pô (`Unified Syllabus Synthesis`):** Tự động gom Slide, Giáo trình và Bài tập cùng môn về **1 đơn vị kiến thức chuẩn duy nhất**, chặn gộp nhầm khái niệm đối lập và sắp xếp lộ trình học theo thứ tự tiên quyết (`PREREQUISITE_OF`).
+- **Call-Stack Nhận thức 4 Tầng (`PUSH/POP`) & Tự động Leo thang `0ms`:** Thay luồng chat phẳng bằng ngăn xếp phiên học (`Sảnh chính → Mạch chính môn → Section Pop → Nhánh phụ`) lưu trên đồ thị (`0` tốn RAM khi nghỉ), kết hợp dò vector `5ms` + cờ `[[ESCALATE_GLOBAL]]` giúp hỏi rẽ nhánh sâu mà không bao giờ trôi mất dòng đang giảng.
+- **Lớp học Đồng bộ 5 Chiều & Kiểm chứng Đại số `SymPy` ReAct:** Khớp thời gian thực giữa Lời giảng, Bảng sống `[[BOARD]]`, Bài tập hình ảnh tự che đáp án rò rỉ, Mô phỏng HTML5 hai chiều và chấm mực đỏ/xanh trên **Nháp cá nhân** bằng sandbox `SymPy`/`NumPy` duyệt AST (triệt tiêu tính nhẩm sai của LLM).
+- **Trợ giảng Chủ động Ngầm (`Ambient Co-Pilot`) & `Sleep-Time Compute`:** Quan sát nháp ngầm (`10s`) và phát hiện bế tắc (`35s` / sai lặp lại) để tự mở nhánh vá lỗ hổng tiên quyết hoặc phản ví dụ mô phỏng; tận dụng lúc nghỉ để gom hồ sơ nhận thức và soạn sẵn **Cầu nối Kiến thức (`Anticipatory Bridge`)** tải `0ms` cho bài kế tiếp.
+- **Ôn tập Giãn cách Gắn Đồ thị (`Graph-FSRS`):** Vượt qua flashcard rời rạc bằng cách gắn đường cong quên FSRS trực tiếp lên DAG tiên quyết — lan truyền `0.35x` độ khẩn cấp ôn tập sang các khái niệm gốc (`PREREQUISITE_OF`) và ưu tiên xử lý triệt để các nút đang bị hiểu sai (`:HAS_MISCONCEPTION`).
 
 ---
 
