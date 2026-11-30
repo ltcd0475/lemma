@@ -1,3 +1,5 @@
+from typing import Optional
+
 from pydantic_settings import BaseSettings, SettingsConfigDict
 from pydantic import Field
 
@@ -6,6 +8,16 @@ class Settings(BaseSettings):
     llm_provider: str = Field(default="ollama", description="Provider for LLM (e.g. ollama, openai, gemini)")
     llm_model_name: str = Field(default="qwen2.5:7b")
     llm_base_url: str = Field(default="http://localhost:11434/v1")
+    llm_max_rpm: Optional[int] = Field(
+        default=None,
+        description="Max outbound LLM/Vision requests per minute across threads; None=auto (12 for gemini, 28 for groq, 0=unlimited for ollama/openai), 0=disable",
+    )
+    llm_max_retries: int = Field(
+        default=3,
+        ge=0,
+        le=10,
+        description="Max smart retries for transient 429/503/timeout LLM errors",
+    )
     ingestion_temperature: float = Field(default=0.0)
     ingestion_top_p: float = Field(default=0.2)
     ingestion_max_token: int = Field(default=2048)

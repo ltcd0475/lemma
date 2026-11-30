@@ -73,6 +73,8 @@ class Container:
             openai_api_key=self.config.openai_api_key,
             groq_api_key=self.config.groq_api_key,
             google_api_key=self.config.google_api_key,
+            llm_max_rpm=getattr(self.config, "llm_max_rpm", None),
+            llm_max_retries=getattr(self.config, "llm_max_retries", 3),
             **extra_kwargs,
         )
 

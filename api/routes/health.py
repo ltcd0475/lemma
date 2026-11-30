@@ -6,6 +6,7 @@ from fastapi import APIRouter, Depends
 from api.dependencies import get_runtime_engine
 from database.semantic_dag import Neo4jManager
 from database.structural_db import QdrantVectorStore
+from orchestrator.rate_limiter import get_global_rate_limiter
 from runtime.engine import RuntimeEngine
 
 router = APIRouter(prefix="/api", tags=["health"])
@@ -69,9 +70,14 @@ def check_health(engine: RuntimeEngine = Depends(get_runtime_engine)) -> Dict[st
         components["llm"] = {
             "status": "connected",
             "response": getattr(res, "content", str(res)),
+            "rate_limiter": get_global_rate_limiter().snapshot(),
         }
     except Exception as exc:
-        components["llm"] = {"status": "error", "error": str(exc)}
+        components["llm"] = {
+            "status": "error",
+            "error": str(exc),
+            "rate_limiter": get_global_rate_limiter().snapshot(),
+        }
 
     ok_count = sum(1 for c in components.values() if c.get("status") in {"connected", "local_disk"})
     if ok_count == len(components):

@@ -10,6 +10,7 @@ from application.contracts import IngestDocumentRequest
 from application.events import ApplicationEvent, EventKind
 from database.asset_store import AssetStore
 from database.entity_resolver import AnchorEntityResolver
+from orchestrator.rate_limiter import get_global_rate_limiter
 from runtime.protocols import slice_section_into_beats
 
 
@@ -579,6 +580,18 @@ class IngestionService:
             "questions": questions,
         }
 
+    @staticmethod
+    def _resolve_window_max_workers(window_count: int) -> int:
+        """Scale concurrent extraction workers according to the active global RPM budget."""
+        if window_count <= 1:
+            return 1
+        effective_rpm = get_global_rate_limiter().max_rpm
+        if 0 < effective_rpm <= 15:
+            return 1
+        if 15 < effective_rpm <= 30:
+            return min(2, window_count)
+        return min(4, window_count)
+
     def _prepare_section_windows_with_bytes(
         self,
         section: dict[str, Any],
@@ -1019,8 +1032,9 @@ class IngestionService:
                 self._emit_progress(file_name, {"section": sec_name, "section_status": "processing"})
 
                 windows = self._prepare_section_windows_with_bytes(sec, pdf_doc=pdf_doc, max_window_pages=4)
-                if len(windows) > 1:
-                    with ThreadPoolExecutor(max_workers=min(4, len(windows))) as pool:
+                max_workers = self._resolve_window_max_workers(len(windows))
+                if max_workers > 1:
+                    with ThreadPoolExecutor(max_workers=max_workers) as pool:
                         win_results = list(
                             pool.map(
                                 lambda w: self._process_single_window(w, existing_nodes=existing_nodes),
@@ -1028,7 +1042,7 @@ class IngestionService:
                             )
                         )
                 else:
-                    win_results = [self._process_single_window(windows[0], existing_nodes=existing_nodes)]
+                    win_results = [self._process_single_window(w, existing_nodes=existing_nodes) for w in windows]
 
                 if job["cancelled"].is_set():
                     break
@@ -1252,8 +1266,8 @@ class IngestionService:
                 all_windows.extend(w_list)
                 sec_window_ranges.append((start_idx, len(all_windows)))
 
-            if len(all_windows) > 1 and (pdf_doc is not None or any(w["image_paths"] for w in all_windows)):
-                max_workers = min(4, len(all_windows))
+            max_workers = self._resolve_window_max_workers(len(all_windows))
+            if max_workers > 1 and (pdf_doc is not None or any(w["image_paths"] for w in all_windows)):
                 with ThreadPoolExecutor(max_workers=max_workers) as pool:
                     flat_results = list(
                         pool.map(

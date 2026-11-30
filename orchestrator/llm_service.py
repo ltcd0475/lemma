@@ -6,6 +6,7 @@ from pydantic import BaseModel, Field, model_validator
 from config.settings import settings
 from core.schemas import TeachingStep
 from core.interfaces import ILLMService
+from orchestrator.rate_limiter import execute_with_rate_limit_and_retry
 from runtime.protocols import coerce_text_content, extract_json_object, parse_json_object
 
 # ==========================================
@@ -398,8 +399,17 @@ class LLMService(ILLMService):
                 return None
             try:
                 from google import genai
+                from google.genai import types
 
-                client = genai.Client(api_key=api_key)
+                try:
+                    client = genai.Client(
+                        api_key=api_key,
+                        http_options=types.HttpOptions(
+                            retry_options=types.HttpRetryOptions(attempts=1)
+                        ),
+                    )
+                except TypeError:
+                    client = genai.Client(api_key=api_key)
                 self._vision_client = client
             except Exception:
                 return None
@@ -463,10 +473,13 @@ rich_markdown, figures, main_entities, teaching_beats, knowledge_graph, qa_pairs
                 response_mime_type="application/json",
                 temperature=0.0,
             )
-            response = client.models.generate_content(
-                model=model_name,
-                contents=parts,
-                config=config,
+            response = execute_with_rate_limit_and_retry(
+                lambda: client.models.generate_content(
+                    model=model_name,
+                    contents=parts,
+                    config=config,
+                ),
+                op_name=f"gemini_vision:{model_name}",
             )
             raw_text = str(getattr(response, "text", "") or "")
             if not raw_text:

@@ -10,6 +10,10 @@ import re
 from typing import Any, Optional
 from config.settings import settings
 from core.schemas import DocumentStructure
+from orchestrator.rate_limiter import (
+    execute_with_rate_limit_and_retry,
+    is_transient_llm_error,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -74,7 +78,17 @@ class GeminiStructureExtractor:
             return None
         try:
             from google import genai
-            self._client = genai.Client(api_key=key)
+            from google.genai import types
+
+            try:
+                self._client = genai.Client(
+                    api_key=key,
+                    http_options=types.HttpOptions(
+                        retry_options=types.HttpRetryOptions(attempts=1)
+                    ),
+                )
+            except TypeError:
+                self._client = genai.Client(api_key=key)
             return self._client
         except Exception as exc:
             logger.warning(
@@ -128,10 +142,13 @@ class GeminiStructureExtractor:
                     logger.info(
                         f"[GeminiStructureExtractor] Calling {cand_model} for multimodal document structure extraction..."
                     )
-                    response = client.models.generate_content(
-                        model=cand_model,
-                        contents=[pdf_part, prompt],
-                        config=config,
+                    response = execute_with_rate_limit_and_retry(
+                        lambda m=cand_model: client.models.generate_content(
+                            model=m,
+                            contents=[pdf_part, prompt],
+                            config=config,
+                        ),
+                        op_name=f"gemini_structure:{cand_model}",
                     )
                     if hasattr(response, "parsed") and response.parsed is not None:
                         if isinstance(response.parsed, DocumentStructure):
@@ -147,6 +164,19 @@ class GeminiStructureExtractor:
                         return DocumentStructure.model_validate_json(clean_text)
                 except Exception as inner_exc:
                     last_exc = inner_exc
+                    retryable, is_quota_429 = is_transient_llm_error(inner_exc)
+                    msg_upper = str(inner_exc or "").upper()
+                    is_auth_or_bad_req = bool(
+                        re.search(
+                            r"\b(400|401|403|404)\b|API_KEY_INVALID|UNAUTHENTICATED|PERMISSION_DENIED|INVALID_ARGUMENT",
+                            msg_upper,
+                        )
+                    )
+                    if is_auth_or_bad_req or (is_quota_429 and not retryable):
+                        logger.warning(
+                            f"[GeminiStructureExtractor] Model {cand_model} hit non-retryable/daily-quota error ({inner_exc}); aborting fallback."
+                        )
+                        break
                     logger.warning(
                         f"[GeminiStructureExtractor] Model {cand_model} failed ({inner_exc}); trying fallback if available."
                     )

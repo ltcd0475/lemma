@@ -1,5 +1,13 @@
 from typing import Any
 
+from config.settings import settings
+from orchestrator.rate_limiter import (
+    RateLimitedLLMProxy,
+    SlidingWindowRateLimiter,
+    get_global_rate_limiter,
+    resolve_effective_max_rpm,
+)
+
 
 class LLMFactory:
     """Factory to instantiate the appropriate ChatModel based on configuration."""
@@ -10,6 +18,9 @@ class LLMFactory:
         openai_key = kwargs.get("openai_api_key", "not-needed")
         groq_key = kwargs.get("groq_api_key")
         google_key = kwargs.get("google_api_key")
+        explicit_limiter = kwargs.pop("rate_limiter", None)
+        llm_max_rpm = kwargs.pop("llm_max_rpm", None)
+        llm_max_retries = kwargs.pop("llm_max_retries", None)
         provider_norm = provider.lower()
 
         if provider_norm == "groq" and not groq_key:
@@ -23,10 +34,24 @@ class LLMFactory:
         for key in ("openai_api_key", "google_api_key", "groq_api_key"):
             kwargs.pop(key, None)
 
+        configured_provider = str(getattr(settings, "llm_provider", "ollama") or "ollama").lower()
+        configured_rpm = getattr(settings, "llm_max_rpm", None)
+        if explicit_limiter is not None:
+            limiter = explicit_limiter
+        elif llm_max_rpm is None and provider_norm == configured_provider:
+            limiter = get_global_rate_limiter()
+        elif llm_max_rpm == configured_rpm and provider_norm == configured_provider:
+            limiter = get_global_rate_limiter()
+        else:
+            limiter = SlidingWindowRateLimiter(
+                max_rpm=resolve_effective_max_rpm(provider_norm, llm_max_rpm)
+            )
+
         if provider_norm == "ollama":
             from langchain_openai import ChatOpenAI
 
-            return ChatOpenAI(
+            kwargs.setdefault("max_retries", 0)
+            model = ChatOpenAI(
                 base_url=base_url,
                 api_key="not-needed",
                 model=model_name,
@@ -38,7 +63,8 @@ class LLMFactory:
         elif provider_norm == "groq":
             from langchain_groq import ChatGroq
 
-            return ChatGroq(
+            kwargs.setdefault("max_retries", 0)
+            model = ChatGroq(
                 groq_api_key=groq_key,
                 model_name=model_name,
                 temperature=temperature,
@@ -48,7 +74,8 @@ class LLMFactory:
         elif provider_norm == "openai":
             from langchain_openai import ChatOpenAI
 
-            return ChatOpenAI(
+            kwargs.setdefault("max_retries", 0)
+            model = ChatOpenAI(
                 base_url=base_url if base_url else None,
                 api_key=openai_key,
                 model=model_name,
@@ -65,7 +92,9 @@ class LLMFactory:
                 if isinstance(resp_fmt, dict) and resp_fmt.get("type") == "json_object":
                     kwargs.setdefault("response_mime_type", "application/json")
 
-            return ChatGoogleGenerativeAI(
+            # attempts=1 disables hidden google.genai HTTP retries so RateLimitedLLMProxy owns retries & pacing
+            kwargs.setdefault("max_retries", 1)
+            model = ChatGoogleGenerativeAI(
                 google_api_key=google_key,
                 model=model_name,
                 temperature=temperature,
@@ -74,3 +103,10 @@ class LLMFactory:
             )
         else:
             raise ValueError(f"Unsupported LLM provider: {provider}")
+
+        return RateLimitedLLMProxy(
+            model,
+            limiter=limiter,
+            max_retries=llm_max_retries,
+            op_prefix=f"{provider_norm}:{model_name}",
+        )
