@@ -211,3 +211,9 @@ storage/
 runtime_traces/
 data/
 .codex/
+
+# Local AI agent skills & IDE/container boilerplate
+.agents/
+skills-lock.json
+*.code-workspace
+.devcontainer/
