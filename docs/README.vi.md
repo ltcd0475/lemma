@@ -1,19 +1,19 @@
-# Your-Learning — Gia Sư AI Nhận Thức & Không Gian Môn Học Hợp Nhất
+# Your-Learning — Gia Sư AI Tương Tác & Không Gian Môn Học Hợp Nhất
 
 [English](../README.md) | **Tiếng Việt**
 
-**Your-Learning** là nền tảng gia sư AI bản địa xây trên **Đồ thị Tri-Graph hợp nhất**, **Call-Stack Nhận thức 4 Tầng**, **Sandbox kiểm chứng đại số `SymPy`**, và **Graph-FSRS**. Hệ thống biến slide, giáo trình và bài tập rời rạc thành một lớp học sống động 5 chiều — nơi AI nhớ chính xác lỗi sai có bằng chứng, viết bảng phấn cùng bạn và tự điều chỉnh nhịp giảng theo thời gian thực.
+**Your-Learning** biến sách giáo trình, slide bài giảng và bộ đề rời rạc (`.pdf`, `.pptx`, `.ppt`, `.docx`, `.md`) thành một lớp học tương tác duy nhất. Thay vì chat thụ động với file, bạn học từng bước trên bảng phấn sống, tự viết nháp được thầy chấm từng dòng, kéo mô phỏng trực quan và củng cố đúng chỗ còn hổng.
 
 ---
 
 ## Điểm Nổi Bật
 
-- **Đồ thị Tri-Graph Nhận thức & Chốt chặn Bằng chứng Nguyên văn (`Literal-Evidence Guard`):** Hợp nhất Đồ thị Sư phạm 7 quan hệ (có chốt `VERSUS` chống gộp nhầm các cặp dễ lú như `L1` vs `L2`), phiên học có trạng thái, và hồ sơ lỗi sai bắt buộc đối chiếu trích dẫn nguyên văn từ bài làm của người học (`0` ảo giác hồ sơ năng lực).
-- **Tổng hợp Giáo án Đa nguồn theo Tô-pô (`Unified Syllabus Synthesis`):** Tự động gom Slide, Giáo trình và Bài tập cùng môn về **1 đơn vị kiến thức chuẩn duy nhất**, chặn gộp nhầm khái niệm đối lập và sắp xếp lộ trình học theo thứ tự tiên quyết (`PREREQUISITE_OF`).
-- **Call-Stack Nhận thức 4 Tầng (`PUSH/POP`) & Tự động Leo thang `0ms`:** Thay luồng chat phẳng bằng ngăn xếp phiên học (`Sảnh chính → Mạch chính môn → Section Pop → Nhánh phụ`) lưu trên đồ thị (`0` tốn RAM khi nghỉ), kết hợp dò vector `5ms` + cờ `[[ESCALATE_GLOBAL]]` giúp hỏi rẽ nhánh sâu mà không bao giờ trôi mất dòng đang giảng.
-- **Lớp học Đồng bộ 5 Chiều & Kiểm chứng Đại số `SymPy` ReAct:** Khớp thời gian thực giữa Lời giảng, Bảng sống `[[BOARD]]`, Bài tập hình ảnh tự che đáp án rò rỉ, Mô phỏng HTML5 hai chiều và chấm mực đỏ/xanh trên **Nháp cá nhân** bằng sandbox `SymPy`/`NumPy` duyệt AST (triệt tiêu tính nhẩm sai của LLM).
-- **Trợ giảng Chủ động Ngầm (`Ambient Co-Pilot`) & `Sleep-Time Compute`:** Quan sát nháp ngầm (`10s`) và phát hiện bế tắc (`35s` / sai lặp lại) để tự mở nhánh vá lỗ hổng tiên quyết hoặc phản ví dụ mô phỏng; tận dụng lúc nghỉ để gom hồ sơ nhận thức và soạn sẵn **Cầu nối Kiến thức (`Anticipatory Bridge`)** tải `0ms` cho bài kế tiếp.
-- **Ôn tập Giãn cách Gắn Đồ thị (`Graph-FSRS`):** Vượt qua flashcard rời rạc bằng cách gắn đường cong quên FSRS trực tiếp lên DAG tiên quyết — lan truyền `0.35x` độ khẩn cấp ôn tập sang các khái niệm gốc (`PREREQUISITE_OF`) và ưu tiên xử lý triệt để các nút đang bị hiểu sai (`:HAS_MISCONCEPTION`).
+- **Gộp nhiều tài liệu rời thành một giáo án duy nhất:** Thả chung slide, giáo trình và bài tập vào môn học để nhận một lộ trình liền mạch từ gốc đến ngọn, không học trùng kiến thức.
+- **Giảng trên bảng phấn sống thay vì xả tường chữ:** Thầy giảng tới đâu viết công thức, ghim hình sách giáo khoa và chạy mô phỏng tương tác ngay trên bảng tới đó.
+- **Ngắt lời hỏi ngang mà không bao giờ mất mạch bài:** Thoải mái rẽ nhánh hỏi sâu hoặc ôn lại kiến thức cũ giữa chừng rồi quay về đúng dòng đang học dở.
+- **Chấm nháp từng bước bằng tính toán thật, không đoán mò:** Tự gõ công thức hoặc viết tay trên bảng nháp cá nhân để được chỉ rõ chỗ đúng/sai bằng bộ giải toán chính xác.
+- **Khoanh đâu hiểu đó ngay trên trang sách:** Bôi đen đoạn chữ hoặc cắt bất kỳ hình vẽ nào để xem ngay giải thích tách bước, ví dụ cụ thể hoặc mô phỏng trực quan.
+- **Nhớ đúng chỗ bạn từng sai để nhắc ôn từ gốc:** Lưu lại các điểm hổng qua nhiều ngày và tự lên lịch ôn tập ưu tiên phần nền tảng đang yếu trước.
 
 ---
 
@@ -80,10 +80,10 @@ docker compose up -d
 
 ## Cách Sử Dụng Thực Tế
 
-1. **Tạo Môn học & Nạp tài liệu:** Từ Sảnh chính, tạo Course Workspace rồi tải lên 1 hoặc nhiều file (`.pdf`, `.pptx`, `.docx`, `.md`). Hệ thống tự hợp nhất thành **Giáo án Hợp nhất** kèm hình cắt `250 DPI`.
-2. **Học tương tác trên Bảng sống:** Chọn nhịp **Chuyên sâu** hoặc **Cấp tốc**, theo dõi từng bước trên **Bảng**, mở panel **Giáo trình** để đối chiếu trang hoặc khoanh vùng hỏi (**Magic Lens**); bấm **`✋ Khoan đã Thầy!`** khi cần hỏi rẽ nhánh.
-3. **Thực hành & Chấm nháp:** Trả lời câu hỏi `fill_blank` trên bảng, kéo thanh trượt **Mô phỏng**, hoặc mở **`+ Nháp của em`** để gõ KaTeX/vẽ tay rồi bấm **Nhờ Thầy chấm nháp**.
-4. **Theo dõi Bản đồ & Ôn tập:** Mở tab **Bản đồ** để kiểm tra khái niệm đã vững / đang hổng và ôn thẻ đến hạn ở tab **Ôn tập** (Graph-FSRS).
+1. **Tạo Môn học & Nạp tài liệu:** Từ Sảnh chính, tạo Môn học rồi thả 1 hoặc nhiều file (`.pdf`, `.pptx`, `.docx`, `.md`) — hệ thống tự gộp thành một giáo án liền mạch kèm hình vẽ tách sẵn.
+2. **Học tương tác trên Bảng sống:** Chọn nhịp **Chuyên sâu** hoặc **Cấp tốc**, theo dõi từng bước trên **Bảng**, bôi đen/khoanh vùng ngay trên **Giáo trình** khi cần giải thích thêm, hoặc bấm **`✋ Khoan đã Thầy!`** để hỏi ngang rồi quay lại bài chính.
+3. **Thực hành & Chấm nháp:** Trả lời câu hỏi ngay trên bảng, kéo thanh trượt **Mô phỏng**, hoặc mở **`+ Nháp của em`** để gõ công thức/vẽ tay rồi bấm **Nhờ Thầy chấm nháp**.
+4. **Theo dõi Bản đồ & Ôn tập:** Mở tab **Bản đồ** để xem phần nào đã vững / đang hổng và ôn lại các thẻ nhắc lịch hằng ngày ở tab **Ôn tập**.
 
 ---
 
