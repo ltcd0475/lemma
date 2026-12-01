@@ -1,6 +1,7 @@
 import React, { useState, useEffect, useRef, useCallback, useMemo } from "react";
 import { CheckCircle2, PanelLeftClose, PanelLeftOpen, Send, Target, X } from "lucide-react";
 import { AppHeader } from "./components/layout/AppHeader";
+import { LemmaAvatar } from "./components/common/LemmaAvatar";
 import { CourseUploadModal } from "./components/canvas/CourseUploadModal";
 import { MainCanvas, type OmniBoardTab } from "./components/canvas/MainCanvas";
 import type { ReaderJumpTarget } from "./components/canvas/StudentReferenceReader";
@@ -4251,11 +4252,12 @@ export const App: React.FC = () => {
           <button
             type="button"
             onClick={() => setIsTutorCollapsed(false)}
-            title={tx("Mở lại cột Gia sư", "Expand Tutor Panel")}
+            title={tx("Mở lại cột Gia sư Lemma", "Expand Lemma Tutor Panel")}
             className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl bg-[var(--surface-subtle)] hover:bg-[var(--accent-soft)] text-xs font-semibold text-[var(--ink-primary)] hover:text-[var(--accent-ink)] shrink-0 transition-colors"
           >
             <PanelLeftOpen className="w-3.5 h-3.5" strokeWidth={1.75} />
-            <span>{tx("Gia sư", "Tutor")}</span>
+            <LemmaAvatar size="xs" shape="circle" />
+            <span>Lemma</span>
           </button>
 
           {isCollapsedCheckpointMode && activeSession ? (

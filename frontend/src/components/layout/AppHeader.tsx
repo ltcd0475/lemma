@@ -50,6 +50,7 @@ import { CourseOutlinePopover } from "../canvas/CourseOutlinePopover";
 import { deleteDocument, fetchLLMSettings, uploadDocument } from "../../services/api";
 import { useI18n, type AppLanguage } from "../../i18n";
 import { LLMSettingsModal } from "./LLMSettingsModal";
+import { LemmaAvatar } from "../common/LemmaAvatar";
 
 export interface HeaderOutlineProps {
   tableOfContents: Record<string, string[]>;
@@ -386,11 +387,14 @@ export const AppHeader: React.FC<AppHeaderProps> = ({
               title={
                 selectedCourseId
                   ? tx("Quay về Sảnh các môn học", "Back to Course Hub")
-                  : "Your Learning Studio"
+                  : "Lemma — Quiet Monograph Studio"
               }
-              className="w-7 h-7 rounded-lg bg-[var(--ink-primary)] text-[var(--surface-primary)] flex items-center justify-center font-mono text-[11px] font-bold tracking-tight shrink-0 hover:opacity-85 transition-opacity"
+              className="inline-flex items-center gap-2 rounded-lg p-0.5 pr-1.5 hover:bg-[var(--surface-subtle)] transition-colors shrink-0"
             >
-              YL
+              <LemmaAvatar size="sm" shape="rounded" />
+              <span className="hidden sm:inline text-sm font-bold tracking-[-0.02em] text-[var(--ink-primary)]">
+                Lemma
+              </span>
             </button>
 
             {onSelectCourse ? (

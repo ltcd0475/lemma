@@ -4,7 +4,6 @@ import {
   ArrowRight,
   BookDown,
   BookOpen,
-  Bot,
   CheckCircle2,
   Compass,
   CornerDownRight,
@@ -52,6 +51,7 @@ import type {
 } from "../../types";
 import { FormattedContent } from "../common/FormattedContent";
 import { KatexMath } from "../common/KatexMath";
+import { LemmaAvatar } from "../common/LemmaAvatar";
 import { useI18n, resolveConceptLabel as resolveBilingualConcept, type AppLanguage } from "../../i18n";
 
 const ENGLISH_HYDE_PREFIXES = [
@@ -1065,12 +1065,10 @@ export const TutorCompanion: React.FC<TutorCompanionProps> = ({
       {/* Slim Seminar Header (h-11) */}
       <div className="h-11 px-4 border-b border-[var(--border-hairline)] bg-[var(--surface-primary)] flex items-center justify-between gap-2 shrink-0">
         <div className="flex items-center gap-2.5 min-w-0">
-          <span className="w-7 h-7 rounded-full bg-[var(--ink-primary)] text-[var(--surface-primary)] flex items-center justify-center shrink-0">
-            <Bot className="w-3.5 h-3.5" strokeWidth={1.75} />
-          </span>
+          <LemmaAvatar size="sm" shape="circle" />
           <div className="flex items-baseline gap-2 min-w-0">
             <h3 className="text-sm font-semibold text-[var(--ink-primary)] tracking-[-0.01em] truncate">
-              {tx("Gia sư", "Tutor")}
+              Lemma
             </h3>
             <span className="text-[11px] text-[var(--ink-muted)] truncate hidden sm:inline">
               {isVoiceActive
@@ -1079,7 +1077,7 @@ export const TutorCompanion: React.FC<TutorCompanionProps> = ({
                   ? tx("Đang soạn ý...", "Thinking...")
                   : isLessonStreaming
                     ? tx("Đang giảng bài...", "Teaching...")
-                    : tx("Sẵn sàng", "Ready")}
+                    : tx("Gia sư · Sẵn sàng", "Tutor · Ready")}
             </span>
           </div>
         </div>
@@ -1304,6 +1302,7 @@ export const TutorCompanion: React.FC<TutorCompanionProps> = ({
         <div className="max-w-[640px] mx-auto w-full space-y-4 h-full">
         {streamBlocks.length === 0 && !isInActiveSectionPop ? (
           <div className="h-full flex flex-col items-center justify-center text-center p-6">
+            <LemmaAvatar size="lg" shape="circle" className="mb-3 shadow-sm" />
             <div className="inline-flex items-center justify-center gap-2 mb-1.5">
               <Compass className="w-5 h-5 text-[var(--accent-ink)] shrink-0" strokeWidth={1.75} />
               <h4 className="font-monograph text-lg font-medium text-[var(--ink-primary)] tracking-[-0.015em]">
@@ -1311,7 +1310,7 @@ export const TutorCompanion: React.FC<TutorCompanionProps> = ({
                   ? tx("Sảnh chính · Cố vấn đa môn", "Course Hub · Study Advisor")
                   : courseViewMode === "course"
                     ? tx("Mạch chính toàn môn", "Course Main Trunk")
-                    : tx("Sẵn sàng cùng em", "Ready with you")}
+                    : tx("Lemma sẵn sàng cùng em", "Lemma is ready with you")}
               </h4>
             </div>
             <p className="text-xs text-[var(--ink-secondary)] max-w-xs leading-relaxed">
@@ -1418,19 +1417,13 @@ export const TutorCompanion: React.FC<TutorCompanionProps> = ({
               key={msg.id}
               className={`group flex items-start gap-2.5 ${msg.role === "user" ? "flex-row-reverse" : "flex-row"}`}
             >
-              <div
-                className={`w-6 h-6 rounded-full flex items-center justify-center shrink-0 mt-0.5 ${
-                  msg.role === "user"
-                    ? "bg-[var(--accent-ink)] text-white"
-                    : "bg-[var(--surface-elevated)] border border-[var(--border-hairline)] text-[var(--ink-primary)]"
-                }`}
-              >
-                {msg.role === "user" ? (
+              {msg.role === "user" ? (
+                <div className="w-6 h-6 rounded-full flex items-center justify-center shrink-0 mt-0.5 bg-[var(--accent-ink)] text-white">
                   <User className="w-3 h-3" strokeWidth={1.75} />
-                ) : (
-                  <Bot className="w-3 h-3" strokeWidth={1.75} />
-                )}
-              </div>
+                </div>
+              ) : (
+                <LemmaAvatar size="xs" shape="circle" className="mt-0.5" />
+              )}
 
               <div
                 data-tutor-msg-id={msg.role !== "user" ? msg.id : undefined}
@@ -2141,7 +2134,7 @@ export const TutorCompanion: React.FC<TutorCompanionProps> = ({
               ref={tutorInputRef}
               id="tutor-chat-input"
               name="tutor_query"
-              aria-label={tx("Nhập câu hỏi cho Gia sư", "Ask the Tutor")}
+              aria-label={tx("Nhập câu hỏi cho Lemma", "Ask Lemma")}
               type="text"
               value={inputQuery}
               onFocus={() => onInputFocusChange?.(true, Boolean(inputQuery.trim()))}
@@ -2164,7 +2157,7 @@ export const TutorCompanion: React.FC<TutorCompanionProps> = ({
                           ? `Ask about Step #${anchoredBoardItem.step_no}...`
                           : "Ask about pinned board item..."
                       )
-                    : tx("Hỏi Gia sư hoặc xác nhận kiến thức...", "Ask the Tutor or confirm a concept...")
+                    : tx("Hỏi Lemma hoặc xác nhận kiến thức...", "Ask Lemma or confirm a concept...")
               }
               className="flex-1 min-w-0 bg-transparent px-2 py-1.5 text-xs text-[var(--ink-primary)] placeholder-[var(--ink-muted)] focus:outline-none"
             />
