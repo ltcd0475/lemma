@@ -22,7 +22,28 @@ router = APIRouter(prefix="/api", tags=["websocket"])
 _PROACTIVE_CACHE: Dict[Tuple[str, str, str], Dict[str, Any]] = {}
 _SESSION_WIDGET_STATES: Dict[str, Dict[str, Any]] = {}
 _SESSION_BOARD_STATES: Dict[str, Dict[str, Any]] = {}
-_ACTIVE_LESSON_CANCELS: Dict[str, threading.Event] = {}
+
+
+class _CancelToken:
+    """Thread-safe cancellation token distinguishing quiet inline barge-in from manual interrupts."""
+
+    def __init__(self) -> None:
+        self._event = threading.Event()
+        self.reason: str = ""
+
+    def is_set(self) -> bool:
+        return self._event.is_set()
+
+    def set(self, reason: str = "manual_interrupt") -> None:
+        if not self.reason:
+            self.reason = reason
+        self._event.set()
+
+    def wait(self, timeout: Optional[float] = None) -> bool:
+        return self._event.wait(timeout=timeout)
+
+
+_ACTIVE_LESSON_CANCELS: Dict[str, _CancelToken] = {}
 _SESSION_CONTEXTS: Dict[str, Dict[str, str]] = {}
 _SIM_COACHING_TRACKER: Dict[Tuple[str, str], Tuple[float, str]] = {}
 _SIM_COACHING_COOLDOWN_SEC = 45.0
@@ -283,10 +304,10 @@ async def websocket_session_endpoint(
         nonlocal active_stream_task
         cancel_ev = _ACTIVE_LESSON_CANCELS.get(session_id)
         if cancel_ev is not None:
-            cancel_ev.set()
+            cancel_ev.set("barge_in")
         if active_stream_task is not None and not active_stream_task.done():
             try:
-                await asyncio.wait_for(asyncio.shield(active_stream_task), timeout=2.0)
+                await asyncio.wait_for(asyncio.shield(active_stream_task), timeout=0.55)
             except asyncio.TimeoutError:
                 active_stream_task.cancel()
                 try:
@@ -523,6 +544,8 @@ async def websocket_session_endpoint(
                             else dict(_SESSION_BOARD_STATES.get(session_id, {}))
                         )
                         focused_elem = str(payload.get("focused_element_id") or "")
+                    raw_commit = payload.get("playhead_commit")
+                    playhead_commit = dict(raw_commit) if isinstance(raw_commit, dict) else {}
                     req = QuestionRequest(
                         user_id=payload.get("user_id", "guest_01"),
                         query=query,
@@ -536,6 +559,7 @@ async def websocket_session_endpoint(
                         board_context=board_ctx,
                         focused_element_id=focused_elem,
                         language=str(payload.get("language") or "").strip(),
+                        playhead_commit=playhead_commit,
                     )
                     if req.target_file or req.course_id:
                         _SESSION_CONTEXTS[session_id] = {
@@ -544,7 +568,7 @@ async def websocket_session_endpoint(
                             "target_section": str(req.target_section),
                             "course_id": str(req.course_id),
                         }
-                    cancel_ev = threading.Event()
+                    cancel_ev = _CancelToken()
                     _ACTIVE_LESSON_CANCELS[session_id] = cancel_ev
                     active_stream_task = asyncio.create_task(
                         _stream_application_events(
@@ -589,6 +613,8 @@ async def websocket_session_endpoint(
                             else dict(_SESSION_BOARD_STATES.get(session_id, {}))
                         )
                         focused_elem = str(payload.get("focused_element_id") or "")
+                    raw_commit = payload.get("playhead_commit")
+                    playhead_commit = dict(raw_commit) if isinstance(raw_commit, dict) else {}
                     req = QuestionRequest(
                         user_id=payload.get("user_id", "guest_01"),
                         query=query,
@@ -602,6 +628,7 @@ async def websocket_session_endpoint(
                         board_context=board_ctx,
                         focused_element_id=focused_elem,
                         language=str(payload.get("language") or "").strip(),
+                        playhead_commit=playhead_commit,
                     )
                     if req.target_file or req.course_id:
                         _SESSION_CONTEXTS[session_id] = {
@@ -630,7 +657,7 @@ async def websocket_session_endpoint(
             elif msg_type == "INTERRUPT_LESSON":
                 cancel_ev = _ACTIVE_LESSON_CANCELS.get(session_id)
                 if cancel_ev is not None:
-                    cancel_ev.set()
+                    cancel_ev.set("manual_interrupt")
                 else:
                     await _send_json_locked(websocket, send_lock, {
                         "type": "INTERRUPT_ACK",
@@ -720,7 +747,7 @@ async def websocket_session_endpoint(
                     step_data["language"] = l_lang
                     if "interactive" in payload:
                         step_data["interactive_checkpoints"] = bool(payload["interactive"])
-                    cancel_ev = threading.Event()
+                    cancel_ev = _CancelToken()
                     _ACTIVE_LESSON_CANCELS[session_id] = cancel_ev
                     req = LessonRequest(
                         user_id=user_id,
@@ -766,8 +793,10 @@ async def websocket_session_endpoint(
                         if isinstance(raw_box, list) and len(raw_box) == 4
                         else None
                     )
-                    cancel_ev = threading.Event()
+                    cancel_ev = _CancelToken()
                     _ACTIVE_LESSON_CANCELS[session_id] = cancel_ev
+                    raw_resume_commit = payload.get("playhead_commit")
+                    resume_playhead_commit = dict(raw_resume_commit) if isinstance(raw_resume_commit, dict) else {}
                     resume_req = ResumeLessonRequest(
                         user_id=r_user,
                         target_file=r_file,
@@ -778,6 +807,7 @@ async def websocket_session_endpoint(
                         board_answer=str(payload.get("board_answer", "")),
                         language=r_lang,
                         cancel_event=cancel_ev,
+                        playhead_commit=resume_playhead_commit,
                     )
                     active_stream_task = asyncio.create_task(
                         _stream_application_events(
@@ -804,7 +834,7 @@ async def websocket_session_endpoint(
                     p_sec = str(payload.get("target_section", ""))
                     p_lang = str(payload.get("language") or "").strip()
                     resume_flag = bool(payload.get("resume_lesson", False))
-                    cancel_ev = threading.Event()
+                    cancel_ev = _CancelToken()
                     _ACTIVE_LESSON_CANCELS[session_id] = cancel_ev
                     active_stream_task = asyncio.create_task(
                         _stream_application_events(

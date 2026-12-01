@@ -15,7 +15,10 @@ import type {
   IngestionStatusData,
   InteractiveSimulationData,
   KnowledgeGraphData,
+  LLMSettingsState,
+  LLMTestResult,
   MatchedCourseRef,
+  PlayheadCommitPayload,
   QuizQuestionItem,
   SectionDetail,
   SourceBriefingData,
@@ -193,6 +196,7 @@ export interface ChatRequestPayload {
   board_context?: Record<string, unknown>;
   focused_element_id?: string;
   language?: AppLanguage;
+  playhead_commit?: PlayheadCommitPayload;
 }
 
 export interface ChatResponsePayload {
@@ -260,6 +264,7 @@ export async function sendChatMessage(payload: ChatRequestPayload): Promise<Chat
       board_context: payload.board_context || {},
       focused_element_id: payload.focused_element_id || "",
       language: payload.language || getStoredAppLanguage(),
+      ...(payload.playhead_commit ? { playhead_commit: payload.playhead_commit } : {}),
     }),
   });
 
@@ -680,6 +685,107 @@ export async function fetchCourseSyllabus(
   if (!res.ok) {
     const err = await res.json().catch(() => ({ detail: res.statusText }));
     throw new Error(err.detail || `Failed to load course syllabus: HTTP ${res.status}`);
+  }
+  return res.json();
+}
+
+export async function fetchLLMSettings(): Promise<LLMSettingsState> {
+  const res = await fetch(`${API_BASE}/api/settings/llm`);
+  if (!res.ok) {
+    throw new Error(`Failed to fetch LLM settings: HTTP ${res.status}`);
+  }
+  return res.json();
+}
+
+export async function updateLLMSettings(payload: {
+  active_provider?: string;
+  active_model?: string;
+  split_roles_enabled?: boolean;
+  ingestion_provider?: string;
+  ingestion_model?: string;
+  vision_fallback_enabled?: boolean;
+  per_key_rpm?: number | null;
+  per_key_rpm_provider?: string;
+  max_parallel_workers?: number | null;
+}): Promise<LLMSettingsState> {
+  const res = await fetch(`${API_BASE}/api/settings/llm`, {
+    method: "PUT",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  });
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({ detail: res.statusText }));
+    throw new Error(err.detail || `Failed to update LLM settings: HTTP ${res.status}`);
+  }
+  return res.json();
+}
+
+export async function addProviderKeys(payload: {
+  provider: string;
+  api_keys: string;
+  label?: string;
+}): Promise<{ added_count: number; state: LLMSettingsState }> {
+  const res = await fetch(`${API_BASE}/api/settings/llm/keys`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  });
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({ detail: res.statusText }));
+    throw new Error(err.detail || `Failed to add API keys: HTTP ${res.status}`);
+  }
+  return res.json();
+}
+
+export async function patchProviderKey(
+  provider: string,
+  keyId: string,
+  payload: { enabled?: boolean; reset_health?: boolean }
+): Promise<{ state: LLMSettingsState }> {
+  const res = await fetch(
+    `${API_BASE}/api/settings/llm/keys/${encodeURIComponent(provider)}/${encodeURIComponent(keyId)}`,
+    {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    }
+  );
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({ detail: res.statusText }));
+    throw new Error(err.detail || `Failed to update API key: HTTP ${res.status}`);
+  }
+  return res.json();
+}
+
+export async function deleteProviderKey(
+  provider: string,
+  keyId: string
+): Promise<{ state: LLMSettingsState }> {
+  const res = await fetch(
+    `${API_BASE}/api/settings/llm/keys/${encodeURIComponent(provider)}/${encodeURIComponent(keyId)}`,
+    { method: "DELETE" }
+  );
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({ detail: res.statusText }));
+    throw new Error(err.detail || `Failed to delete API key: HTTP ${res.status}`);
+  }
+  return res.json();
+}
+
+export async function testLLMConnection(payload: {
+  provider?: string;
+  model?: string;
+  raw_api_key?: string;
+  key_id?: string;
+}): Promise<LLMTestResult> {
+  const res = await fetch(`${API_BASE}/api/settings/llm/test`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  });
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({ detail: res.statusText }));
+    throw new Error(err.detail || `Connection test failed: HTTP ${res.status}`);
   }
   return res.json();
 }

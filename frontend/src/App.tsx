@@ -1,9 +1,11 @@
 import React, { useState, useEffect, useRef, useCallback, useMemo } from "react";
+import { CheckCircle2, PanelLeftClose, PanelLeftOpen, Send, Target, X } from "lucide-react";
 import { AppHeader } from "./components/layout/AppHeader";
 import { CourseUploadModal } from "./components/canvas/CourseUploadModal";
 import { MainCanvas, type OmniBoardTab } from "./components/canvas/MainCanvas";
 import type { ReaderJumpTarget } from "./components/canvas/StudentReferenceReader";
 import { TutorCompanion } from "./components/tutor/TutorCompanion";
+import { useGuidedStepper } from "./hooks/useGuidedStepper";
 import {
   clearActiveSession,
   clearChatHistory,
@@ -69,10 +71,15 @@ import type {
   KnowledgeGraphData,
   LessonSummaryCardData,
   MatchedCourseRef,
+  PlayheadCommitPayload,
   PrerequisiteCheckPayload,
   QuizQuestionItem,
   SectionDetail,
   SourceBriefingData,
+  StageDirectivePayload,
+  StageLockMode,
+  StageMode,
+  StudioTheme,
   UserProfileItem,
   VisualActionPayload,
   VisualFigure,
@@ -86,6 +93,7 @@ const StudentReferenceReader = React.lazy(() =>
 
 const PROFILE_STORAGE_KEY = "yl_active_user_id";
 const AMBIENT_COPILOT_KEY = "yl_ambient_copilot";
+const STUDIO_THEME_KEY = "yl_studio_theme";
 
 const MAX_UI_MESSAGES = 120;
 
@@ -176,7 +184,30 @@ function buildClientUserMessage(
 }
 
 function capUiMessages(items: ChatMessage[]): ChatMessage[] {
-  return items.length > MAX_UI_MESSAGES ? items.slice(-MAX_UI_MESSAGES) : items;
+  const deduped: ChatMessage[] = [];
+  for (const item of items) {
+    const prev = deduped[deduped.length - 1];
+    const sameTutorDup =
+      prev &&
+      prev.role === "tutor" &&
+      item.role === "tutor" &&
+      !prev.metadata?.is_streaming &&
+      !prev.metadata?.is_chat_streaming &&
+      !item.metadata?.is_streaming &&
+      !item.metadata?.is_chat_streaming &&
+      prev.content.trim().length > 0 &&
+      prev.content.trim() === item.content.trim();
+    if (sameTutorDup) {
+      deduped[deduped.length - 1] = {
+        ...prev,
+        ...item,
+        metadata: { ...prev.metadata, ...item.metadata },
+      };
+      continue;
+    }
+    deduped.push(item);
+  }
+  return deduped.length > MAX_UI_MESSAGES ? deduped.slice(-MAX_UI_MESSAGES) : deduped;
 }
 
 function formatPersistedTimestamp(ts?: number | null, lang: AppLanguage = "vi"): string {
@@ -325,6 +356,37 @@ export const App: React.FC = () => {
     createInitialBoardState(lang === "en" ? "Sheet 1" : "Tờ nháp 1")
   );
   const [activeBoardItemId, setActiveBoardItemId] = useState<string>("");
+  const [composerAnchor, setComposerAnchor] = useState<{ itemId: string; scope: string }>({
+    itemId: "",
+    scope: "",
+  });
+  const composerScopeKey = `${selectedDocument}::${selectedSection}`;
+  const setComposerAnchoredItemId = useCallback(
+    (itemId: string) => {
+      setComposerAnchor({ itemId, scope: composerScopeKey });
+    },
+    [composerScopeKey]
+  );
+  const [collapsedDraft, setCollapsedDraft] = useState<string>("");
+  const [studioTheme, setStudioTheme] = useState<StudioTheme>(() => {
+    try {
+      const saved = localStorage.getItem(STUDIO_THEME_KEY);
+      if (
+        saved === "swiss" ||
+        saved === "sage" ||
+        saved === "ivory" ||
+        saved === "slate" ||
+        saved === "dark"
+      ) {
+        return saved;
+      }
+    } catch {
+      // ignore storage failure
+    }
+    return "swiss";
+  });
+  const [stageLock, setStageLock] = useState<StageLockMode>("auto");
+  const [autoStageCue, setAutoStageCue] = useState<StageMode | null>(null);
   const [timeTravelSnapshot, setTimeTravelSnapshot] = useState<BoardSnapshotData | null>(null);
   const [isReaderOpen, setIsReaderOpen] = useState(false);
   const [isTutorCollapsed, setIsTutorCollapsed] = useState(false);
@@ -369,6 +431,14 @@ export const App: React.FC = () => {
   useEffect(() => {
     activeCourseRef.current = activeCourse;
   }, [activeCourse]);
+  useEffect(() => {
+    document.documentElement.dataset.theme = studioTheme;
+    try {
+      localStorage.setItem(STUDIO_THEME_KEY, studioTheme);
+    } catch {
+      // ignore storage failure
+    }
+  }, [studioTheme]);
   const activeOmniTabRef = useRef<OmniBoardTab>(activeOmniTab);
   const streamingBoardNarrationRef = useRef<{ itemId: string; allowAppend: boolean } | null>(null);
   const isTtsEnabledRef = useRef(false);
@@ -378,6 +448,9 @@ export const App: React.FC = () => {
   const simSettleTimerRef = useRef<number | null>(null);
   const readerSeqRef = useRef(0);
   const pinSeqRef = useRef(0);
+  const stepperModeRef = useRef<"lesson" | "chat" | null>(null);
+  const deferredSettlementRef = useRef<(() => void) | null>(null);
+  const lessonStreamNetworkActiveRef = useRef(false);
 
   useEffect(() => {
     if (appliedProfileLangUidRef.current === activeUserId) return;
@@ -431,9 +504,9 @@ export const App: React.FC = () => {
   }, [isTtsEnabled]);
 
   const speakBoardText = useCallback(
-    (rawText: string, highlightId?: string, force: boolean = false) => {
-      if (!force && !isTtsEnabledRef.current) return;
-      if (typeof window === "undefined" || !("speechSynthesis" in window)) return;
+    (rawText: string, highlightId?: string, force: boolean = false, onDone?: () => void): boolean => {
+      if (!force && !isTtsEnabledRef.current) return false;
+      if (typeof window === "undefined" || !("speechSynthesis" in window)) return false;
       const curLang = langRef.current;
       const clean = rawText
         .replace(/\[[^\]]+\]\(board:[^)]+\)/g, "")
@@ -441,7 +514,7 @@ export const App: React.FC = () => {
         .replace(/[*_`#>]/g, " ")
         .replace(/\s+/g, " ")
         .trim();
-      if (!clean) return;
+      if (!clean) return false;
       if (highlightId) {
         setActiveBoardItemId(highlightId);
       }
@@ -450,9 +523,14 @@ export const App: React.FC = () => {
         const utt = new SpeechSynthesisUtterance(clean);
         utt.lang = detectSpeechLang(clean, curLang);
         utt.rate = 1.04;
+        if (onDone) {
+          utt.onend = () => onDone();
+          utt.onerror = () => onDone();
+        }
         window.speechSynthesis.speak(utt);
+        return true;
       } catch {
-        // Ignore browser speech synthesis failures
+        return false;
       }
     },
     []
@@ -545,6 +623,190 @@ export const App: React.FC = () => {
     }),
     []
   );
+
+  const stepper = useGuidedStepper({
+    onApplyBoardState: (nextBoard) => {
+      syncBoardState(nextBoard);
+      syncOmniTab("scratchpad");
+    },
+    onHighlightBoardItem: (itemId, inBoardBlock) => {
+      setActiveBoardItemId(itemId);
+      let matchedItem: BoardActionItem | undefined;
+      for (const sh of boardStateRef.current.sheets || []) {
+        matchedItem = sh.items.find((it) => it.id === itemId || (it.op === "trace_table" && it.id === itemId));
+        if (matchedItem) break;
+      }
+      if (matchedItem) {
+        if (matchedItem.page_number != null || matchedItem.section_ref) {
+          setLatestTeacherLoc({
+            section: matchedItem.section_ref || activeContextRef.current.section,
+            pageNumber: matchedItem.page_number ?? undefined,
+            sourceFile: matchedItem.source_file || undefined,
+          });
+        }
+        if (
+          !inBoardBlock &&
+          ["write_eq", "transform_eq", "plot_math", "vector_space", "diagram_flow", "matrix_op", "fill_blank", "pin_excerpt", "pin_simulation", "trace_table"].includes(
+            matchedItem.op
+          )
+        ) {
+          setMessages((prev) => {
+            const revIdx = [...prev]
+              .reverse()
+              .findIndex((m) => Boolean(m.metadata?.is_streaming || m.metadata?.is_chat_streaming));
+            if (revIdx === -1) return prev;
+            const targetIdx = prev.length - 1 - revIdx;
+            const target = prev[targetIdx];
+            if (target.content.includes(`(board:${itemId})`)) return prev;
+            const updated = [...prev];
+            updated[targetIdx] = {
+              ...target,
+              content: `${target.content} [↗ #${itemId}](board:${itemId}) `,
+            };
+            return updated;
+          });
+        }
+      }
+    },
+    onSpeakBoardStep: (text, itemId, onDone) => speakBoardText(text, itemId, false, onDone),
+    onCancelSpeech: () => {
+      if (typeof window !== "undefined" && "speechSynthesis" in window) {
+        try {
+          window.speechSynthesis.cancel();
+        } catch {
+          // Ignore browser speech cancel failures
+        }
+      }
+    },
+    onRevealProseDelta: (delta) => {
+      const modeKind = stepperModeRef.current || "lesson";
+      setIsThinking(false);
+      setStreamStatusText("");
+      if (modeKind === "lesson") {
+        setIsLessonStreaming(true);
+      }
+      setMessages((prev) => {
+        const isChat = modeKind === "chat";
+        const revIdx = [...prev]
+          .reverse()
+          .findIndex((m) =>
+            isChat ? Boolean(m.metadata?.is_chat_streaming) : Boolean(m.metadata?.is_streaming)
+          );
+        if (revIdx !== -1) {
+          const targetIdx = prev.length - 1 - revIdx;
+          const updated = [...prev];
+          updated[targetIdx] = {
+            ...updated[targetIdx],
+            content: updated[targetIdx].content + delta,
+          };
+          return updated;
+        }
+        const streamTarget = activeChatStreamTargetRef.current;
+        return capUiMessages([
+          ...prev,
+          {
+            id: `${modeKind}_stream_${Date.now()}_${Math.random().toString(36).substring(2, 6)}`,
+            role: "tutor",
+            content: delta,
+            timestamp: new Date().toLocaleTimeString(),
+            ...(isChat ? {} : { mode: "LEARNING" as const }),
+            metadata: isChat
+              ? {
+                  is_streaming: true,
+                  is_chat_streaming: true,
+                  is_stepper_bubble: true,
+                  section_scope: streamTarget.section,
+                  frame_tier: streamTarget.tier,
+                }
+              : {
+                  agent_name: "professor",
+                  is_streaming: true,
+                  is_stepper_bubble: true,
+                  section_scope: activeContextRef.current.section,
+                  frame_tier: "section",
+                },
+          },
+        ]);
+      });
+    },
+    onStageCue: (mode) => {
+      setAutoStageCue(mode);
+    },
+    onSettled: () => {
+      const post = deferredSettlementRef.current;
+      deferredSettlementRef.current = null;
+      if (post) post();
+      stepperModeRef.current = null;
+      setIsLessonStreaming(false);
+      setIsThinking(false);
+      setMessages((prev) =>
+        capUiMessages(
+          prev.map((m) =>
+            m.metadata?.is_streaming || m.metadata?.is_chat_streaming || m.metadata?.is_stepper_bubble
+              ? {
+                  ...m,
+                  metadata: {
+                    ...m.metadata,
+                    is_streaming: false,
+                    is_chat_streaming: false,
+                    is_stepper_bubble: false,
+                  },
+                }
+              : m
+          )
+        )
+      );
+    },
+  });
+
+  const stepperRef = useRef(stepper);
+  useEffect(() => {
+    stepperRef.current = stepper;
+  }, [stepper]);
+
+  const handleInputFocusChange = useCallback((focused: boolean, hasDraft: boolean) => {
+    if (focused || hasDraft) {
+      stepperRef.current.freeze("input");
+    } else {
+      stepperRef.current.unfreeze("input");
+    }
+  }, []);
+
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (!stepperRef.current.stepperState.isActive) return;
+      const el = document.activeElement;
+      const tag = el?.tagName || "";
+      if (
+        tag === "INPUT" ||
+        tag === "TEXTAREA" ||
+        tag === "SELECT" ||
+        el?.getAttribute("contenteditable") === "true"
+      ) {
+        return;
+      }
+      if (e.code === "Space") {
+        e.preventDefault();
+        if (stepperRef.current.stepperState.gateKind !== "none") {
+          stepperRef.current.advanceGate();
+        } else {
+          stepperRef.current.togglePlay();
+        }
+      } else if (e.key === "ArrowLeft") {
+        e.preventDefault();
+        stepperRef.current.stepPrev();
+      } else if (e.key === "ArrowRight") {
+        e.preventDefault();
+        if (stepperRef.current.stepperState.gateKind !== "none") {
+          stepperRef.current.advanceGate();
+        } else {
+          stepperRef.current.stepNext();
+        }
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, []);
 
   useEffect(() => {
     activeContextRef.current = { file: selectedDocument, section: selectedSection };
@@ -1311,8 +1573,30 @@ export const App: React.FC = () => {
             : undefined;
 
         if (kind === "status") {
-          if (content && extra.stack_event !== "popped") {
-            setStreamStatusText(content);
+          if (extra.narration_delta && typeof extra.target_id === "string" && content) {
+            if (stepperModeRef.current === "chat" && activeChatStreamTargetRef.current.tier === "section") {
+              stepperRef.current.enqueueBoardNarrationDelta(extra.target_id, content);
+            } else if (
+              activeChatStreamTargetRef.current.tier !== "course" &&
+              activeChatStreamTargetRef.current.tier !== "global"
+            ) {
+              syncBoardState(
+                appendLiveNarrationToBoard(boardStateRef.current, extra.target_id, content)
+              );
+            }
+          } else {
+            if (extra.stage_directive && typeof extra.stage_directive === "object") {
+              const stDir = extra.stage_directive as StageDirectivePayload;
+              if (stepperModeRef.current) {
+                stepperRef.current.enqueueStageDirective(stDir);
+              } else {
+                const mappedMode = stDir.mode === "board_end" ? "board" : stDir.mode;
+                if (mappedMode) setAutoStageCue(mappedMode);
+              }
+            }
+            if (content && extra.stack_event !== "popped") {
+              setStreamStatusText(content);
+            }
           }
           if (extra.stack_event === "popped") {
             setStreamStatusText("");
@@ -1349,84 +1633,96 @@ export const App: React.FC = () => {
         } else if (kind === "token_delta" && content) {
           setIsThinking(false);
           setStreamStatusText("");
-          if (
-            activeChatStreamTargetRef.current.tier !== "course" &&
-            activeChatStreamTargetRef.current.tier !== "global" &&
-            streamingBoardNarrationRef.current?.allowAppend
-          ) {
-            syncBoardState(
-              appendLiveNarrationToBoard(
-                boardStateRef.current,
-                streamingBoardNarrationRef.current.itemId,
-                content
-              )
-            );
-          }
-          const streamTarget = activeChatStreamTargetRef.current;
-          setMessages((prev) => {
-            const last = prev[prev.length - 1];
-            if (last && last.role === "tutor" && last.metadata?.is_chat_streaming) {
-              const updated = [...prev];
-              updated[updated.length - 1] = {
-                ...last,
-                content: last.content + content,
-              };
-              return updated;
-            }
-            return capUiMessages([
-              ...prev,
-              {
-                id: `chat_stream_${Date.now()}_${Math.random().toString(36).substring(2, 6)}`,
-                role: "tutor",
-                content,
-                timestamp: new Date().toLocaleTimeString(),
-                metadata: {
-                  is_streaming: true,
-                  is_chat_streaming: true,
-                  section_scope: streamTarget.section,
-                  frame_tier: streamTarget.tier,
-                },
-              },
-            ]);
-          });
-        } else if (kind === "board_action") {
-          const nextBoard = rawBoardState
-            ? rawBoardState
-            : applyBoardActionsClient(
-                boardStateRef.current,
-                rawBoardAct ? [rawBoardAct] : [],
-                activeContextRef.current.section || (langRef.current === "en" ? "Sheet 1" : "Tờ nháp 1")
+          if (stepperModeRef.current === "chat" && activeChatStreamTargetRef.current.tier === "section") {
+            stepperRef.current.enqueueProseDelta(content);
+          } else {
+            if (
+              activeChatStreamTargetRef.current.tier !== "course" &&
+              activeChatStreamTargetRef.current.tier !== "global" &&
+              streamingBoardNarrationRef.current?.allowAppend
+            ) {
+              syncBoardState(
+                appendLiveNarrationToBoard(
+                  boardStateRef.current,
+                  streamingBoardNarrationRef.current.itemId,
+                  content
+                )
               );
-          syncBoardState(nextBoard);
-          syncOmniTab("scratchpad");
-          trackLiveBoardAction(rawBoardAct);
-          if (
-            rawBoardAct &&
-            ["write_eq", "transform_eq", "fill_blank", "pin_excerpt", "pin_simulation", "trace_step"].includes(
-              rawBoardAct.op
-            )
-          ) {
-            if (rawBoardAct.narration) {
-              speakBoardText(rawBoardAct.narration, rawBoardAct.id);
             }
-            const refId =
-              rawBoardAct.op === "trace_step" ? rawBoardAct.table_id || "trace_1" : rawBoardAct.id;
-            if (refId) {
-              setMessages((prev) => {
-                const revIdx = [...prev]
-                  .reverse()
-                  .findIndex((m) => Boolean(m.metadata?.is_chat_streaming));
-                if (revIdx === -1) return prev;
-                const targetIdx = prev.length - 1 - revIdx;
-                const target = prev[targetIdx];
-                if (target.content.includes(`(board:${refId})`)) return prev;
+            const streamTarget = activeChatStreamTargetRef.current;
+            setMessages((prev) => {
+              const last = prev[prev.length - 1];
+              if (last && last.role === "tutor" && last.metadata?.is_chat_streaming) {
                 const updated = [...prev];
-                updated[targetIdx] = {
-                  ...target,
-                  content: `${target.content} [↗ #${refId}](board:${refId}) `,
+                updated[updated.length - 1] = {
+                  ...last,
+                  content: last.content + content,
                 };
                 return updated;
-              });
+              }
+              return capUiMessages([
+                ...prev,
+                {
+                  id: `chat_stream_${Date.now()}_${Math.random().toString(36).substring(2, 6)}`,
+                  role: "tutor",
+                  content,
+                  timestamp: new Date().toLocaleTimeString(),
+                  metadata: {
+                    is_streaming: true,
+                    is_chat_streaming: true,
+                    section_scope: streamTarget.section,
+                    frame_tier: streamTarget.tier,
+                  },
+                },
+              ]);
+            });
+          }
+        } else if (kind === "board_action") {
+          if (
+            stepperModeRef.current === "chat" &&
+            activeChatStreamTargetRef.current.tier === "section" &&
+            rawBoardAct
+          ) {
+            stepperRef.current.enqueueBoardAction(rawBoardAct, Boolean(extra.in_board_block));
+          } else {
+            const nextBoard = rawBoardState
+              ? rawBoardState
+              : applyBoardActionsClient(
+                  boardStateRef.current,
+                  rawBoardAct ? [rawBoardAct] : [],
+                  activeContextRef.current.section || (langRef.current === "en" ? "Sheet 1" : "Tờ nháp 1")
+                );
+            syncBoardState(nextBoard);
+            syncOmniTab("scratchpad");
+            trackLiveBoardAction(rawBoardAct);
+            if (
+              rawBoardAct &&
+              ["write_eq", "transform_eq", "plot_math", "vector_space", "diagram_flow", "matrix_op", "fill_blank", "pin_excerpt", "pin_simulation", "trace_step"].includes(
+                rawBoardAct.op
+              )
+            ) {
+              if (rawBoardAct.narration) {
+                speakBoardText(rawBoardAct.narration, rawBoardAct.id);
+              }
+              const refId =
+                rawBoardAct.op === "trace_step" ? rawBoardAct.table_id || "trace_1" : rawBoardAct.id;
+              if (refId && !extra.in_board_block) {
+                setMessages((prev) => {
+                  const revIdx = [...prev]
+                    .reverse()
+                    .findIndex((m) => Boolean(m.metadata?.is_chat_streaming));
+                  if (revIdx === -1) return prev;
+                  const targetIdx = prev.length - 1 - revIdx;
+                  const target = prev[targetIdx];
+                  if (target.content.includes(`(board:${refId})`)) return prev;
+                  const updated = [...prev];
+                  updated[targetIdx] = {
+                    ...target,
+                    content: `${target.content} [↗ #${refId}](board:${refId}) `,
+                  };
+                  return updated;
+                });
+              }
             }
           }
         } else if (kind === "visual_action") {
@@ -1439,156 +1735,172 @@ export const App: React.FC = () => {
           streamingBoardNarrationRef.current = null;
           setIsThinking(false);
           setStreamStatusText("");
-          if (extra.session && typeof extra.session === "object") {
-            setActiveSession(extra.session as ActiveLessonSession);
-          }
-          if (rawBoardState) {
-            syncBoardState(rawBoardState);
-            syncOmniTab("scratchpad");
-          }
-          const snap = captureSnapshot(boardStateRef.current, activeOmniTabRef.current);
-          const isPopDigest = extra.stack_event === "popped";
-          const verifiedList = Array.isArray(extra.verified_concepts)
-            ? (extra.verified_concepts as string[])
-            : undefined;
-          const boardActionsList = Array.isArray(extra.board_actions)
-            ? (extra.board_actions as BoardActionItem[])
-            : undefined;
-          const sourcesList = Array.isArray(extra.sources)
-            ? (extra.sources as string[])
-            : undefined;
-          const scopeTier =
-            extra.scope_tier === "section" ||
-            extra.scope_tier === "document" ||
-            extra.scope_tier === "library"
-              ? extra.scope_tier
+          const stepperWasChat = stepperModeRef.current === "chat";
+          const finalizeChatEvent = () => {
+            if (extra.session && typeof extra.session === "object") {
+              setActiveSession(extra.session as ActiveLessonSession);
+            }
+            if (rawBoardState && !stepperRef.current.stepperState.isActive) {
+              syncBoardState(rawBoardState);
+              syncOmniTab("scratchpad");
+            }
+            const snap = captureSnapshot(boardStateRef.current, activeOmniTabRef.current);
+            const isPopDigest = extra.stack_event === "popped";
+            const verifiedList = Array.isArray(extra.verified_concepts)
+              ? (extra.verified_concepts as string[])
               : undefined;
-          const scopeLabel =
-            typeof extra.scope_label === "string" && extra.scope_label
-              ? extra.scope_label
+            const boardActionsList = Array.isArray(extra.board_actions)
+              ? (extra.board_actions as BoardActionItem[])
               : undefined;
-          const matchedSections = Array.isArray(extra.matched_sections)
-            ? (extra.matched_sections as string[])
-            : undefined;
-          const sourceLabels =
-            extra.source_labels && typeof extra.source_labels === "object"
-              ? (extra.source_labels as Record<string, string>)
+            const sourcesList = Array.isArray(extra.sources)
+              ? (extra.sources as string[])
               : undefined;
-          const matchedCourses = Array.isArray(extra.matched_courses)
-            ? (extra.matched_courses as MatchedCourseRef[])
-            : undefined;
-          const resolvedCourseMetaId =
-            typeof extra.course_id === "string" && extra.course_id ? extra.course_id : undefined;
-          const navTarget =
-            extra.navigate_to && typeof extra.navigate_to === "object"
-              ? (extra.navigate_to as CourseNavigateTarget)
+            const scopeTier =
+              extra.scope_tier === "section" ||
+              extra.scope_tier === "document" ||
+              extra.scope_tier === "library"
+                ? extra.scope_tier
+                : undefined;
+            const scopeLabel =
+              typeof extra.scope_label === "string" && extra.scope_label
+                ? extra.scope_label
+                : undefined;
+            const matchedSections = Array.isArray(extra.matched_sections)
+              ? (extra.matched_sections as string[])
               : undefined;
-          const frameTier =
-            extra.frame_tier === "global" ||
-            extra.frame_tier === "course" ||
-            extra.frame_tier === "section" ||
-            extra.frame_tier === "side"
-              ? extra.frame_tier
-              : !selectedCourseIdRef.current && !activeContextRef.current.file
-                ? "global"
-                : scopeTier === "document" || scopeTier === "library"
-                  ? "course"
-                  : "section";
-          const delegatedFrom =
-            typeof extra.delegated_from_section === "string" && extra.delegated_from_section
-              ? extra.delegated_from_section
+            const sourceLabels =
+              extra.source_labels && typeof extra.source_labels === "object"
+                ? (extra.source_labels as Record<string, string>)
+                : undefined;
+            const matchedCourses = Array.isArray(extra.matched_courses)
+              ? (extra.matched_courses as MatchedCourseRef[])
               : undefined;
-          const resolvedSecScope =
-            frameTier === "course" || frameTier === "global"
-              ? ""
-              : activeChatStreamTargetRef.current.section || activeContextRef.current.section;
-          setMessages((prev) => {
-            const updated = [...prev];
-            if (frameTier === "course" || frameTier === "global") {
-              for (let k = updated.length - 1; k >= 0; k--) {
-                if (updated[k].role === "user") {
-                  updated[k] = {
-                    ...updated[k],
-                    metadata: {
-                      ...updated[k].metadata,
-                      section_scope: "",
-                      frame_tier: frameTier,
-                      ...(delegatedFrom ? { delegated_from_section: delegatedFrom } : {}),
-                    },
-                  };
-                  break;
+            const resolvedCourseMetaId =
+              typeof extra.course_id === "string" && extra.course_id ? extra.course_id : undefined;
+            const navTarget =
+              extra.navigate_to && typeof extra.navigate_to === "object"
+                ? (extra.navigate_to as CourseNavigateTarget)
+                : undefined;
+            const frameTier =
+              extra.frame_tier === "global" ||
+              extra.frame_tier === "course" ||
+              extra.frame_tier === "section" ||
+              extra.frame_tier === "side"
+                ? extra.frame_tier
+                : !selectedCourseIdRef.current && !activeContextRef.current.file
+                  ? "global"
+                  : scopeTier === "document" || scopeTier === "library"
+                    ? "course"
+                    : "section";
+            const delegatedFrom =
+              typeof extra.delegated_from_section === "string" && extra.delegated_from_section
+                ? extra.delegated_from_section
+                : undefined;
+            const resolvedSecScope =
+              frameTier === "course" || frameTier === "global"
+                ? ""
+                : activeChatStreamTargetRef.current.section || activeContextRef.current.section;
+            setMessages((prev) => {
+              const updated = [...prev];
+              if (frameTier === "course" || frameTier === "global") {
+                for (let k = updated.length - 1; k >= 0; k--) {
+                  if (updated[k].role === "user") {
+                    updated[k] = {
+                      ...updated[k],
+                      metadata: {
+                        ...updated[k].metadata,
+                        section_scope: "",
+                        frame_tier: frameTier,
+                        ...(delegatedFrom ? { delegated_from_section: delegatedFrom } : {}),
+                      },
+                    };
+                    break;
+                  }
                 }
               }
-            }
-            const revIdx = [...updated].reverse().findIndex((m) => Boolean(m.metadata?.is_chat_streaming));
-            if (revIdx !== -1) {
-              const targetIdx = updated.length - 1 - revIdx;
-              const target = updated[targetIdx];
-              updated[targetIdx] = {
-                ...target,
-                content: content || target.content,
-                metadata: {
-                  ...target.metadata,
-                  is_streaming: false,
-                  is_chat_streaming: false,
-                  sources: sourcesList,
-                  source_labels: sourceLabels,
-                  matched_courses: matchedCourses,
-                  course_id: resolvedCourseMetaId,
-                  navigate_to: navTarget || null,
-                  scope_tier: scopeTier,
-                  scope_label: scopeLabel,
-                  matched_sections: matchedSections,
-                  verified_concepts: verifiedList,
-                  frame_tier: frameTier,
-                  delegated_from_section: delegatedFrom,
-                  section_scope: resolvedSecScope,
-                  board_actions: boardActionsList?.length ? boardActionsList : target.metadata?.board_actions,
-                  is_return_digest: isPopDigest || undefined,
-                  return_digest: isPopDigest ? String(extra.return_digest || content || "") : undefined,
-                  board_snapshot: snap,
+              const revIdx = [...updated].reverse().findIndex((m) =>
+                Boolean(
+                  m.metadata?.is_chat_streaming || (stepperWasChat && m.metadata?.is_stepper_bubble)
+                )
+              );
+              if (revIdx !== -1) {
+                const targetIdx = updated.length - 1 - revIdx;
+                const target = updated[targetIdx];
+                updated[targetIdx] = {
+                  ...target,
+                  content: stepperWasChat ? target.content : content || target.content,
+                  metadata: {
+                    ...target.metadata,
+                    is_streaming: false,
+                    is_chat_streaming: false,
+                    is_stepper_bubble: false,
+                    sources: sourcesList,
+                    source_labels: sourceLabels,
+                    matched_courses: matchedCourses,
+                    course_id: resolvedCourseMetaId,
+                    navigate_to: navTarget || null,
+                    scope_tier: scopeTier,
+                    scope_label: scopeLabel,
+                    matched_sections: matchedSections,
+                    verified_concepts: verifiedList,
+                    frame_tier: frameTier,
+                    delegated_from_section: delegatedFrom,
+                    section_scope: resolvedSecScope,
+                    board_actions: boardActionsList?.length ? boardActionsList : target.metadata?.board_actions,
+                    is_return_digest: isPopDigest || undefined,
+                    return_digest: isPopDigest ? String(extra.return_digest || content || "") : undefined,
+                    board_snapshot: snap,
+                  },
+                };
+                return updated;
+              }
+              if (!content) return updated;
+              return capUiMessages([
+                ...updated,
+                {
+                  id: `chat_final_${Date.now()}`,
+                  role: "tutor",
+                  content,
+                  timestamp: new Date().toLocaleTimeString(),
+                  metadata: {
+                    sources: sourcesList,
+                    source_labels: sourceLabels,
+                    matched_courses: matchedCourses,
+                    course_id: resolvedCourseMetaId,
+                    navigate_to: navTarget || null,
+                    scope_tier: scopeTier,
+                    scope_label: scopeLabel,
+                    matched_sections: matchedSections,
+                    verified_concepts: verifiedList,
+                    frame_tier: frameTier,
+                    delegated_from_section: delegatedFrom,
+                    section_scope: resolvedSecScope,
+                    board_actions: boardActionsList?.length ? boardActionsList : undefined,
+                    is_return_digest: isPopDigest || undefined,
+                    return_digest: isPopDigest ? String(extra.return_digest || content || "") : undefined,
+                    board_snapshot: snap,
+                  },
                 },
-              };
-              return updated;
+              ]);
+            });
+            if (verifiedList?.length && (activeContextRef.current.file || selectedCourseIdRef.current)) {
+              void refreshDocumentWorkspace(activeContextRef.current.file);
             }
-            if (!content) return updated;
-            return capUiMessages([
-              ...updated,
-              {
-                id: `chat_final_${Date.now()}`,
-                role: "tutor",
-                content,
-                timestamp: new Date().toLocaleTimeString(),
-                metadata: {
-                  sources: sourcesList,
-                  source_labels: sourceLabels,
-                  matched_courses: matchedCourses,
-                  course_id: resolvedCourseMetaId,
-                  navigate_to: navTarget || null,
-                  scope_tier: scopeTier,
-                  scope_label: scopeLabel,
-                  matched_sections: matchedSections,
-                  verified_concepts: verifiedList,
-                  frame_tier: frameTier,
-                  delegated_from_section: delegatedFrom,
-                  section_scope: resolvedSecScope,
-                  board_actions: boardActionsList?.length ? boardActionsList : undefined,
-                  is_return_digest: isPopDigest || undefined,
-                  return_digest: isPopDigest ? String(extra.return_digest || content || "") : undefined,
-                  board_snapshot: snap,
-                },
-              },
-            ]);
-          });
-          if (verifiedList?.length && (activeContextRef.current.file || selectedCourseIdRef.current)) {
-            void refreshDocumentWorkspace(activeContextRef.current.file);
-          }
-          if (navTarget?.course_id) {
-            setTimeout(() => {
-              void handleSelectCourseRef.current(navTarget.course_id, navTarget.doc_id);
-            }, 220);
+            if (navTarget?.course_id) {
+              setTimeout(() => {
+                void handleSelectCourseRef.current(navTarget.course_id, navTarget.doc_id);
+              }, 220);
+            }
+          };
+          if (stepperWasChat) {
+            deferredSettlementRef.current = finalizeChatEvent;
+            stepperRef.current.markStreamComplete();
+          } else {
+            finalizeChatEvent();
           }
         } else if (kind === "error") {
+          deferredSettlementRef.current = null;
+          stepperModeRef.current = null;
           setIsThinking(false);
           setStreamStatusText("");
           setMessages((prev) =>
@@ -1636,6 +1948,35 @@ export const App: React.FC = () => {
           setTimeout(() => setActiveFeedback(null), 4000);
         }
 
+        if (
+          kind === "status" &&
+          payload.message &&
+          !extra.narration_delta &&
+          !extra.stage_directive &&
+          !extra.stack_event &&
+          !extra.priority_jump
+        ) {
+          setStreamStatusText(String(payload.message));
+        }
+
+        if (kind === "status" && extra.narration_delta && typeof extra.target_id === "string" && content) {
+          if (stepperModeRef.current === "lesson") {
+            stepperRef.current.enqueueBoardNarrationDelta(extra.target_id, content);
+          } else {
+            syncBoardState(appendLiveNarrationToBoard(boardStateRef.current, extra.target_id, content));
+          }
+        }
+
+        if (kind === "status" && extra.stage_directive && typeof extra.stage_directive === "object") {
+          const stDir = extra.stage_directive as StageDirectivePayload;
+          if (stepperModeRef.current === "lesson") {
+            stepperRef.current.enqueueStageDirective(stDir);
+          } else {
+            const mappedMode = stDir.mode === "board_end" ? "board" : stDir.mode;
+            if (mappedMode) setAutoStageCue(mappedMode);
+          }
+        }
+
         if (kind === "status" && extra.stack_event === "popped") {
           if (rawBoardState) {
             syncBoardState(rawBoardState);
@@ -1671,148 +2012,200 @@ export const App: React.FC = () => {
         if (kind === "token_delta" && content) {
           setIsLessonStreaming(true);
           setIsThinking(false);
-          if (streamingBoardNarrationRef.current?.allowAppend) {
-            syncBoardState(
-              appendLiveNarrationToBoard(
-                boardStateRef.current,
-                streamingBoardNarrationRef.current.itemId,
-                content
-              )
-            );
-          }
-          setMessages((prev) => {
-            const last = prev[prev.length - 1];
-            if (
-              last &&
-              last.role === "tutor" &&
-              last.metadata?.is_streaming &&
-              last.metadata?.agent_name === agentName
-            ) {
-              const updated = [...prev];
-              updated[updated.length - 1] = {
-                ...last,
-                content: last.content + content,
-              };
-              return updated;
+          if (stepperModeRef.current === "lesson") {
+            stepperRef.current.enqueueProseDelta(content);
+          } else {
+            if (streamingBoardNarrationRef.current?.allowAppend) {
+              syncBoardState(
+                appendLiveNarrationToBoard(
+                  boardStateRef.current,
+                  streamingBoardNarrationRef.current.itemId,
+                  content
+                )
+              );
             }
-            return [
-              ...prev,
-              {
-                id: `stream_${Date.now()}_${Math.random().toString(36).substring(2, 6)}`,
-                role: "tutor",
-                content,
-                timestamp: new Date().toLocaleTimeString(),
-                mode: "LEARNING",
-                metadata: {
-                  agent_name: agentName,
-                  is_streaming: true,
-                  section_scope: activeContextRef.current.section,
-                  frame_tier: "section",
+            setMessages((prev) => {
+              const last = prev[prev.length - 1];
+              if (
+                last &&
+                last.role === "tutor" &&
+                last.metadata?.is_streaming &&
+                last.metadata?.agent_name === agentName
+              ) {
+                const updated = [...prev];
+                updated[updated.length - 1] = {
+                  ...last,
+                  content: last.content + content,
+                };
+                return updated;
+              }
+              return [
+                ...prev,
+                {
+                  id: `stream_${Date.now()}_${Math.random().toString(36).substring(2, 6)}`,
+                  role: "tutor",
+                  content,
+                  timestamp: new Date().toLocaleTimeString(),
+                  mode: "LEARNING",
+                  metadata: {
+                    agent_name: agentName,
+                    is_streaming: true,
+                    section_scope: activeContextRef.current.section,
+                    frame_tier: "section",
+                  },
                 },
-              },
-            ];
-          });
+              ];
+            });
+          }
         }
 
         if (kind === "board_action") {
-          const nextBoard = rawBoardState
-            ? rawBoardState
-            : applyBoardActionsClient(
-                boardStateRef.current,
-                rawBoardAct ? [rawBoardAct] : rawBoardActions || [],
-                activeContextRef.current.section || (langRef.current === "en" ? "Sheet 1" : "Tờ nháp 1")
-              );
-          syncBoardState(nextBoard);
-          syncOmniTab("scratchpad");
-          const trackedAct = rawBoardAct || rawBoardActions?.[rawBoardActions.length - 1];
-          trackLiveBoardAction(trackedAct);
-          if (
-            trackedAct &&
-            ["write_eq", "transform_eq", "fill_blank", "pin_excerpt", "pin_simulation", "trace_step"].includes(
-              trackedAct.op
-            )
-          ) {
-            if (trackedAct.narration) {
-              speakBoardText(trackedAct.narration, trackedAct.id);
+          if (stepperModeRef.current === "lesson") {
+            const acts = rawBoardActions?.length ? rawBoardActions : rawBoardAct ? [rawBoardAct] : [];
+            for (const act of acts) {
+              stepperRef.current.enqueueBoardAction(act, Boolean(extra.in_board_block));
             }
-            const refId =
-              trackedAct.op === "trace_step" ? trackedAct.table_id || "trace_1" : trackedAct.id;
-            if (refId) {
-              setMessages((prev) => {
-                const revIdx = [...prev]
-                  .reverse()
-                  .findIndex((m) => Boolean(m.metadata?.is_streaming));
-                if (revIdx === -1) return prev;
-                const targetIdx = prev.length - 1 - revIdx;
-                const target = prev[targetIdx];
-                if (target.content.includes(`(board:${refId})`)) return prev;
-                const updated = [...prev];
-                updated[targetIdx] = {
-                  ...target,
-                  content: `${target.content} [↗ #${refId}](board:${refId}) `,
-                };
-                return updated;
+          } else {
+            const nextBoard = rawBoardState
+              ? rawBoardState
+              : applyBoardActionsClient(
+                  boardStateRef.current,
+                  rawBoardAct ? [rawBoardAct] : rawBoardActions || [],
+                  activeContextRef.current.section || (langRef.current === "en" ? "Sheet 1" : "Tờ nháp 1")
+                );
+            syncBoardState(nextBoard);
+            syncOmniTab("scratchpad");
+            const trackedAct = rawBoardAct || rawBoardActions?.[rawBoardActions.length - 1];
+            trackLiveBoardAction(trackedAct);
+            if (
+              trackedAct &&
+              ["write_eq", "transform_eq", "plot_math", "vector_space", "diagram_flow", "matrix_op", "fill_blank", "pin_excerpt", "pin_simulation", "trace_step"].includes(
+                trackedAct.op
+              )
+            ) {
+              if (trackedAct.narration) {
+                speakBoardText(trackedAct.narration, trackedAct.id);
+              }
+              const refId =
+                trackedAct.op === "trace_step" ? trackedAct.table_id || "trace_1" : trackedAct.id;
+              if (refId && !extra.in_board_block) {
+                setMessages((prev) => {
+                  const revIdx = [...prev]
+                    .reverse()
+                    .findIndex((m) => Boolean(m.metadata?.is_streaming));
+                  if (revIdx === -1) return prev;
+                  const targetIdx = prev.length - 1 - revIdx;
+                  const target = prev[targetIdx];
+                  if (target.content.includes(`(board:${refId})`)) return prev;
+                  const updated = [...prev];
+                  updated[targetIdx] = {
+                    ...target,
+                    content: `${target.content} [↗ #${refId}](board:${refId}) `,
+                  };
+                  return updated;
+                });
+              }
+            }
+            const pinnedAct = rawBoardAct || rawBoardActions?.[0];
+            if (pinnedAct && (pinnedAct.page_number != null || pinnedAct.section_ref)) {
+              setLatestTeacherLoc({
+                section: pinnedAct.section_ref || activeContextRef.current.section,
+                pageNumber: pinnedAct.page_number ?? undefined,
+                sourceFile: pinnedAct.source_file || undefined,
               });
             }
-          }
-          const pinnedAct = rawBoardAct || rawBoardActions?.[0];
-          if (pinnedAct && (pinnedAct.page_number != null || pinnedAct.section_ref)) {
-            setLatestTeacherLoc({
-              section: pinnedAct.section_ref || activeContextRef.current.section,
-              pageNumber: pinnedAct.page_number ?? undefined,
-              sourceFile: pinnedAct.source_file || undefined,
-            });
           }
         }
 
         if (kind === "chunk") {
           streamingBoardNarrationRef.current = null;
-          if (rawBoardState) {
-            syncBoardState(rawBoardState);
-          } else if (rawBoardActions?.length) {
-            syncBoardState(
-              applyBoardActionsClient(
-                boardStateRef.current,
-                rawBoardActions,
-                activeContextRef.current.section || (langRef.current === "en" ? "Sheet 1" : "Tờ nháp 1")
-              )
-            );
-          } else if (rawActions?.length) {
-            foldVisualActionsOntoBoard(rawActions);
-          }
-          if (rawSim) {
-            setSimulation(rawSim);
-            foldSimulationOntoBoard(rawSim);
-          }
-
-          const snap = captureSnapshot(boardStateRef.current, activeOmniTabRef.current);
           const alreadyStreamed = Boolean(extra.already_streamed);
-          if (alreadyStreamed) {
-            setMessages((prev) => {
-              const revIdx = [...prev]
-                .reverse()
-                .findIndex(
-                  (m) => m.metadata?.is_streaming && (!agentName || m.metadata?.agent_name === agentName)
-                );
-              if (revIdx !== -1) {
-                const targetIdx = prev.length - 1 - revIdx;
-                const updated = [...prev];
-                const target = updated[targetIdx];
-                updated[targetIdx] = {
-                  ...target,
-                  content: content || target.content,
-                  metadata: {
-                    ...target.metadata,
-                    is_streaming: false,
-                    visual_actions: rawActions?.length ? rawActions : target.metadata?.visual_actions,
-                    board_actions: rawBoardActions?.length ? rawBoardActions : target.metadata?.board_actions,
-                    board_snapshot: snap,
-                  },
-                };
-                return updated;
+          if (stepperModeRef.current === "lesson") {
+            if (!alreadyStreamed) {
+              for (const act of rawBoardActions || []) {
+                stepperRef.current.enqueueBoardAction(act);
               }
-              if (!content) return prev;
-              return [
+              if (content) {
+                stepperRef.current.enqueueProseDelta(content);
+              }
+            }
+            if (rawSim) {
+              setSimulation(rawSim);
+              stepperRef.current.enqueueBoardAction({
+                op: "pin_simulation",
+                id: `sim_card_${rawSim.simulation_id}`,
+                simulation_id: rawSim.simulation_id,
+                title: rawSim.title,
+                narration: rawSim.description || "",
+                simulation: rawSim,
+                preset_params: rawSim.teacher_preset || null,
+                source_kind: "ai",
+              });
+            }
+          } else {
+            if (rawBoardState) {
+              syncBoardState(rawBoardState);
+            } else if (rawBoardActions?.length) {
+              syncBoardState(
+                applyBoardActionsClient(
+                  boardStateRef.current,
+                  rawBoardActions,
+                  activeContextRef.current.section || (langRef.current === "en" ? "Sheet 1" : "Tờ nháp 1")
+                )
+              );
+            } else if (rawActions?.length) {
+              foldVisualActionsOntoBoard(rawActions);
+            }
+            if (rawSim) {
+              setSimulation(rawSim);
+              foldSimulationOntoBoard(rawSim);
+            }
+
+            const snap = captureSnapshot(boardStateRef.current, activeOmniTabRef.current);
+            if (alreadyStreamed) {
+              setMessages((prev) => {
+                const revIdx = [...prev]
+                  .reverse()
+                  .findIndex(
+                    (m) => m.metadata?.is_streaming && (!agentName || m.metadata?.agent_name === agentName)
+                  );
+                if (revIdx !== -1) {
+                  const targetIdx = prev.length - 1 - revIdx;
+                  const updated = [...prev];
+                  const target = updated[targetIdx];
+                  updated[targetIdx] = {
+                    ...target,
+                    content: content || target.content,
+                    metadata: {
+                      ...target.metadata,
+                      is_streaming: false,
+                      visual_actions: rawActions?.length ? rawActions : target.metadata?.visual_actions,
+                      board_actions: rawBoardActions?.length ? rawBoardActions : target.metadata?.board_actions,
+                      board_snapshot: snap,
+                    },
+                  };
+                  return updated;
+                }
+                if (!content) return prev;
+                return [
+                  ...prev,
+                  {
+                    id: `lesson_${Date.now()}_${Math.random().toString(36).substring(2, 6)}`,
+                    role: "tutor",
+                    content,
+                    timestamp: new Date().toLocaleTimeString(),
+                    mode: "LEARNING",
+                    metadata: {
+                      agent_name: agentName,
+                      visual_actions: rawActions?.length ? rawActions : undefined,
+                      board_actions: rawBoardActions?.length ? rawBoardActions : undefined,
+                      board_snapshot: snap,
+                    },
+                  },
+                ];
+              });
+            } else if (content) {
+              setMessages((prev) => [
                 ...prev,
                 {
                   id: `lesson_${Date.now()}_${Math.random().toString(36).substring(2, 6)}`,
@@ -1822,32 +2215,15 @@ export const App: React.FC = () => {
                   mode: "LEARNING",
                   metadata: {
                     agent_name: agentName,
+                    section_scope: activeContextRef.current.section,
+                    frame_tier: "section",
                     visual_actions: rawActions?.length ? rawActions : undefined,
                     board_actions: rawBoardActions?.length ? rawBoardActions : undefined,
                     board_snapshot: snap,
                   },
                 },
-              ];
-            });
-          } else if (content) {
-            setMessages((prev) => [
-              ...prev,
-              {
-                id: `lesson_${Date.now()}_${Math.random().toString(36).substring(2, 6)}`,
-                role: "tutor",
-                content,
-                timestamp: new Date().toLocaleTimeString(),
-                mode: "LEARNING",
-                metadata: {
-                  agent_name: agentName,
-                  section_scope: activeContextRef.current.section,
-                  frame_tier: "section",
-                  visual_actions: rawActions?.length ? rawActions : undefined,
-                  board_actions: rawBoardActions?.length ? rawBoardActions : undefined,
-                  board_snapshot: snap,
-                },
-              },
-            ]);
+              ]);
+            }
           }
         }
 
@@ -1864,93 +2240,135 @@ export const App: React.FC = () => {
         }
 
         if (kind === "socratic_checkpoint") {
+          lessonStreamNetworkActiveRef.current = false;
           streamingBoardNarrationRef.current = null;
+          setStreamStatusText("");
           const rawSession = (extra.session || {}) as Partial<ActiveLessonSession>;
-          if (rawSession.board_state) {
-            syncBoardState(rawSession.board_state);
-          }
-          setMessages((prev) =>
-            prev.map((m) =>
-              m.metadata?.is_streaming
-                ? { ...m, metadata: { ...m.metadata, is_streaming: false } }
-                : m
-            )
-          );
-          setActiveSession({
-            session_id: rawSession.session_id,
-            file: rawSession.file || activeContextRef.current.file,
-            section: rawSession.section || activeContextRef.current.section,
-            status: rawSession.status || "WAITING_SOCRATIC",
-            current_step_idx: rawSession.current_step_idx || 1,
-            total_steps: rawSession.total_steps || 2,
-            paused_agent: rawSession.paused_agent,
-            next_agent: rawSession.next_agent,
-            paused_concept: rawSession.paused_concept,
-            pending_question: content || rawSession.pending_question || "",
-            target_figure_id: rawSession.target_figure_id,
-            target_hotspot_label: rawSession.target_hotspot_label,
-            target_box: rawSession.target_box,
-            board_state: rawSession.board_state,
-            pending_blank: rawSession.pending_blank,
-            call_stack: rawSession.call_stack,
-            active_frame: rawSession.active_frame,
-          });
-          setSelectedSocraticBox(null);
-          syncOmniTab("scratchpad");
-          setIsLessonStreaming(false);
-          setIsThinking(false);
-          if (activeContextRef.current.file) {
-            void refreshDocumentWorkspace(activeContextRef.current.file);
+          const wasLessonStepper = stepperModeRef.current === "lesson";
+          const applyCheckpointState = () => {
+            if (rawSession.board_state && rawSession.status === "INTERRUPTED") {
+              syncBoardState(rawSession.board_state);
+            }
+            setMessages((prev) =>
+              prev.map((m) =>
+                m.metadata?.is_streaming
+                  ? { ...m, metadata: { ...m.metadata, is_streaming: false } }
+                  : m
+              )
+            );
+            setActiveSession({
+              session_id: rawSession.session_id,
+              file: rawSession.file || activeContextRef.current.file,
+              section: rawSession.section || activeContextRef.current.section,
+              status: rawSession.status || "WAITING_SOCRATIC",
+              current_step_idx: rawSession.current_step_idx || 1,
+              total_steps: rawSession.total_steps || 2,
+              paused_agent: rawSession.paused_agent,
+              next_agent: rawSession.next_agent,
+              paused_concept: rawSession.paused_concept,
+              pending_question: content || rawSession.pending_question || "",
+              target_figure_id: rawSession.target_figure_id,
+              target_hotspot_label: rawSession.target_hotspot_label,
+              target_box: rawSession.target_box,
+              board_state: rawSession.board_state,
+              pending_blank: rawSession.pending_blank,
+              call_stack: rawSession.call_stack,
+              active_frame: rawSession.active_frame,
+            });
+            setSelectedSocraticBox(null);
+            syncOmniTab("scratchpad");
+            if (rawSession.pending_blank) {
+              setAutoStageCue("board");
+              if (rawSession.pending_blank?.id) {
+                setActiveBoardItemId(rawSession.pending_blank.id);
+              }
+            } else if (rawSession.target_figure_id) {
+              setAutoStageCue("split");
+            } else if (content || rawSession.pending_question) {
+              setAutoStageCue("dialogue");
+            }
+            setIsLessonStreaming(false);
+            setIsThinking(false);
+            if (activeContextRef.current.file) {
+              void refreshDocumentWorkspace(activeContextRef.current.file);
+            }
+          };
+          if (rawSession.status === "INTERRUPTED") {
+            if (wasLessonStepper) stepperRef.current.showAllNow();
+            applyCheckpointState();
+          } else if (wasLessonStepper) {
+            deferredSettlementRef.current = applyCheckpointState;
+            stepperRef.current.markStreamComplete({
+              hasPendingCheckpoint: !rawSession.pending_blank,
+            });
+          } else {
+            if (rawSession.board_state) syncBoardState(rawSession.board_state);
+            applyCheckpointState();
           }
         }
 
         if (kind === "final") {
+          lessonStreamNetworkActiveRef.current = false;
           streamingBoardNarrationRef.current = null;
-          if (rawBoardState) {
-            syncBoardState(rawBoardState);
-          }
-          setActiveSession(null);
-          setSelectedSocraticBox(null);
-          setIsLessonStreaming(false);
-          setIsThinking(false);
-          const snap = captureSnapshot(boardStateRef.current, activeOmniTabRef.current);
-          const summaryCard = extra.summary_card as LessonSummaryCardData | undefined;
-          if (summaryCard?.sub_id && activeContextRef.current.file) {
-            const subKey = `${activeContextRef.current.file}::${summaryCard.section || activeContextRef.current.section}::${summaryCard.sub_id}`;
-            setCompletedSubKeys((prev) => (prev.includes(subKey) ? prev : [...prev, subKey]));
-          }
-          setMessages((prev) => [
-            ...prev.map((m) =>
-              m.metadata?.is_streaming
-                ? { ...m, metadata: { ...m.metadata, is_streaming: false } }
-                : m
-            ),
-            {
-              id: `summary_${Date.now()}`,
-              role: "tutor",
-              content:
-                langRef.current === "en"
-                  ? "🎉 Interactive lesson completed!"
-                  : "🎉 Đã hoàn thành bài giảng tương tác!",
-              timestamp: new Date().toLocaleTimeString(),
-              mode: "LEARNING",
-              metadata: {
-                agent_name: "professor",
-                is_summary_card: true,
-                summary_card: summaryCard,
-                full_notes: content,
-                board_snapshot: snap,
-                section_scope: summaryCard?.section || activeContextRef.current.section,
-                frame_tier: "section",
+          setStreamStatusText("");
+          const wasLessonStepper = stepperModeRef.current === "lesson";
+          const finalizeLessonState = () => {
+            if (rawBoardState && !wasLessonStepper) {
+              syncBoardState(rawBoardState);
+            }
+            setActiveSession(null);
+            setSelectedSocraticBox(null);
+            setIsLessonStreaming(false);
+            setIsThinking(false);
+            const snap = captureSnapshot(boardStateRef.current, activeOmniTabRef.current);
+            const summaryCard = extra.summary_card as LessonSummaryCardData | undefined;
+            if (summaryCard?.sub_id && activeContextRef.current.file) {
+              const subKey = `${activeContextRef.current.file}::${summaryCard.section || activeContextRef.current.section}::${summaryCard.sub_id}`;
+              setCompletedSubKeys((prev) => (prev.includes(subKey) ? prev : [...prev, subKey]));
+            }
+            setMessages((prev) => [
+              ...prev.map((m) =>
+                m.metadata?.is_streaming
+                  ? { ...m, metadata: { ...m.metadata, is_streaming: false } }
+                  : m
+              ),
+              {
+                id: `summary_${Date.now()}`,
+                role: "tutor",
+                content:
+                  langRef.current === "en"
+                    ? "🎉 Interactive lesson completed!"
+                    : "🎉 Đã hoàn thành bài giảng tương tác!",
+                timestamp: new Date().toLocaleTimeString(),
+                mode: "LEARNING",
+                metadata: {
+                  agent_name: "professor",
+                  is_summary_card: true,
+                  summary_card: summaryCard,
+                  full_notes: content,
+                  board_snapshot: snap,
+                  section_scope: summaryCard?.section || activeContextRef.current.section,
+                  frame_tier: "section",
+                },
               },
-            },
-          ]);
-          if (activeContextRef.current.file) {
-            void refreshDocumentWorkspace(activeContextRef.current.file);
+            ]);
+            if (activeContextRef.current.file) {
+              void refreshDocumentWorkspace(activeContextRef.current.file);
+            }
+          };
+          if (wasLessonStepper) {
+            deferredSettlementRef.current = finalizeLessonState;
+            stepperRef.current.markStreamComplete();
+          } else {
+            finalizeLessonState();
           }
         }
 
         if (kind === "error") {
+          lessonStreamNetworkActiveRef.current = false;
+          deferredSettlementRef.current = null;
+          stepperModeRef.current = null;
+          setStreamStatusText("");
           setMessages((prev) => [
             ...prev.map((m) =>
               m.metadata?.is_streaming
@@ -2130,6 +2548,14 @@ export const App: React.FC = () => {
         ? "section"
         : "course";
 
+    deferredSettlementRef.current = null;
+    const playheadCommit: PlayheadCommitPayload | undefined =
+      !isCourseTrunkView && effectiveMode !== "LEARNING"
+        ? stepper.commitPlayheadForBargeIn(
+            Boolean(activeSession && activeSession.active_frame?.frame_type !== "side")
+          )
+        : undefined;
+
     setMessages((prev) => {
       activeChatStreamTargetRef.current = { section: targetSecForQa, tier: streamTier };
       return capUiMessages([
@@ -2141,6 +2567,16 @@ export const App: React.FC = () => {
     setStreamStatusText("");
 
     if (wsClientRef.current?.isConnected && effectiveMode !== "LEARNING") {
+      if (streamTier === "section") {
+        stepperModeRef.current = "chat";
+        setAutoStageCue("dialogue");
+        stepper.startTurn(
+          boardStateRef.current,
+          targetSecForQa || (langRef.current === "en" ? "Sheet 1" : "Tờ nháp 1")
+        );
+      } else {
+        stepperModeRef.current = null;
+      }
       wsClientRef.current.sendChatStream({
         query,
         user_id: uid,
@@ -2159,6 +2595,7 @@ export const App: React.FC = () => {
           : (boardStateRef.current as unknown as Record<string, unknown>),
         focused_element_id: resolvedFocusedId,
         language: langRef.current,
+        playhead_commit: playheadCommit,
       });
       return;
     }
@@ -2182,6 +2619,7 @@ export const App: React.FC = () => {
           : (boardStateRef.current as unknown as Record<string, unknown>),
         focused_element_id: resolvedFocusedId,
         language: langRef.current,
+        playhead_commit: playheadCommit,
       });
 
       if (res.metadata?.session && typeof res.metadata.session === "object") {
@@ -2361,9 +2799,17 @@ export const App: React.FC = () => {
     });
     setActiveBoardItemId("");
     streamingBoardNarrationRef.current = null;
+    deferredSettlementRef.current = null;
+    lessonStreamNetworkActiveRef.current = true;
+    stepperModeRef.current = "lesson";
+    setAutoStageCue(null);
+    const startingBoard = preserveBoard
+      ? boardStateRef.current
+      : createInitialBoardState(targetSec || (langRef.current === "en" ? "Sheet 1" : "Tờ nháp 1"));
     if (!preserveBoard) {
-      syncBoardState(createInitialBoardState(targetSec || (langRef.current === "en" ? "Sheet 1" : "Tờ nháp 1")));
+      syncBoardState(startingBoard);
     }
+    stepper.startTurn(startingBoard, targetSec || (langRef.current === "en" ? "Sheet 1" : "Tờ nháp 1"));
     syncOmniTab("scratchpad");
 
     if (prerequisiteMode === "auto") {
@@ -2420,7 +2866,10 @@ export const App: React.FC = () => {
   };
 
   const handleInterruptLesson = () => {
-    wsClientRef.current?.sendInterruptLesson(activeUserRef.current);
+    stepper.freeze("manual");
+    if (lessonStreamNetworkActiveRef.current) {
+      wsClientRef.current?.sendInterruptLesson(activeUserRef.current);
+    }
   };
 
   const handlePopStackFrame = () => {
@@ -2438,6 +2887,15 @@ export const App: React.FC = () => {
     boardAnswer: string = ""
   ) => {
     if (!selectedDocument || !selectedSection) return;
+    const playheadCommit = stepper.commitPlayheadForBargeIn(true);
+    deferredSettlementRef.current = null;
+    lessonStreamNetworkActiveRef.current = true;
+    stepperModeRef.current = "lesson";
+    setAutoStageCue("dialogue");
+    stepper.startTurn(
+      boardStateRef.current,
+      selectedSection || (langRef.current === "en" ? "Sheet 1" : "Tờ nháp 1")
+    );
     setIsThinking(true);
     setIsLessonStreaming(true);
     setTimeTravelSnapshot(null);
@@ -2470,6 +2928,7 @@ export const App: React.FC = () => {
       selectedBox: selectedSocraticBox,
       boardAnswer: boardAnswer.trim(),
       language: langRef.current,
+      playhead_commit: playheadCommit,
     });
     setSelectedSocraticBox(null);
   };
@@ -2477,8 +2936,16 @@ export const App: React.FC = () => {
   const handleFocusBoardItem = useCallback(
     (itemId: string, sheetId?: string) => {
       if (!itemId) return;
+      const itemExists = (boardStateRef.current.sheets || []).some((sh) =>
+        sh.items.some((it) => it.id === itemId)
+      );
+      if (!itemExists && stepperRef.current.stepperState.hasUnrevealedSteps) {
+        stepperRef.current.showAllNow();
+      }
       setTimeTravelSnapshot(null);
       syncOmniTab("scratchpad");
+      setStageLock((prev) => (prev === "dialogue" ? "auto" : prev));
+      setAutoStageCue("board");
       if (sheetId) {
         const cur = boardStateRef.current;
         if (cur.sheets.some((s) => s.sheet_id === sheetId) && cur.active_sheet_id !== sheetId) {
@@ -3290,8 +3757,110 @@ export const App: React.FC = () => {
     }
   };
 
+  const activeSheetForStage =
+    boardState.sheets.find((s) => s.sheet_id === boardState.active_sheet_id) ||
+    boardState.sheets[0];
+  const isSectionStageEligible =
+    !isTutorCollapsed &&
+    !isReaderOpen &&
+    Boolean(selectedCourseId || selectedDocument) &&
+    courseViewMode !== "course" &&
+    Boolean(selectedSection) &&
+    activeOmniTab === "scratchpad";
+  const hasInteractiveBoardTask = Boolean(
+    activeSheetForStage &&
+      (activeSheetForStage.sheet_kind === "student" ||
+        activeSheetForStage.sheet_id.startsWith("stu_sheet_") ||
+        activeSheetForStage.items.some(
+          (it) =>
+            (it.op === "fill_blank" && !it.filled_correct) ||
+            (it.op === "plot_math" && Boolean(it.slider))
+        ))
+  );
+  const effectiveStageMode: StageMode = (() => {
+    if (!isSectionStageEligible) return "split";
+    if (stageLock !== "auto") return stageLock;
+    if (hasInteractiveBoardTask) return "board";
+    if (autoStageCue === "dialogue") return "dialogue";
+    if (autoStageCue === "split") return "split";
+    if (autoStageCue === "board") return "board";
+    if ((activeSheetForStage?.items?.length || 0) > 0) return "board";
+    return "split";
+  })();
+
+  const leftPaneWidthClass = isTutorCollapsed
+    ? "hidden"
+    : isReaderOpen
+      ? "w-full lg:w-[24%]"
+      : effectiveStageMode === "dialogue"
+        ? "w-full lg:w-[60%]"
+        : effectiveStageMode === "board"
+          ? "w-full lg:w-[28%]"
+          : "w-full lg:w-[38%]";
+
+  const rightPaneWidthClass = isTutorCollapsed
+    ? "w-full lg:flex-1"
+    : isReaderOpen
+      ? "w-full lg:w-[76%]"
+      : effectiveStageMode === "dialogue"
+        ? "w-full lg:w-[40%]"
+        : effectiveStageMode === "board"
+          ? "w-full lg:w-[72%]"
+          : "w-full lg:w-[62%]";
+
+  const anchoredBoardItem = useMemo<BoardActionItem | null>(() => {
+    if (!composerAnchor.itemId || composerAnchor.scope !== composerScopeKey) return null;
+    for (const sh of boardState.sheets || []) {
+      const found = sh.items.find((it) => it.id === composerAnchor.itemId);
+      if (found) return found;
+    }
+    return null;
+  }, [boardState.sheets, composerAnchor.itemId, composerAnchor.scope, composerScopeKey]);
+
+  const currentSecDetail = useMemo(
+    () => sections.find((s) => s.section === selectedSection) || null,
+    [sections, selectedSection]
+  );
+  const currentSecSubsections = currentSecDetail?.subsections || [];
+  const teachLabel =
+    depthMode === "express"
+      ? tx("Giảng Cấp tốc", "Express Lesson")
+      : currentSecSubsections.length > 0 && currentSecSubsections[activeSubsectionIdx]?.title
+        ? `${tx("Giảng Chặng", "Teach Beat")} ${activeSubsectionIdx + 1}/${currentSecSubsections.length}`
+        : tx("Giảng Chuyên sâu", "Teach Deep Dive");
+
+  const headerOutlineProps = {
+    tableOfContents: documentDetails?.table_of_contents || {},
+    sections,
+    selectedSection,
+    activeSubsectionIdx,
+    completedSubKeys,
+    fileName: documentDetails?.file_name || selectedDocument,
+    displayTitle: activeCourse?.title || undefined,
+    ingestionStatus,
+    progress: documentDetails?.progress,
+    onSelectSection: handleSelectSection,
+    onSelectSubsection: handleSelectSubsection,
+    onStartSubsectionLesson: (sec: string, subIdx: number) => {
+      handleStartSubsectionLesson(subIdx, false, sec);
+    },
+    onPrioritizeSection: handlePrioritizeSection,
+  };
+
+  const isCollapsedCheckpointMode = Boolean(
+    isTutorCollapsed &&
+      courseViewMode !== "course" &&
+      selectedSection &&
+      activeSession &&
+      (!activeSession.section || activeSession.section === selectedSection) &&
+      (!activeSession.pending_blank || Boolean(activeSession.target_figure_id))
+  );
+  const canSubmitCollapsedComposer = isCollapsedCheckpointMode
+    ? (Boolean(collapsedDraft.trim()) || Boolean(selectedSocraticBox)) && !isThinking
+    : Boolean(collapsedDraft.trim()) && !isThinking;
+
   return (
-    <div className="min-h-[100dvh] lg:h-[100dvh] bg-[#FAFBFD] text-[#0B0D12] flex flex-col font-sans">
+    <div className="min-h-[100dvh] lg:h-[100dvh] bg-[var(--bg-canvas)] text-[var(--ink-primary)] flex flex-col font-sans">
       <AppHeader
         health={health}
         documents={documents}
@@ -3312,20 +3881,35 @@ export const App: React.FC = () => {
           void handleSelectCourse(cid, prefDoc);
         }}
         onOpenUploadModal={handleOpenUploadModal}
+        studioTheme={studioTheme}
+        onThemeChange={setStudioTheme}
+        activeCourse={activeCourse}
+        onSelectUnifiedSyllabus={handleSelectUnifiedSyllabus}
+        onSelectCourseDoc={handleSelectCourseDoc}
+        onRemoveCourseDoc={handleRemoveCourseDoc}
+        outlineProps={headerOutlineProps}
+        activeOmniTab={activeOmniTab}
+        onOmniTabChange={syncOmniTab}
+        dueFsrsCount={dueFsrsCards.length}
+        isTimeTravel={Boolean(timeTravelSnapshot)}
+        onExitTimeTravel={() => setTimeTravelSnapshot(null)}
+        isReaderOpen={isReaderOpen}
+        onToggleReader={handleToggleReader}
+        depthMode={depthMode}
+        onDepthModeChange={setDepthMode}
+        onStartLesson={() => handleStreamLesson(undefined, "auto")}
+        teachLabel={teachLabel}
+        onSpawnSimulation={() => {
+          void handleSpawnBoardSimulation();
+        }}
+        isLoadingSimulation={isLoadingSimulation}
+        sectionAgenda={activeSession?.section_agenda || []}
       />
 
-      <div aria-hidden="true" className="h-px w-full bg-[#E2E7F0] shrink-0" />
-
-      <main className="flex-1 min-h-0 w-full flex flex-col lg:flex-row bg-white lg:h-[calc(100dvh-57px)]">
-        {/* LEFT PANE: Adaptive Socratic Voice Stream (38% default / 24% when reading / 54px collapsed) */}
+      <main className="relative flex-1 min-h-0 w-full flex flex-col lg:flex-row bg-[var(--surface-primary)] lg:h-[calc(100dvh-48px)]">
+        {/* LEFT PANE: Adaptive Socratic Voice Stream */}
         <div
-          className={`h-full min-h-0 transition-all duration-200 ${
-            isTutorCollapsed
-              ? "w-full lg:w-[54px] shrink-0"
-              : isReaderOpen
-                ? "w-full lg:w-[24%]"
-                : "w-full lg:w-[38%]"
-          }`}
+          className={`h-full min-h-0 transition-[width] duration-300 ease-out ${leftPaneWidthClass}`}
         >
           <TutorCompanion
             messages={messages}
@@ -3337,9 +3921,17 @@ export const App: React.FC = () => {
             isLessonStreaming={isLessonStreaming}
             isCollapsed={isTutorCollapsed}
             isTtsEnabled={isTtsEnabled}
-            onToggleTts={() => setIsTtsEnabled((v) => !v)}
+            onToggleTts={() => {
+              const next = !isTtsEnabled;
+              setIsTtsEnabled(next);
+              stepper.setAutoPlay(next);
+            }}
             onToggleCollapse={() => setIsTutorCollapsed((v) => !v)}
             onSendMessage={handleSendMessage}
+            stepperState={stepper.stepperState}
+            onAdvanceGate={stepper.advanceGate}
+            anchoredBoardItem={anchoredBoardItem}
+            onClearBoardAnchor={() => setComposerAnchoredItemId("")}
             onStreamLesson={() => handleStreamLesson(undefined, "auto")}
             onInterruptLesson={handleInterruptLesson}
             onPopStackFrame={handlePopStackFrame}
@@ -3407,20 +3999,56 @@ export const App: React.FC = () => {
               void handleSpawnBoardSimulation();
             }}
             onClearSectionChat={handleClearSectionChat}
+            onInputFocusChange={handleInputFocusChange}
           />
         </div>
 
-        <div aria-hidden="true" className="hidden lg:block w-px shrink-0 bg-[#E2E7F0]" />
+        {/* Hover-Revealed Center Seam Handle (Auto | Theory | Split | Board + Collapse Tutor) */}
+        {!isTutorCollapsed && (
+          <div className="hidden lg:flex relative w-px shrink-0 bg-[var(--border-hairline)] hover:bg-[var(--accent-ring)] items-center justify-center z-30 group/seam transition-colors">
+            <div aria-hidden="true" className="absolute inset-y-0 -left-2.5 -right-2.5" />
+            <div className="opacity-0 group-hover/seam:opacity-100 focus-within:opacity-100 pointer-events-none group-hover/seam:pointer-events-auto focus-within:pointer-events-auto transition-opacity duration-150 flex flex-col items-center gap-1 py-1.5 px-1 rounded-full bg-[var(--surface-elevated)] border border-[var(--border-hairline)] shadow-popover z-30">
+              {isSectionStageEligible &&
+                (
+                  [
+                    { id: "auto", label: "Auto" },
+                    { id: "dialogue", label: tx("Lý", "The") },
+                    { id: "split", label: "50" },
+                    { id: "board", label: tx("Bảng", "Brd") },
+                  ] as const
+                ).map((m) => (
+                  <button
+                    key={m.id}
+                    type="button"
+                    onClick={() => setStageLock(m.id)}
+                    title={tx(`Chuyển bố cục: ${m.label}`, `Stage layout: ${m.id}`)}
+                    className={`w-7 py-1 rounded-full text-[10px] font-semibold transition-colors ${
+                      stageLock === m.id
+                        ? "bg-[var(--ink-primary)] text-[var(--surface-primary)]"
+                        : "text-[var(--ink-secondary)] hover:text-[var(--accent-ink)] hover:bg-[var(--surface-subtle)]"
+                    }`}
+                  >
+                    {m.label}
+                  </button>
+                ))}
+              {isSectionStageEligible && (
+                <div aria-hidden="true" className="h-px w-4 bg-[var(--border-hairline)] my-0.5" />
+              )}
+              <button
+                type="button"
+                onClick={() => setIsTutorCollapsed(true)}
+                title={tx("Thu gọn cột Gia sư", "Collapse Tutor Panel")}
+                className="p-1.5 rounded-full text-[var(--ink-secondary)] hover:text-[var(--accent-ink)] hover:bg-[var(--surface-subtle)] transition-colors"
+              >
+                <PanelLeftClose className="w-3.5 h-3.5" strokeWidth={1.75} />
+              </button>
+            </div>
+          </div>
+        )}
 
-        {/* RIGHT WORKSPACE: Omni-Board (+ Optional Side-by-Side Student Reference Reader) */}
+        {/* RIGHT WORKSPACE: Elastic Monograph Omni-Board (+ Optional Side-by-Side Reader) */}
         <div
-          className={`h-full min-h-0 flex flex-col lg:flex-row min-w-0 transition-all duration-200 ${
-            isTutorCollapsed
-              ? "w-full lg:flex-1"
-              : isReaderOpen
-                ? "w-full lg:w-[76%]"
-                : "w-full lg:w-[62%]"
-          }`}
+          className={`h-full min-h-0 flex flex-col lg:flex-row min-w-0 transition-[width] duration-300 ease-out ${rightPaneWidthClass}`}
         >
           <div className={isReaderOpen ? "w-full lg:w-[54%] h-full min-h-0 min-w-0" : "w-full h-full min-h-0 min-w-0"}>
             <MainCanvas
@@ -3442,6 +4070,11 @@ export const App: React.FC = () => {
               boardState={boardState}
               activeBoardItemId={activeBoardItemId}
               onSelectBoardItem={setActiveBoardItemId}
+              onFocusStepInComposer={(it) => {
+                setActiveBoardItemId(it.id);
+                setComposerAnchoredItemId(it.id);
+              }}
+              studioTheme={studioTheme}
               isLessonStreaming={isLessonStreaming}
               timeTravelSnapshot={timeTravelSnapshot}
               onExitTimeTravel={() => setTimeTravelSnapshot(null)}
@@ -3525,6 +4158,29 @@ export const App: React.FC = () => {
                   syncOmniTab("quiz");
                 });
               }}
+              stageLock={stageLock}
+              onStageLockChange={setStageLock}
+              sectionAgenda={activeSession?.section_agenda || []}
+              stepperState={stepper.stepperState}
+              onAdvanceGate={stepper.advanceGate}
+              onToggleAutoPlay={stepper.toggleAutoPlay}
+              onToggleStepperPlay={stepper.togglePlay}
+              onStepPrev={stepper.stepPrev}
+              onStepNext={stepper.stepNext}
+              onSetStepperSpeed={stepper.setSpeed}
+              onShowAllSteps={stepper.showAllNow}
+              onBoardHoverFreeze={(hovering) =>
+                hovering ? stepper.freeze("hover") : stepper.unfreeze("hover")
+              }
+              onQuickAskOnBoard={(q, focusedId) => {
+                const targetId = focusedId || activeBoardItemId;
+                void handleSendMessage(
+                  q,
+                  "LOCAL_QA",
+                  targetId ? { focusedElementId: targetId } : undefined
+                );
+              }}
+              onQuickInputFocusChange={handleInputFocusChange}
             />
           </div>
 
@@ -3570,6 +4226,92 @@ export const App: React.FC = () => {
           )}
         </div>
       </main>
+
+      {/* Centered Floating Omni-Composer & Expand Pill when Tutor column is collapsed */}
+      {isTutorCollapsed && (
+        <form
+          onSubmit={(e) => {
+            e.preventDefault();
+            if (!canSubmitCollapsedComposer) return;
+            if (isCollapsedCheckpointMode) {
+              handleResumeLesson("answer", collapsedDraft.trim());
+            } else if (anchoredBoardItem) {
+              void handleSendMessage(collapsedDraft.trim(), "LOCAL_QA", {
+                focusedElementId: anchoredBoardItem.id,
+              });
+              setComposerAnchoredItemId("");
+            } else {
+              void handleSendMessage(collapsedDraft.trim(), "AUTO_QA");
+            }
+            setCollapsedDraft("");
+            handleInputFocusChange(false, false);
+          }}
+          className="fixed bottom-4 left-1/2 -translate-x-1/2 z-40 w-[min(640px,calc(100vw-2rem))] rounded-2xl backdrop-blur-md bg-[var(--surface-elevated)]/95 border border-[var(--border-strong)] shadow-popover px-2.5 py-2 flex items-center gap-2"
+        >
+          <button
+            type="button"
+            onClick={() => setIsTutorCollapsed(false)}
+            title={tx("Mở lại cột Gia sư", "Expand Tutor Panel")}
+            className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl bg-[var(--surface-subtle)] hover:bg-[var(--accent-soft)] text-xs font-semibold text-[var(--ink-primary)] hover:text-[var(--accent-ink)] shrink-0 transition-colors"
+          >
+            <PanelLeftOpen className="w-3.5 h-3.5" strokeWidth={1.75} />
+            <span>{tx("Gia sư", "Tutor")}</span>
+          </button>
+
+          {isCollapsedCheckpointMode && activeSession ? (
+            <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-[var(--accent-soft)] text-[var(--accent-ink)] text-[11px] font-mono font-semibold shrink-0 tabular-nums">
+              {selectedSocraticBox && <CheckCircle2 className="w-3 h-3 text-emerald-600" strokeWidth={2} />}
+              <span>Ckpt {activeSession.current_step_idx}/{activeSession.total_steps}</span>
+            </span>
+          ) : anchoredBoardItem ? (
+            <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-[var(--accent-soft)] text-[var(--accent-ink)] text-[11px] font-mono font-semibold shrink-0 tabular-nums">
+              <Target className="w-3 h-3" strokeWidth={1.75} />
+              <span>
+                {anchoredBoardItem.step_no
+                  ? `↗ ${tx("Bước", "Step")} #${anchoredBoardItem.step_no}`
+                  : `↗ #${anchoredBoardItem.id}`}
+              </span>
+              <button
+                type="button"
+                aria-label={tx("Bỏ neo bước này", "Clear step anchor")}
+                onClick={() => setComposerAnchoredItemId("")}
+                className="p-0.5 rounded-full hover:bg-[var(--accent-ink)] hover:text-white"
+              >
+                <X className="w-2.5 h-2.5" strokeWidth={2} />
+              </button>
+            </span>
+          ) : null}
+
+          <input
+            id="tutor-chat-input"
+            name="tutor_query"
+            aria-label={tx("Nhập câu hỏi cho Gia sư", "Ask the Tutor")}
+            type="text"
+            value={collapsedDraft}
+            onFocus={() => handleInputFocusChange(true, Boolean(collapsedDraft.trim()))}
+            onBlur={() => handleInputFocusChange(false, Boolean(collapsedDraft.trim()))}
+            onChange={(e) => {
+              setCollapsedDraft(e.target.value);
+              handleInputFocusChange(true, Boolean(e.target.value.trim()));
+            }}
+            placeholder={
+              isCollapsedCheckpointMode
+                ? tx("Trả lời checkpoint hoặc hỏi tiếp...", "Answer checkpoint or ask a follow-up...")
+                : tx("Hỏi Gia sư ngay trên bảng rộng...", "Ask the Tutor while studying full-board...")
+            }
+            className="flex-1 min-w-0 bg-transparent px-2 py-1 text-xs text-[var(--ink-primary)] placeholder-[var(--ink-muted)] focus:outline-none"
+          />
+
+          <button
+            type="submit"
+            disabled={!canSubmitCollapsedComposer}
+            aria-label={tx("Gửi tin nhắn", "Send message")}
+            className="p-2 rounded-xl bg-[var(--accent-ink)] text-white disabled:opacity-30 disabled:cursor-not-allowed shrink-0 transition-opacity hover:opacity-90"
+          >
+            <Send className="w-3.5 h-3.5" strokeWidth={1.75} />
+          </button>
+        </form>
+      )}
 
       {uploadModalState.isOpen && (
         <CourseUploadModal

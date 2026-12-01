@@ -5,7 +5,9 @@ import type {
   VisualActionPayload,
   VisualFigure,
 } from "../types";
-import type { AppLanguage } from "../i18n";
+import { getStoredAppLanguage, type AppLanguage } from "../i18n";
+
+const isEnLang = () => getStoredAppLanguage() === "en";
 
 export function visualActionToBoardActionClient(
   vis: VisualActionPayload | null | undefined,
@@ -27,7 +29,7 @@ export function visualActionToBoardActionClient(
     op: "pin_figure",
     id: `pin_${figId || "stage"}`,
     figure_id: figId,
-    title: matchedFig?.title || vis.label || figId || "Hình minh họa",
+    title: matchedFig?.title || vis.label || figId || (isEnLang() ? "Figure" : "Hình minh họa"),
     caption: matchedFig?.caption || "",
     image_url: matchedFig?.image_url || "",
     page_number: matchedFig?.page_number ?? null,
@@ -39,16 +41,21 @@ export function visualActionToBoardActionClient(
   };
 }
 
-export function createInitialBoardState(defaultTitle: string = "Tờ nháp 1"): BoardStateData {
+export function createInitialBoardState(defaultTitle?: string): BoardStateData {
+  const title = defaultTitle || (isEnLang() ? "Sheet 1" : "Tờ nháp 1");
   return {
     active_sheet_id: "sheet_1",
-    sheets: [{ sheet_id: "sheet_1", title: defaultTitle, sheet_kind: "teacher", items: [] }],
+    sheets: [{ sheet_id: "sheet_1", title, sheet_kind: "teacher", items: [] }],
   };
 }
 
 const STEP_BOARD_OPS = new Set([
   "write_eq",
   "transform_eq",
+  "plot_math",
+  "vector_space",
+  "diagram_flow",
+  "matrix_op",
   "pin_excerpt",
   "pin_figure",
   "pin_simulation",
@@ -129,12 +136,13 @@ export function removeBoardItemClient(
 export function applyBoardActionsClient(
   prevState: BoardStateData | null,
   actions: BoardActionItem[],
-  defaultTitle: string = "Tờ nháp 1"
+  defaultTitle?: string
 ): BoardStateData {
+  const fallbackTitle = defaultTitle || (isEnLang() ? "Sheet 1" : "Tờ nháp 1");
   const base =
     prevState && prevState.sheets.length > 0
       ? structuredClone(prevState)
-      : createInitialBoardState(defaultTitle);
+      : createInitialBoardState(fallbackTitle);
 
   const sheets = base.sheets;
 
@@ -153,7 +161,10 @@ export function applyBoardActionsClient(
       if (!existing) {
         sheets.push({
           sheet_id: sid,
-          title: act.title || act.label || `Tờ nháp ${sheets.length + 1}`,
+          title:
+            act.title ||
+            act.label ||
+            (isEnLang() ? `Sheet ${sheets.length + 1}` : `Tờ nháp ${sheets.length + 1}`),
           sheet_kind: kind,
           items: [],
         });
@@ -170,7 +181,9 @@ export function applyBoardActionsClient(
       if (!sheets.some((s) => s.sheet_id === targetSid)) {
         sheets.push({
           sheet_id: targetSid,
-          title: act.title || `Tờ nháp ${sheets.length + 1}`,
+          title:
+            act.title ||
+            (isEnLang() ? `Sheet ${sheets.length + 1}` : `Tờ nháp ${sheets.length + 1}`),
           sheet_kind:
             act.sheet_kind || (act.source_kind === "student" ? "student" : "teacher"),
           items: [],
@@ -191,7 +204,7 @@ export function applyBoardActionsClient(
           id: tid,
           step_no: act.step_no ?? nextStepNo(items),
           narration: act.narration || "",
-          title: act.title || "Bảng chạy tay",
+          title: act.title || (isEnLang() ? "Trace Table" : "Bảng chạy tay"),
           headers: [...(act.headers || [])],
           rows: [],
         };

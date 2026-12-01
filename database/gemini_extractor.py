@@ -55,8 +55,9 @@ class GeminiStructureExtractor:
         api_key: Optional[str] = None,
         model_name: Optional[str] = None,
         client: Optional[Any] = None,
+        key_pool: Optional[Any] = None,
     ):
-        """Initialize the extractor with optional API key, model name, or pre-configured client."""
+        """Initialize the extractor with optional API key, model name, pre-configured client, or key pool."""
         self.api_key = (
             api_key
             or getattr(settings, "google_api_key", "")
@@ -68,6 +69,7 @@ class GeminiStructureExtractor:
         default_model = cfg_model if (provider == "gemini" and cfg_model) else "gemini-2.5-flash"
         self.model_name = str(model_name or default_model).strip() or "gemini-2.5-flash"
         self._client = client
+        self._key_pool = key_pool
 
     def _get_client(self) -> Optional[Any]:
         """Obtain or initialize the google.genai Client."""
@@ -110,6 +112,51 @@ class GeminiStructureExtractor:
         if not file_bytes:
             logger.warning("[GeminiStructureExtractor] Empty PDF bytes provided.")
             return None
+
+        if self._client is None and self._key_pool is not None:
+            try:
+                from google.genai import types
+
+                pdf_part = types.Part.from_bytes(data=file_bytes, mime_type="application/pdf")
+                prompt = SYSTEM_PROMPT
+                if total_pages and total_pages > 0:
+                    prompt += f"\nNote: The physical PDF has {total_pages} total pages."
+                config = types.GenerateContentConfig(
+                    response_mime_type="application/json",
+                    response_schema=DocumentStructure,
+                    temperature=0.0,
+                )
+
+                def _pooled_call(pooled_client: Any, pooled_model: str) -> Any:
+                    return pooled_client.models.generate_content(
+                        model=pooled_model,
+                        contents=[pdf_part, prompt],
+                        config=config,
+                    )
+
+                response = self._key_pool.execute_gemini_genai(
+                    _pooled_call,
+                    op_name="gemini_structure_pool",
+                )
+                if response is None:
+                    return None
+                if hasattr(response, "parsed") and response.parsed is not None:
+                    if isinstance(response.parsed, DocumentStructure):
+                        return response.parsed
+                    if isinstance(response.parsed, dict):
+                        return DocumentStructure.model_validate(response.parsed)
+                if hasattr(response, "text") and response.text:
+                    clean_text = response.text.strip()
+                    if clean_text.startswith("```"):
+                        clean_text = re.sub(r"^```(?:json)?\s*", "", clean_text)
+                        clean_text = re.sub(r"\s*```$", "", clean_text)
+                    return DocumentStructure.model_validate_json(clean_text)
+                return None
+            except Exception as exc:
+                logger.warning(
+                    f"[GeminiStructureExtractor] Pooled extraction failed ({exc}); falling back to local processor."
+                )
+                return None
 
         client = self._get_client()
         if client is None:

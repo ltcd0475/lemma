@@ -1,6 +1,7 @@
 """Generative Interactive Micro-Lab Agent producing HTML5/Canvas parameter sandboxes."""
 
 import json
+import re
 import uuid
 from typing import Any, Dict, List
 
@@ -173,13 +174,22 @@ draw();
 </html>"""
     return InteractiveSimulation(
         simulation_id=simulation_id,
-        title=title or "Interactive Concept Micro-Lab",
+        title=title or tr(lang, "Phòng Thí Nghiệm Khái Niệm Tương Tác", "Interactive Concept Micro-Lab"),
         concept_id=concept_id,
-        description=description or "Điều chỉnh thanh trượt để quan sát trực quan sự biến thiên trên mô hình.",
+        description=description
+        or tr(
+            lang,
+            "Điều chỉnh thanh trượt để quan sát trực quan sự biến thiên trên mô hình.",
+            "Adjust the sliders to visually observe how the mathematical model responds.",
+        ),
         html_code=html_code,
         parameters=params,
         teacher_preset=teacher_preset,
-        challenge_prompt="Thử kéo α ≈ 1.8 để quan sát đường hội tụ chạm đáy ổn định nhất.",
+        challenge_prompt=tr(
+            lang,
+            "Thử kéo α ≈ 1.8 để quan sát đường hội tụ chạm đáy ổn định nhất.",
+            "Drag α ≈ 1.8 to observe smooth convergence toward the minimum.",
+        ),
         target_param="rate",
         target_value=1.8,
         target_tolerance=0.2,
@@ -214,11 +224,10 @@ class SimulationAgent(BaseAgent):
                 sim_id,
                 tr(lang, f"Mô phỏng trực quan: {section_label}", f"Visual Lab: {section_label}"),
                 section_label,
-                blackboard.micro_context[:220]
-                or tr(
+                tr(
                     lang,
-                    "Thay đổi tham số để quan sát đường cong và điểm hội tụ.",
-                    "Adjust parameters to observe curve dynamics and convergence.",
+                    f"Điều chỉnh tham số để kiểm chứng trực quan hành vi toán học của {section_label}.",
+                    f"Adjust the live sliders to visually explore and verify {section_label}.",
                 ),
                 language=lang,
             )
@@ -251,6 +260,7 @@ class SimulationAgent(BaseAgent):
             '"html_code": "<!DOCTYPE html>..."}\n'
             f"Language rule: {text_lang_rule}\n"
             "Rules for html_code:\n"
+            "- Escape all newlines inside html_code as \\n so the output is strict single-object JSON.\n"
             "- Zero external CDN scripts/CSS. Use crisp Light Studio theme: body background #F8FAFC, text #0B0D12, white canvas/panel #FFFFFF with 1px solid #E2E7F0 border, accent Cobalt #1D4ED8 and Emerald #15803D, height ~252px.\n"
             "- Every slider input change MUST emit: "
             "window.parent.postMessage({type: 'OMNI_SIMULATION_CHANGE', widget_id: '" + sim_id + "', values: {...}}, '*').\n"
@@ -313,17 +323,31 @@ class SimulationAgent(BaseAgent):
             except (TypeError, ValueError):
                 tol = 0.15
 
+            clean_desc = re.sub(
+                r"^(?:\[(?:LÝ THUYẾT|SƯỜN Ý|BÀI TẬP|LECTURE|DEEP THEORY|EXERCISES|Pedagogical Context)[^\]]*\]\s*)+",
+                "",
+                str(parsed.get("description") or ""),
+                flags=re.IGNORECASE | re.MULTILINE,
+            ).strip()
             sim = InteractiveSimulation(
                 simulation_id=sim_id,
-                title=str(parsed.get("title") or f"Mô phỏng: {section_label}"),
+                title=str(parsed.get("title") or tr(lang, f"Mô phỏng: {section_label}", f"Interactive Lab: {section_label}")),
                 concept_id=str(parsed.get("concept_id") or section_label),
-                description=str(parsed.get("description") or ""),
+                description=clean_desc,
                 html_code=html_code,
                 parameters=params,
                 teacher_preset=teacher_preset,
                 challenge_prompt=str(
                     parsed.get("challenge_prompt")
-                    or (f"Kéo {target_param} tới ~{target_value} để quan sát trạng thái then chốt." if target_param and target_value is not None else "")
+                    or (
+                        tr(
+                            lang,
+                            f"Kéo {target_param} tới ~{target_value} để quan sát trạng thái then chốt.",
+                            f"Adjust {target_param} toward ~{target_value} to inspect the critical state.",
+                        )
+                        if target_param and target_value is not None
+                        else ""
+                    )
                 ),
                 target_param=target_param,
                 target_value=target_value,
@@ -332,11 +356,20 @@ class SimulationAgent(BaseAgent):
         except Exception:
             sim = _build_fallback_simulation(
                 sim_id,
-                f"Mô phỏng trực quan: {section_label}",
+                tr(lang, f"Mô phỏng trực quan: {section_label}", f"Interactive Lab: {section_label}"),
                 section_label,
-                blackboard.micro_context[:220] or "Điều chỉnh tham số để kiểm chứng trực quan lý thuyết.",
+                tr(
+                    lang,
+                    f"Điều chỉnh tham số để kiểm chứng trực quan hành vi toán học của {section_label}.",
+                    f"Adjust the live sliders to visually explore and verify {section_label}.",
+                ),
+                language=lang,
             )
 
         blackboard.artifacts["interactive_simulation"] = sim.model_dump()
-        summary = f"Đã tạo phòng thí nghiệm tương tác **{sim.title}** trên sân khấu bên trái — em hãy kéo các thanh trượt để kiểm chứng!"
+        summary = tr(
+            lang,
+            f"Đã tạo phòng thí nghiệm tương tác **{sim.title}** — em hãy kéo các thanh trượt để kiểm chứng!",
+            f"Built interactive micro-lab **{sim.title}** — drag the sliders to verify the dynamics!",
+        )
         return self._build_result(task, summary, confidence=0.9, metadata={"simulation": sim.model_dump()})

@@ -97,6 +97,8 @@ class LearningApplication:
             extra_kwargs["focused_element_id"] = request.focused_element_id
         if getattr(request, "course_id", ""):
             extra_kwargs["course_id"] = str(request.course_id).strip()
+        if getattr(request, "playhead_commit", None):
+            extra_kwargs["playhead_commit"] = dict(request.playhead_commit)
         lang = self.resolve_language(request.user_id, getattr(request, "language", ""))
         if lang != "vi":
             extra_kwargs["language"] = lang
@@ -113,6 +115,7 @@ class LearningApplication:
                 )
             except TypeError:
                 extra_kwargs.pop("course_id", None)
+                extra_kwargs.pop("playhead_commit", None)
                 raw = self.runtime_engine.process_action(
                     action_mode=mode,
                     query=request.query,
@@ -154,6 +157,8 @@ class LearningApplication:
             stream_kwargs["language"] = lang
         if getattr(request, "course_id", ""):
             stream_kwargs["course_id"] = str(request.course_id).strip()
+        if getattr(request, "playhead_commit", None):
+            stream_kwargs["playhead_commit"] = dict(request.playhead_commit)
 
         def _invoke_stream():
             try:
@@ -172,7 +177,7 @@ class LearningApplication:
                     **stream_kwargs,
                 )
             except TypeError:
-                fallback_kw = {k: v for k, v in stream_kwargs.items() if k != "course_id"}
+                fallback_kw = {k: v for k, v in stream_kwargs.items() if k not in {"course_id", "playhead_commit"}}
                 return self.runtime_engine.stream_qa_action(
                     action_mode=mode,
                     query=request.query,
@@ -581,6 +586,8 @@ class LearningApplication:
             resume_kwargs["board_answer"] = request.board_answer
         if request.cancel_event is not None:
             resume_kwargs["cancel_event"] = request.cancel_event
+        if getattr(request, "playhead_commit", None):
+            resume_kwargs["playhead_commit"] = dict(request.playhead_commit)
         lang = self.resolve_language(request.user_id, getattr(request, "language", ""))
         if lang != "vi":
             resume_kwargs["language"] = lang
@@ -1773,9 +1780,18 @@ class LearningApplication:
         if self.asset_store is not None:
             self.asset_store.delete_document_assets(file_name)
 
+    def _clear_user_runtime_state(self, user_id: str) -> None:
+        clean_uid = user_id.strip()
+        consolidator = getattr(self, "sleep_consolidator", None)
+        if consolidator is not None and hasattr(consolidator, "cancel_user_timers"):
+            consolidator.cancel_user_timers(clean_uid)
+        if hasattr(self.runtime_engine, "clear_user_sessions"):
+            self.runtime_engine.clear_user_sessions(clean_uid)
+
     def reset_user(self, user_id: str) -> None:
         if not user_id.strip():
             raise ValidationError("User ID is required.")
+        self._clear_user_runtime_state(user_id)
         self.vector_store.delete_user_history(user_id)
         self.graph_store.reset_user_data(user_id)
 
@@ -1839,6 +1855,7 @@ class LearningApplication:
         clean_uid = user_id.strip()
         if not clean_uid:
             raise ValidationError("User ID is required.")
+        self._clear_user_runtime_state(clean_uid)
         deleted = True
         if hasattr(self.graph_store, "delete_user"):
             deleted = bool(self.graph_store.delete_user(clean_uid))

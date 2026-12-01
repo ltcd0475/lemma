@@ -1,18 +1,52 @@
-from typing import Any, Dict
+from typing import Any, Dict, List
 
 from agents.base import BaseAgent
 from core.schemas import AgentTask, BlackboardState, CriticReport
-from runtime.protocols import parse_json_object
+from runtime.protocols import (
+    parse_json_object,
+    summarize_board_state_for_prompt,
+    validate_and_repair_katex,
+    wrap_bare_latex_in_prose,
+)
 
 
 class CriticAgent(BaseAgent):
-    """3-mode verifier agent for grounding, prerequisite bridging, and failure recovery."""
+    """3-mode verifier agent for KaTeX/board repair, grounding, prerequisite bridging, and failure recovery."""
 
     name = "critic"
     role = "Critic and Verifier"
     goal = "Verify agent outputs against context, graph constraints, and pedagogical quality."
 
+    @staticmethod
+    def _repair_board_state_in_place(blackboard: BlackboardState) -> List[str]:
+        bs = blackboard.artifacts.get("board_state")
+        if not isinstance(bs, dict):
+            return []
+        repairs: List[str] = []
+        for sh in bs.get("sheets") or []:
+            if not isinstance(sh, dict):
+                continue
+            for it in sh.get("items") or []:
+                if not isinstance(it, dict):
+                    continue
+                for tex_key in ("latex", "prompt_latex"):
+                    val = str(it.get(tex_key) or "")
+                    if val:
+                        fixed, issues = validate_and_repair_katex(val)
+                        if fixed != val:
+                            it[tex_key] = fixed
+                            repairs.append(f"{it.get('id', '?')}.{tex_key}: {', '.join(issues) or 'healed'}")
+                for prose_key in ("narration", "text", "markdown", "note", "reason"):
+                    pval = str(it.get(prose_key) or "")
+                    if pval:
+                        fixed_p = wrap_bare_latex_in_prose(pval)
+                        if fixed_p != pval:
+                            it[prose_key] = fixed_p
+                            repairs.append(f"{it.get('id', '?')}.{prose_key}: healed bare LaTeX")
+        return repairs
+
     def run(self, task: AgentTask, blackboard: BlackboardState):
+        self._repair_board_state_in_place(blackboard)
         latest = blackboard.agent_messages[-1] if blackboard.agent_messages else None
 
         if latest is None:
@@ -89,14 +123,19 @@ class CriticAgent(BaseAgent):
             lower_text = latest.content.lower()
             missing = [str(c) for c in unlearned if str(c).lower() not in lower_text]
             if missing:
+                target_label = blackboard.target_section or blackboard.lesson_goal
+                missing_str = ", ".join(missing)
                 return CriticReport(
                     status="needs_revision",
                     action="supplement",
                     reviewed_agent=latest.agent_name,
-                    issues=[f"Missing prerequisite bridge for: {', '.join(missing)}"],
+                    issues=[f"Missing prerequisite bridge for: {missing_str}"],
                     revised_instruction=(
-                        f"Write a concise 3-5 sentence '💡 Bổ trợ & Bắc cầu kiến thức' block explaining "
-                        f"{', '.join(missing)} and connecting it to {blackboard.target_section or blackboard.lesson_goal}."
+                        f"Open with a concise 3-5 sentence conceptual bridge explaining {missing_str} and connecting it to {target_label}. "
+                        "Whenever an equation, tensor shape, step transformation, or visual intuition "
+                        "(write_eq, transform_eq, plot_math, vector_space, diagram_flow, matrix_op, trace_step) clarifies these prerequisites, "
+                        'emit ONE [[BOARD_START:{"title":"..."}]] ... [[BOARD_END:{"takeaway":"..."}]] envelope with 1-2 [[STEP:{...}]] items '
+                        '(using fresh "id":"supp_..." identifiers) and 1-2 concise spoken sentences directly beneath each step.'
                     ),
                     confidence=0.85,
                 )
@@ -119,19 +158,24 @@ class CriticAgent(BaseAgent):
         )
 
     def _llm_verify(self, latest: Any, blackboard: BlackboardState) -> CriticReport | None:
+        board_summary = summarize_board_state_for_prompt(blackboard.artifacts.get("board_state"))[:1800]
+        board_block = f"\n[CURRENT CHALKBOARD STEPS]:\n{board_summary}\n" if board_summary else ""
         system_prompt = (
-            "You are a strict pedagogical verifier. Compare the specialist draft against [MACRO CONTEXT]. "
+            "You are a strict pedagogical verifier. Compare both the specialist draft and current chalkboard formulas against [MACRO CONTEXT]. "
             "Output ONLY valid JSON: "
             '{"status": "pass|needs_revision", "action": "none|supplement|replace", "issues": [], "revised_instruction": ""}\n'
             "Rules:\n"
             "- Use status='pass', action='none' if accurate and helpful.\n"
-            "- Use status='needs_revision', action='supplement' ONLY if a concise bridge or missing detail should be appended.\n"
-            "- Use status='needs_revision', action='replace' ONLY if the draft contains clear factual hallucination contradicting MACRO CONTEXT."
+            "- Use status='needs_revision', action='supplement' ONLY if [SPECIALIST DRAFT] + [CURRENT CHALKBOARD STEPS] omit an important formula, intermediate derivation step, symbol/dimension breakdown, concrete micro-example, or prerequisite bridge from [MACRO CONTEXT]. "
+            "When choosing 'supplement', write an explicit revised_instruction naming the exact missing formula/derivation/visual step to draw on the Chalkboard "
+            "(write_eq, transform_eq, plot_math, vector_space, diagram_flow, matrix_op, trace_step) alongside the concise conceptual bridge.\n"
+            "- Use status='needs_revision', action='replace' ONLY if the draft or chalkboard formula contains a clear factual/mathematical error contradicting MACRO CONTEXT."
         )
         human_prompt = (
             f"[TARGET SECTION]: {blackboard.target_section}\n"
             f"[UNLEARNED PREREQUISITES]: {(blackboard.graph_context or {}).get('unlearned', [])}\n"
-            f"[MACRO CONTEXT]:\n{blackboard.macro_context[:2500]}\n\n"
+            f"[MACRO CONTEXT]:\n{blackboard.macro_context[:2500]}\n"
+            f"{board_block}\n"
             f"[SPECIALIST DRAFT ({latest.agent_name})]:\n{latest.content[:2500]}"
         )
         try:

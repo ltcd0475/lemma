@@ -1,5 +1,6 @@
 import React from "react";
-import { ArrowUpRight } from "lucide-react";
+import { ArrowUpRight, BookmarkCheck, Presentation } from "lucide-react";
+import { autoWrapBareLatex } from "../../utils/latexHeal";
 import { KatexMath } from "./KatexMath";
 import { useI18n } from "../../i18n";
 
@@ -8,54 +9,41 @@ interface FormattedContentProps {
   className?: string;
   onFocusBoardItem?: (itemId: string) => void;
   stepLabels?: Record<string, string>;
+  highlights?: string[];
 }
 
-const BARE_LATEX_SEG_SPLIT = /(\$\$[\s\S]*?\$\$|\$[^$\n]+\$|`[^`]+`|\[[^\]]+\]\(board:[^)]+\)|\[\[REF:[a-zA-Z0-9_:-]+\]\])/g;
-const BARE_LATEX_PAREN_RE = /\(([^()\n]*\\[a-zA-Z]{2,}[^()\n]*)\)/g;
-const BARE_LATEX_CMD_RE =
-  /(?<![\\$a-zA-Z0-9])(\\(?:lambda|sigma|Sigma|Delta|Gamma|Omega|Theta|Phi|Psi|alpha|beta|gamma|delta|epsilon|varepsilon|theta|phi|psi|omega|mu|nu|rho|tau|pi|det|dim|rank|ker|tr|trace|diag|frac|sqrt|sum|prod|int|mathbf|mathrm|mathcal|mathbb|text|textbf|vec|hat|bar|tilde|neq|ne|leq|le|geq|ge|approx|equiv|sim|cdot|times|pm|mp|infty|partial|nabla|forall|exists|in|notin|subset|subseteq|cup|cap|rightarrow|Rightarrow|implies|iff|to|leftarrow|Leftarrow)(?![a-zA-Z])(?:\{[^{}\n]*\}|_[a-zA-Z0-9{}]+|\^[a-zA-Z0-9{}]+)*)/g;
+function escapeRegExp(str: string): string {
+  return str.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
 
-function autoWrapBareLatex(raw: string): string {
-  if (!raw || !raw.includes("\\")) return raw;
-  const parts = raw.split(BARE_LATEX_SEG_SPLIT);
-  const out: string[] = [];
-  for (const seg of parts) {
-    if (!seg) continue;
-    if (
-      (seg.startsWith("$$") && seg.endsWith("$$")) ||
-      (seg.startsWith("$") && seg.endsWith("$")) ||
-      (seg.startsWith("`") && seg.endsWith("`")) ||
-      (seg.includes("(board:") && seg.endsWith(")")) ||
-      (seg.startsWith("[[REF:") && seg.endsWith("]]"))
-    ) {
-      out.push(seg);
-      continue;
+function renderHighlightedPlainText(
+  text: string,
+  keyPrefix: string,
+  highlights?: string[]
+): React.ReactNode {
+  const valid = (highlights || [])
+    .map((h) => h.trim())
+    .filter((h) => h.length >= 3)
+    .sort((a, b) => b.length - a.length);
+  if (!valid.length || !text) return text;
+  const pat = new RegExp(`(${valid.map(escapeRegExp).join("|")})`, "gi");
+  const chunks = text.split(pat);
+  if (chunks.length <= 1) return text;
+  return chunks.map((chunk, idx) => {
+    if (!chunk) return null;
+    const isHit = valid.some((v) => v.toLowerCase() === chunk.toLowerCase());
+    if (!isHit) {
+      return <React.Fragment key={`${keyPrefix}_p_${idx}`}>{chunk}</React.Fragment>;
     }
-    const parenWrapped = seg.replace(BARE_LATEX_PAREN_RE, (_m, inner: string) => `$(${inner})$`);
-    const subParts = parenWrapped.split(/(\$[^$\n]+\$)/g);
-    let wrappedSeg = subParts
-      .filter(Boolean)
-      .map((sub) =>
-        sub.startsWith("$") && sub.endsWith("$")
-          ? sub
-          : sub.replace(BARE_LATEX_CMD_RE, (_m, cmd: string) => `$${cmd}$`)
-      )
-      .join("");
-    for (let pass = 0; pass < 6; pass += 1) {
-      const next = wrappedSeg.replace(
-        /\$([^$\n]+)\$([\s0-9=<>+\-*/^_:|()[\]]*)\$([^$\n]+)\$/g,
-        (_m, left: string, mid: string, right: string) => `$${left}${mid}${right}$`
-      );
-      if (next === wrappedSeg) break;
-      wrappedSeg = next;
-    }
-    wrappedSeg = wrappedSeg.replace(
-      /\$([^$\n]*\\[^$\n]*)\$(\s*(?:=|<=|>=|<|>)\s*-?[0-9]+(?:\s*,\s*-?[0-9]+)*)(?![a-zA-ZÀ-ỹ0-9])/g,
-      (_m, tex: string, tail: string) => `$${tex}${tail}$`
+    return (
+      <mark
+        key={`${keyPrefix}_m_${idx}`}
+        className="px-1 py-0.5 rounded bg-amber-300/40 text-[var(--ink-primary)] border-b border-amber-500/50"
+      >
+        {chunk}
+      </mark>
     );
-    out.push(wrappedSeg);
-  }
-  return out.join("");
+  });
 }
 
 function renderInline(
@@ -63,7 +51,8 @@ function renderInline(
   keyPrefix: string,
   onFocusBoardItem?: (itemId: string) => void,
   stepLabels?: Record<string, string>,
-  tx: (vi: string, en: string) => string = (vi) => vi
+  tx: (vi: string, en: string) => string = (vi) => vi,
+  highlights?: string[]
 ): React.ReactNode[] {
   const tokenRegex =
     /(`[^`]+`|\*\*(?:(?!\*\*).)+\*\*|\$[^$\n]+\$|\[[^\]]+\]\(board:[a-zA-Z0-9_:-]+\)|\[\[REF:[a-zA-Z0-9_:-]+\]\])/g;
@@ -100,7 +89,7 @@ function renderInline(
       return (
         <span
           key={key}
-          className="inline-flex items-center gap-1 px-2 py-0.5 mx-0.5 rounded-md bg-[#EFF6FF] text-[11px] font-semibold text-[#1D4ED8] align-middle"
+          className="inline-flex items-center gap-1 px-2 py-0.5 mx-0.5 rounded-md bg-[var(--accent-soft)] text-[11px] font-semibold text-[var(--accent-ink)] align-middle"
         >
           <span>{pillLabel}</span>
         </span>
@@ -110,7 +99,7 @@ function renderInline(
       return (
         <code
           key={key}
-          className="px-1 py-0.5 rounded bg-[#EFF6FF]/70 font-mono text-[0.88em] text-[#1D4ED8]"
+          className="px-1 py-0.5 rounded bg-[var(--accent-soft)]/80 font-mono text-[0.88em] text-[var(--accent-ink)]"
         >
           {part.slice(1, -1)}
         </code>
@@ -118,8 +107,8 @@ function renderInline(
     }
     if (part.startsWith("**") && part.endsWith("**") && part.length > 4) {
       return (
-        <strong key={key} className="font-semibold text-[#0B0D12]">
-          {renderInline(part.slice(2, -2), `${key}_b`, onFocusBoardItem, stepLabels, tx)}
+        <strong key={key} className="font-semibold text-[var(--ink-primary)]">
+          {renderInline(part.slice(2, -2), `${key}_b`, onFocusBoardItem, stepLabels, tx, highlights)}
         </strong>
       );
     }
@@ -127,13 +116,13 @@ function renderInline(
       return (
         <span
           key={key}
-          className="inline-block px-0.5 mx-0.5 text-[#0B0D12] align-middle"
+          className="inline-block px-0.5 mx-0.5 text-[var(--ink-primary)] align-middle"
         >
           <KatexMath tex={part.slice(1, -1)} />
         </span>
       );
     }
-    return <React.Fragment key={key}>{part}</React.Fragment>;
+    return <React.Fragment key={key}>{renderHighlightedPlainText(part, key, highlights)}</React.Fragment>;
   });
 }
 
@@ -142,6 +131,7 @@ export const FormattedContent: React.FC<FormattedContentProps> = ({
   className = "",
   onFocusBoardItem,
   stepLabels,
+  highlights,
 }) => {
   const { tx } = useI18n();
   if (!content) return null;
@@ -190,8 +180,41 @@ export const FormattedContent: React.FC<FormattedContentProps> = ({
               const k = `${segIdx}_${lineIdx}`;
               if (!trimmed) return <div key={k} className="h-1" />;
 
+              if (trimmed.startsWith("> [BOARD_SESSION]")) {
+                const rawCard = trimmed.slice("> [BOARD_SESSION]".length).trim();
+                const takeIdx = rawCard.indexOf(" || ");
+                const headAndPills = takeIdx !== -1 ? rawCard.slice(0, takeIdx) : rawCard;
+                const takeawayText = takeIdx !== -1 ? rawCard.slice(takeIdx + 4).trim() : "";
+                const pipeIdx = headAndPills.indexOf(" | ");
+                const boardTitle = (pipeIdx !== -1 ? headAndPills.slice(0, pipeIdx) : "").trim();
+                const pillsPart = (pipeIdx !== -1 ? headAndPills.slice(pipeIdx + 3) : headAndPills).trim();
+                return (
+                  <div
+                    key={k}
+                    className="my-2 rounded-xl bg-[var(--surface-subtle)]/65 border border-[var(--border-hairline)] px-3.5 py-2.5 space-y-1.5"
+                  >
+                    <div className="flex items-center gap-1.5 text-[11px] font-semibold text-[var(--ink-primary)]">
+                      <Presentation className="w-3.5 h-3.5 text-[var(--accent-ink)] shrink-0" strokeWidth={1.75} />
+                      <span className="truncate">{boardTitle || tx("Phiên giảng trên bảng", "Board Walkthrough")}</span>
+                    </div>
+                    {pillsPart && (
+                      <div className="flex flex-wrap items-center gap-y-1 text-xs leading-relaxed text-[var(--ink-secondary)]">
+                        {renderInline(pillsPart, `${k}_pills`, onFocusBoardItem, stepLabels, tx, highlights)}
+                      </div>
+                    )}
+                    {takeawayText && (
+                      <div className="pt-1.5 border-t border-[var(--border-hairline)] flex items-start gap-1.5 text-[11px] text-[var(--ink-secondary)] leading-relaxed">
+                        <BookmarkCheck className="w-3.5 h-3.5 text-[var(--accent-ink)] shrink-0 mt-0.5" strokeWidth={1.75} />
+                        <div className="min-w-0 flex-1">
+                          {renderInline(takeawayText, `${k}_tk`, onFocusBoardItem, stepLabels, tx, highlights)}
+                        </div>
+                      </div>
+                    )}
+                  </div>
+                );
+              }
               if (trimmed === "---" || trimmed === "***") {
-                return <hr key={k} className="border-[#E2E7F0] my-2" />;
+                return <hr key={k} className="border-[var(--border-hairline)] my-2" />;
               }
               if (trimmed.startsWith("### ")) {
                 const headingText = trimmed.slice(4);
@@ -204,33 +227,33 @@ export const FormattedContent: React.FC<FormattedContentProps> = ({
                     key={k}
                     className={`text-sm font-semibold pt-1.5 tracking-[-0.01em] ${
                       isBridge
-                        ? "text-[#1E3A8A] px-2.5 py-1 rounded-lg bg-[#EFF6FF] border border-[#BFDBFE]"
-                        : "text-[#0B0D12]"
+                        ? "text-[var(--accent-ink)] px-2.5 py-1 rounded-lg bg-[var(--accent-soft)] border border-[var(--border-hairline)]"
+                        : "text-[var(--ink-primary)]"
                     }`}
                   >
-                    {renderInline(headingText, k, onFocusBoardItem, stepLabels, tx)}
+                    {renderInline(headingText, k, onFocusBoardItem, stepLabels, tx, highlights)}
                   </h4>
                 );
               }
               if (trimmed.startsWith("## ")) {
                 return (
-                  <h3 key={k} className="text-[15px] font-bold text-[#0B0D12] tracking-[-0.015em] pt-1.5">
-                    {renderInline(trimmed.slice(3), k, onFocusBoardItem, stepLabels, tx)}
+                  <h3 key={k} className="text-[15px] font-semibold text-[var(--ink-primary)] tracking-[-0.015em] pt-1.5">
+                    {renderInline(trimmed.slice(3), k, onFocusBoardItem, stepLabels, tx, highlights)}
                   </h3>
                 );
               }
               if (trimmed.startsWith("# ")) {
                 return (
-                  <h2 key={k} className="text-base font-bold text-[#0B0D12] tracking-[-0.02em] pt-2">
-                    {renderInline(trimmed.slice(2), k, onFocusBoardItem, stepLabels, tx)}
+                  <h2 key={k} className="text-base font-semibold text-[var(--ink-primary)] tracking-[-0.02em] pt-2">
+                    {renderInline(trimmed.slice(2), k, onFocusBoardItem, stepLabels, tx, highlights)}
                   </h2>
                 );
               }
               if (trimmed.startsWith("- ") || trimmed.startsWith("* ")) {
                 return (
                   <div key={k} className="flex items-start gap-2 pl-2">
-                    <span className="text-[#1D4ED8] font-bold mt-0.5 select-none">•</span>
-                    <div className="flex-1">{renderInline(trimmed.slice(2), k, onFocusBoardItem, stepLabels, tx)}</div>
+                    <span className="text-[var(--accent-ink)] font-bold mt-0.5 select-none">•</span>
+                    <div className="flex-1">{renderInline(trimmed.slice(2), k, onFocusBoardItem, stepLabels, tx, highlights)}</div>
                   </div>
                 );
               }
@@ -239,10 +262,10 @@ export const FormattedContent: React.FC<FormattedContentProps> = ({
                 if (match) {
                   return (
                     <div key={k} className="flex items-start gap-2 pl-2">
-                      <span className="text-[#1D4ED8] font-mono font-medium text-xs tabular-nums">
+                      <span className="text-[var(--accent-ink)] font-mono font-medium text-xs tabular-nums">
                         {match[1]}
                       </span>
-                      <div className="flex-1">{renderInline(match[2], k, onFocusBoardItem, stepLabels, tx)}</div>
+                      <div className="flex-1">{renderInline(match[2], k, onFocusBoardItem, stepLabels, tx, highlights)}</div>
                     </div>
                   );
                 }
@@ -250,7 +273,7 @@ export const FormattedContent: React.FC<FormattedContentProps> = ({
 
               return (
                 <p key={k} className="text-pretty">
-                  {renderInline(line, k, onFocusBoardItem, stepLabels, tx)}
+                  {renderInline(line, k, onFocusBoardItem, stepLabels, tx, highlights)}
                 </p>
               );
             })}

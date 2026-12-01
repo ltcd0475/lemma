@@ -1,5 +1,6 @@
 import React, { useMemo } from "react";
 import katex from "katex";
+import { repairPureTex } from "../../utils/latexHeal";
 
 interface KatexMathProps {
   tex: string;
@@ -13,7 +14,7 @@ export const KatexMath: React.FC<KatexMathProps> = ({
   className = "",
 }) => {
   const html = useMemo(() => {
-    const clean = (tex || "").trim();
+    const clean = repairPureTex(tex || "");
     if (!clean) return "";
     return katex.renderToString(clean, {
       displayMode,

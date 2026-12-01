@@ -953,6 +953,7 @@ class RuntimeEngine:
         language: str = "",
         cancel_event: Any = None,
         course_id: str = "",
+        playhead_commit: Optional[Dict[str, Any]] = None,
     ):
         """
         - Reason: Unified entry point for all UI interactions.
@@ -1194,7 +1195,13 @@ class RuntimeEngine:
                     }
                     if resolved_lang != "vi":
                         side_kw["language"] = resolved_lang
-                    side_res = self.multi_agent_runtime.ask_in_side_frame(**side_kw)
+                    if playhead_commit:
+                        side_kw["playhead_commit"] = playhead_commit
+                    try:
+                        side_res = self.multi_agent_runtime.ask_in_side_frame(**side_kw)
+                    except TypeError:
+                        side_kw.pop("playhead_commit", None)
+                        side_res = self.multi_agent_runtime.ask_in_side_frame(**side_kw)
                     if not side_res.get("error"):
                         return side_res
 
@@ -1424,6 +1431,7 @@ class RuntimeEngine:
         board_answer: str = "",
         cancel_event: Any = None,
         language: str = "",
+        playhead_commit: Optional[Dict[str, Any]] = None,
     ):
         """Resume a paused Graph-Native Socratic learning session."""
         resolved_lang = self._resolve_lang(user_id, language)
@@ -1432,6 +1440,8 @@ class RuntimeEngine:
             resume_kwargs["board_answer"] = board_answer
         if cancel_event is not None:
             resume_kwargs["cancel_event"] = cancel_event
+        if playhead_commit:
+            resume_kwargs["playhead_commit"] = playhead_commit
         if resolved_lang != "vi":
             resume_kwargs["language"] = resolved_lang
         try:
@@ -1446,6 +1456,7 @@ class RuntimeEngine:
             )
         except TypeError:
             resume_kwargs.pop("language", None)
+            resume_kwargs.pop("playhead_commit", None)
             return self.multi_agent_runtime.resume_learning(
                 user_id=user_id,
                 target_file=target_file,
@@ -1575,6 +1586,11 @@ class RuntimeEngine:
             )
         elif self.graph_db is not None and hasattr(self.graph_db, "clear_lesson_session"):
             self.graph_db.clear_lesson_session(user_id, target_file, target_section)
+
+    def clear_user_sessions(self, user_id: str) -> None:
+        """Clear all active in-memory lesson sessions cached for a learner."""
+        if self.multi_agent_runtime is not None and hasattr(self.multi_agent_runtime, "clear_user_sessions"):
+            self.multi_agent_runtime.clear_user_sessions(user_id)
 
     def _retrieve_qa_context(
         self,
@@ -2524,6 +2540,7 @@ class RuntimeEngine:
         cancel_event: Any = None,
         language: str = "",
         course_id: str = "",
+        playhead_commit: Optional[Dict[str, Any]] = None,
     ) -> Iterable[Dict[str, Any]]:
         """Stream Q&A across AUTO_QA, GLOBAL_QA, LOCAL_QA, and Call-Stack side frame, then persist memory in background."""
         resolved_lang = self._resolve_lang(user_id, language)
@@ -2556,10 +2573,13 @@ class RuntimeEngine:
                 }
                 if resolved_lang != "vi":
                     side_kw["language"] = resolved_lang
+                if playhead_commit:
+                    side_kw["playhead_commit"] = playhead_commit
                 try:
                     yield from self.multi_agent_runtime.stream_ask_in_side_frame(**side_kw)
                 except TypeError:
                     side_kw.pop("language", None)
+                    side_kw.pop("playhead_commit", None)
                     yield from self.multi_agent_runtime.stream_ask_in_side_frame(**side_kw)
                 return
 

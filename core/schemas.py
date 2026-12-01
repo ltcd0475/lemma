@@ -328,6 +328,10 @@ BoardOpType = Literal[
     "new_sheet",
     "write_eq",
     "transform_eq",
+    "plot_math",
+    "vector_space",
+    "diagram_flow",
+    "matrix_op",
     "add_node",
     "connect",
     "trace_step",
@@ -387,6 +391,23 @@ class BoardAction(BaseModel):
     simulation: Optional[Dict[str, Any]] = None
     preset_params: Optional[Dict[str, Any]] = None
     challenge: Optional[Dict[str, Any]] = None
+    # Declarative SVG Visual Chalkboard fields (plot_math, vector_space, diagram_flow, matrix_op)
+    x_domain: Optional[List[float]] = None
+    y_domain: Optional[List[float]] = None
+    functions: List[Dict[str, Any]] = Field(default_factory=list)
+    points: List[Dict[str, Any]] = Field(default_factory=list)
+    shaded_region: Optional[Dict[str, Any]] = None
+    slider: Optional[Dict[str, Any]] = None
+    vectors: List[Dict[str, Any]] = Field(default_factory=list)
+    angle_arc: Optional[Dict[str, Any]] = None
+    nodes: List[Dict[str, Any]] = Field(default_factory=list)
+    edges: List[Dict[str, Any]] = Field(default_factory=list)
+    layout: str = "lr"
+    matrices: List[Dict[str, Any]] = Field(default_factory=list)
+    operator: str = ""
+    result_matrix: Optional[Dict[str, Any]] = None
+    pointer_label: str = ""
+    pinned_takeaway: str = ""
 
 
 class PedagogicalBeat(BaseModel):

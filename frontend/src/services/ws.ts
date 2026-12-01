@@ -1,4 +1,5 @@
 import { getStoredAppLanguage, type AppLanguage } from "../i18n";
+import type { PlayheadCommitPayload } from "../types";
 
 export interface WebSocketMessage {
   type: string;
@@ -210,6 +211,7 @@ class WebSocketClient {
       selectedBox?: number[] | null;
       boardAnswer?: string;
       language?: AppLanguage;
+      playhead_commit?: PlayheadCommitPayload;
     } = {}
   ): void {
     this.send("RESUME_LESSON", {
@@ -221,6 +223,7 @@ class WebSocketClient {
       selected_box: options.selectedBox || undefined,
       board_answer: options.boardAnswer || "",
       language: options.language || getStoredAppLanguage(),
+      ...(options.playhead_commit ? { playhead_commit: options.playhead_commit } : {}),
     });
   }
 
@@ -251,6 +254,7 @@ class WebSocketClient {
     board_context?: Record<string, unknown>;
     focused_element_id?: string;
     language?: AppLanguage;
+    playhead_commit?: PlayheadCommitPayload;
   }): void {
     this.send("CHAT_STREAM", {
       query: payload.query,
@@ -265,6 +269,7 @@ class WebSocketClient {
       board_context: payload.board_context || {},
       focused_element_id: payload.focused_element_id || "",
       language: payload.language || getStoredAppLanguage(),
+      ...(payload.playhead_commit ? { playhead_commit: payload.playhead_commit } : {}),
     });
   }
 

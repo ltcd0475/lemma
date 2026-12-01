@@ -1,23 +1,17 @@
 import React, { useState } from "react";
 import {
   AlertCircle,
-  BookOpen,
   Brain,
-  Check,
   CheckCircle2,
-  Circle,
-  CircleDot,
   ClipboardCheck,
   Clock,
   Eye,
   FileText,
-  FlaskConical,
   HelpCircle,
   History,
   Lightbulb,
   Network,
-  PenTool,
-  Play,
+  Plus,
   RefreshCw,
   Sparkles,
   Target,
@@ -37,12 +31,15 @@ import type {
   InteractiveSimulationData,
   KnowledgeGraphData,
   QuizQuestionItem,
+  SectionAgendaItem,
   SectionDetail,
   SourceBriefingData,
+  StageLockMode,
+  StudioTheme,
 } from "../../types";
+import type { GuidedStepperState } from "../../hooks/useGuidedStepper";
 import { FormattedContent } from "../common/FormattedContent";
 import { ChalkboardScratchpad } from "./ChalkboardScratchpad";
-import { CourseOutlinePopover } from "./CourseOutlinePopover";
 import { resolveAssetUrl } from "../../services/api";
 import { useI18n, hasVietnameseDiacritics } from "../../i18n";
 
@@ -52,14 +49,6 @@ const SimulationSandbox = React.lazy(() =>
 
 export type OmniBoardTab = "scratchpad" | "simulation" | "graph" | "quiz";
 
-import {
-  ArrowLeft as CourseBackIcon,
-  FileText as CourseDocIcon,
-  Layers as CourseLayersIcon,
-  Loader2 as CourseLoaderIcon,
-  Plus as CoursePlusIcon,
-  X as CourseRemoveIcon,
-} from "lucide-react";
 import { CourseHubGrid } from "./CourseHubGrid";
 
 interface MainCanvasProps {
@@ -154,6 +143,22 @@ interface MainCanvasProps {
     rating: 1 | 2 | 3 | 4
   ) => Promise<{ boosted_prerequisites?: string[] } | void>;
   onRefreshFsrs?: () => void;
+  stageLock?: StageLockMode;
+  onStageLockChange?: (mode: StageLockMode) => void;
+  sectionAgenda?: SectionAgendaItem[];
+  stepperState?: GuidedStepperState;
+  onAdvanceGate?: () => void;
+  onToggleAutoPlay?: () => void;
+  onToggleStepperPlay?: () => void;
+  onStepPrev?: () => void;
+  onStepNext?: () => void;
+  onSetStepperSpeed?: (speed: 1 | 1.5) => void;
+  onShowAllSteps?: () => void;
+  onBoardHoverFreeze?: (hovering: boolean) => void;
+  onQuickAskOnBoard?: (query: string, focusedItemId?: string) => void;
+  onQuickInputFocusChange?: (focused: boolean, hasDraft: boolean) => void;
+  onFocusStepInComposer?: (item: BoardActionItem) => void;
+  studioTheme?: StudioTheme;
 }
 
 export const MainCanvas: React.FC<MainCanvasProps> = ({
@@ -241,16 +246,52 @@ export const MainCanvas: React.FC<MainCanvasProps> = ({
   onQuizSubModeChange,
   onSubmitFsrsReview,
   onRefreshFsrs,
+  stageLock = "auto",
+  onStageLockChange,
+  sectionAgenda = [],
+  stepperState,
+  onAdvanceGate,
+  onToggleAutoPlay,
+  onToggleStepperPlay,
+  onStepPrev,
+  onStepNext,
+  onSetStepperSpeed,
+  onShowAllSteps,
+  onBoardHoverFreeze,
+  onQuickAskOnBoard,
+  onQuickInputFocusChange,
+  onFocusStepInComposer,
+  studioTheme = "swiss",
 }) => {
   const { lang, tx, resolveConceptLabel, resolveBeatTitle } = useI18n();
-  const [stepIdx, setStepIdx] = useState(0);
+  void selectedDocument;
+  void onStartSubsectionLesson;
   const [selectedNodeId, setSelectedNodeId] = useState<string>("");
   const [quizAnswers, setQuizAnswers] = useState<Record<string, number>>({});
   const [localQuizSubMode, setLocalQuizSubMode] = useState<"quiz" | "fsrs">("quiz");
   const [revealedFsrsConceptId, setRevealedFsrsConceptId] = useState<string | null>(null);
   const [isSubmittingFsrs, setIsSubmittingFsrs] = useState(false);
   const [fsrsFeedbackNotice, setFsrsFeedbackNotice] = useState<string | null>(null);
-  const [confirmRemoveDocId, setConfirmRemoveDocId] = useState<string | null>(null);
+  const [hoveredSegIdx, setHoveredSegIdx] = useState<number | null>(null);
+  const [graphScope, setGraphScope] = useState<"section" | "all">("section");
+
+  // Keep unused-prop compatibility while controls live cleanly in the 48px Whisper Header
+  void isReaderOpen;
+  void onToggleReader;
+  void ingestionStatus;
+  void onSelectSection;
+  void onStartSubsectionInSection;
+  void onPrioritizeSection;
+  void stageLock;
+  void onStageLockChange;
+  void sectionAgenda;
+  void onBackToCourseHub;
+  void onSelectUnifiedSyllabus;
+  void onSelectCourseDoc;
+  void onRemoveCourseDoc;
+  void onDepthModeChange;
+  void onQuickAskOnBoard;
+  void onQuickInputFocusChange;
 
   const effectiveQuizSubMode = quizSubMode ?? localQuizSubMode;
   const setEffectiveQuizSubMode = (mode: "quiz" | "fsrs") => {
@@ -267,8 +308,7 @@ export const MainCanvas: React.FC<MainCanvasProps> = ({
     sections.find((s) => s.section === selectedSection) || sections[0] || null;
 
   const currentSteps = activeSectionDetail?.curriculum_steps || [];
-  const safeStepIdx = currentSteps.length > 0 ? Math.min(stepIdx, currentSteps.length - 1) : 0;
-  const activeStep = currentSteps[safeStepIdx];
+  const activeStep = currentSteps[0];
   const activeSubsections = activeSectionDetail?.subsections || [];
   const activeTeachingBeats = activeSectionDetail?.teaching_beats || [];
   const safeSubIdx =
@@ -278,13 +318,6 @@ export const MainCanvas: React.FC<MainCanvasProps> = ({
       ? Math.max(0, Math.min(activeSession.current_step_idx - 1, Math.max(0, activeTeachingBeats.length - 1)))
       : 0;
 
-  const handleSectionSelect = (sec: string) => {
-    setStepIdx(0);
-    setQuizAnswers({});
-    onSelectSection(sec);
-    onWidgetInteraction("section_picker", { section: sec });
-  };
-
   // Effective view (live vs. Time-Travel historical board snapshot)
   const displayedTab: OmniBoardTab = timeTravelSnapshot
     ? timeTravelSnapshot.activeTab
@@ -293,25 +326,55 @@ export const MainCanvas: React.FC<MainCanvasProps> = ({
     ? timeTravelSnapshot.boardState
     : boardState;
 
-  // Graph node layout coordinates
-  const graphNodes = graphData?.nodes || [];
-  const graphEdges = graphData?.edges || [];
+  // Graph node layout coordinates (section-focused clean DAG when > 12 nodes)
+  const allGraphNodes = graphData?.nodes || [];
+  const allGraphEdges = graphData?.edges || [];
+  const sectionSeedSet = new Set(
+    (activeSectionDetail?.main_entities || []).map((e) => e.trim().toLowerCase()).filter(Boolean)
+  );
+  const sectionCoreIds = new Set<string>();
+  for (const n of allGraphNodes) {
+    const idLow = n.id.toLowerCase();
+    const cLow = (n.canonical_name || "").toLowerCase();
+    const lLow = (n.label || "").toLowerCase();
+    if (sectionSeedSet.has(idLow) || sectionSeedSet.has(cLow) || sectionSeedSet.has(lLow) || n.has_misconception || n.is_paused_target) {
+      sectionCoreIds.add(n.id);
+    }
+  }
+  if (sectionCoreIds.size > 0 && sectionCoreIds.size < 10) {
+    for (const edge of allGraphEdges) {
+      if (sectionCoreIds.size >= 11) break;
+      if (sectionCoreIds.has(edge.source)) sectionCoreIds.add(edge.target);
+      else if (sectionCoreIds.has(edge.target)) sectionCoreIds.add(edge.source);
+    }
+  }
+  const hasFocusedSubset = allGraphNodes.length > 12 && sectionCoreIds.size >= 3;
+  const graphNodes =
+    graphScope === "section" && hasFocusedSubset
+      ? allGraphNodes.filter((n) => sectionCoreIds.has(n.id)).slice(0, 12)
+      : allGraphNodes.slice(0, 24);
+  const visibleIdSet = new Set(graphNodes.map((n) => n.id));
+  const graphEdges = allGraphEdges.filter((e) => visibleIdSet.has(e.source) && visibleIdSet.has(e.target));
+
   const positionedNodes = graphNodes.map((node, idx) => {
     const count = Math.max(1, graphNodes.length);
     const angle = (2 * Math.PI * idx) / count - Math.PI / 2;
-    const ringRadius = count <= 6 ? 130 : 155;
-    const cx = 380 + ringRadius * Math.cos(angle) * (idx % 2 === 0 ? 1.15 : 0.78);
-    const cy = 205 + ringRadius * Math.sin(angle) * (idx % 2 === 0 ? 0.95 : 0.68);
+    const ringRadius = count <= 6 ? 125 : count <= 12 ? 148 : idx % 2 === 0 ? 162 : 98;
+    const cx = 380 + ringRadius * Math.cos(angle) * (count <= 12 ? (idx % 2 === 0 ? 1.12 : 0.84) : 1.08);
+    const cy = 205 + ringRadius * Math.sin(angle) * (count <= 12 ? (idx % 2 === 0 ? 0.92 : 0.74) : 0.88);
     return { ...node, x: cx, y: cy };
   });
   const nodePosMap = new Map(positionedNodes.map((n) => [n.id, n]));
   const selectedGraphNode: GraphNodeItem | null =
-    graphNodes.find((n) => n.id === selectedNodeId) || graphNodes[0] || null;
+    graphNodes.find((n) => n.id === selectedNodeId) ||
+    allGraphNodes.find((n) => n.id === selectedNodeId) ||
+    graphNodes[0] ||
+    null;
   const resolveNodeLabel = (cid: string): string => {
     const clean = cid.trim();
     if (!clean) return clean;
     const low = clean.toLowerCase();
-    const matched = graphNodes.find(
+    const matched = allGraphNodes.find(
       (n) =>
         n.id.toLowerCase() === low ||
         (n.canonical_name || "").toLowerCase() === low ||
@@ -319,24 +382,6 @@ export const MainCanvas: React.FC<MainCanvasProps> = ({
     );
     return matched ? resolveConceptLabel(matched) : clean;
   };
-
-  const tabs: Array<{ id: OmniBoardTab; label: string; icon: React.ReactNode }> = [
-    {
-      id: "scratchpad",
-      label: tx("Bảng", "Board"),
-      icon: <PenTool className="w-3.5 h-3.5" strokeWidth={1.75} />,
-    },
-    {
-      id: "graph",
-      label: tx("Bản đồ", "Graph"),
-      icon: <Network className="w-3.5 h-3.5" strokeWidth={1.75} />,
-    },
-    {
-      id: "quiz",
-      label: tx("Ôn tập", "Review"),
-      icon: <ClipboardCheck className="w-3.5 h-3.5" strokeWidth={1.75} />,
-    },
-  ];
 
   const activeCourse = courses.find((c) => c.course_id === selectedCourseId) || null;
   if (!selectedCourseId && onOpenCourse && onOpenCourseUpload) {
@@ -353,293 +398,12 @@ export const MainCanvas: React.FC<MainCanvasProps> = ({
   }
 
   return (
-    <div className="flex flex-col h-full bg-white">
-      {/* Space 2 Course Workspace Navigation & Multi-File Switcher */}
-      {selectedCourseId && (
-        <div className="px-3.5 py-2 border-b border-[#E2E7F0] bg-[#FAFBFD] flex flex-wrap items-center justify-between gap-2 shrink-0">
-          <div className="flex items-center gap-2 min-w-0">
-            {onBackToCourseHub && (
-              <button
-                type="button"
-                onClick={onBackToCourseHub}
-                className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-white hover:bg-[#EFF6FF] border border-[#E2E7F0] hover:border-[#BFDBFE] text-xs font-semibold text-[#0B0D12] hover:text-[#1D4ED8] whitespace-nowrap transition-colors shrink-0"
-              >
-                <CourseBackIcon className="w-3.5 h-3.5" strokeWidth={1.9} />
-                <span>{tx("Các môn", "Courses")}</span>
-              </button>
-            )}
-            <div className="flex items-center gap-1.5 min-w-0">
-              <CourseLayersIcon className="w-3.5 h-3.5 text-[#1D4ED8] shrink-0" strokeWidth={1.85} />
-              <span
-                className="text-xs font-bold text-[#0B0D12] truncate max-w-[180px] sm:max-w-[260px]"
-                title={activeCourse?.title || selectedDocument}
-              >
-                {activeCourse?.title || selectedDocument}
-              </span>
-            </div>
-          </div>
-
-          <div className="flex items-center gap-1.5 overflow-x-auto max-w-full [scrollbar-width:none] [&::-webkit-scrollbar]:hidden">
-            {onSelectUnifiedSyllabus && (activeCourse?.documents?.length || 0) > 0 && (
-              <button
-                type="button"
-                onClick={() => {
-                  setConfirmRemoveDocId(null);
-                  onSelectUnifiedSyllabus();
-                }}
-                title={tx(
-                  "Giáo án hợp nhất từ tất cả tài liệu trong môn học",
-                  "Unified course syllabus merged across all workspace files"
-                )}
-                className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg border text-xs shrink-0 transition-colors ${
-                  selectedDocument.startsWith("course::")
-                    ? "bg-[#1D4ED8] text-white border-[#1D4ED8] font-semibold"
-                    : "bg-white text-[#1D4ED8] hover:bg-[#EFF6FF] border-[#BFDBFE] font-medium"
-                }`}
-              >
-                <Sparkles className="w-3 h-3 shrink-0" strokeWidth={1.9} />
-                <span>{tx("Giáo án hợp nhất", "Unified Syllabus")}</span>
-              </button>
-            )}
-            {(activeCourse?.documents?.length || 0) > 0 && (
-              <span aria-hidden="true" className="w-px h-4 bg-[#E2E7F0] shrink-0 mx-0.5" />
-            )}
-            {(activeCourse?.documents || []).map((doc) => {
-              const isActiveDoc = !selectedDocument.startsWith("course::") && doc.doc_id === selectedDocument;
-              const isBusyDoc =
-                doc.ingestion_status === "processing" || doc.ingestion_status === "queued";
-              const isConfirmRem = confirmRemoveDocId === doc.doc_id;
-              return (
-                <div
-                  key={doc.doc_id}
-                  className={`inline-flex items-center rounded-lg border text-xs shrink-0 transition-colors ${
-                    isActiveDoc
-                      ? "bg-[#0B0D12] text-white border-[#0B0D12] font-semibold"
-                      : "bg-white text-[#4B5565] hover:text-[#0B0D12] border-[#E2E7F0] hover:border-[#CBD5E1]"
-                  }`}
-                >
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setConfirmRemoveDocId(null);
-                      onSelectCourseDoc?.(doc.doc_id);
-                    }}
-                    title={doc.original_filename || doc.display_name}
-                    className="inline-flex items-center gap-1.5 px-2.5 py-1 max-w-[190px]"
-                  >
-                    {isBusyDoc ? (
-                      <CourseLoaderIcon className="w-3 h-3 animate-spin shrink-0" />
-                    ) : (
-                      <CourseDocIcon className="w-3 h-3 shrink-0" strokeWidth={1.75} />
-                    )}
-                    <span className="truncate">{doc.display_name}</span>
-                  </button>
-                  {onRemoveCourseDoc && !isConfirmRem && (
-                    <button
-                      type="button"
-                      onClick={() => setConfirmRemoveDocId(doc.doc_id)}
-                      title={tx("Xóa file khỏi môn này", "Remove file from course")}
-                      className={`pr-1.5 pl-0.5 py-1 transition-colors ${
-                        isActiveDoc
-                          ? "text-white/70 hover:text-white"
-                          : "text-[#94A3B8] hover:text-[#BE123C]"
-                      }`}
-                    >
-                      <CourseRemoveIcon className="w-3 h-3" strokeWidth={1.9} />
-                    </button>
-                  )}
-                  {onRemoveCourseDoc && isConfirmRem && (
-                    <span className="inline-flex items-center gap-1 pr-1.5 pl-1 border-l border-[#E2E7F0]">
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setConfirmRemoveDocId(null);
-                          void onRemoveCourseDoc(doc.doc_id);
-                        }}
-                        className="px-1.5 py-0.5 rounded bg-[#BE123C] text-white text-[10px] font-semibold"
-                      >
-                        {tx("Xóa", "Del")}
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => setConfirmRemoveDocId(null)}
-                        className="px-1 py-0.5 rounded bg-white text-[#4B5565] text-[10px]"
-                      >
-                        {tx("Hủy", "No")}
-                      </button>
-                    </span>
-                  )}
-                </div>
-              );
-            })}
-
-            {onOpenCourseUpload && (
-              <button
-                type="button"
-                onClick={() => onOpenCourseUpload("add_to_course", selectedCourseId)}
-                className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border border-dashed border-[#CBD5E1] hover:border-[#1D4ED8] bg-white hover:bg-[#EFF6FF] text-xs font-medium text-[#1D4ED8] whitespace-nowrap shrink-0 transition-colors"
-              >
-                <CoursePlusIcon className="w-3 h-3" strokeWidth={2} />
-                <span>{tx("Thêm file", "Add file")}</span>
-              </button>
-            )}
-          </div>
-        </div>
-      )}
-
-      {/* Omni-Board Top Surface Switcher & Lesson Actions */}
-      <div className="flex flex-wrap items-center justify-between gap-2 px-3.5 py-2.5 border-b border-[#E2E7F0]">
-        <nav aria-label={tx("Chế độ bảng", "Workspace Mode")} className="flex flex-wrap items-center gap-1.5">
-          {tabs.map((t) => (
-            <button
-              key={t.id}
-              type="button"
-              onClick={() => {
-                if (timeTravelSnapshot) onExitTimeTravel();
-                onOmniTabChange(t.id);
-              }}
-              className={`flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-[11px] whitespace-nowrap transition-all duration-150 ${
-                displayedTab === t.id
-                  ? "bg-[#0B0D12] text-white font-semibold shadow-bezel"
-                  : "bg-[#F1F5F9] text-[#4B5565] hover:text-[#0B0D12] font-medium"
-              }`}
-            >
-              {t.icon}
-              <span>{t.label}</span>
-              {t.id === "quiz" && effectiveDueCount > 0 && (
-                <span
-                  className={`px-1.5 py-0.2 rounded-full text-[11px] font-mono tabular-nums ${
-                    displayedTab === "quiz"
-                      ? "bg-[#2563EB] text-white"
-                      : "bg-[#DBEAFE] text-[#1D4ED8]"
-                  }`}
-                >
-                  {effectiveDueCount}
-                </span>
-              )}
-            </button>
-          ))}
-        </nav>
-
-        <div className="flex flex-wrap items-center gap-1.5">
-          <CourseOutlinePopover
-            tableOfContents={documentDetails?.table_of_contents || {}}
-            sections={sections}
-            selectedSection={selectedSection}
-            activeSubsectionIdx={safeSubIdx}
-            completedSubKeys={completedSubKeys}
-            fileName={documentDetails?.file_name || selectedDocument || ""}
-            displayTitle={activeCourse?.title || undefined}
-            ingestionStatus={ingestionStatus}
-            progress={documentDetails?.progress}
-            onSelectSection={handleSectionSelect}
-            onSelectSubsection={(sec, subIdx) => {
-              onSelectSubsection?.(sec, subIdx);
-            }}
-            onStartSubsectionLesson={(sec, subIdx) => {
-              onStartSubsectionInSection?.(sec, subIdx);
-            }}
-            onPrioritizeSection={onPrioritizeSection}
-          />
-
-          <button
-            type="button"
-            disabled={!selectedSection || sections.length === 0}
-            onClick={onToggleReader}
-            className={`flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border text-[11px] font-semibold whitespace-nowrap transition-all duration-150 active:scale-[0.985] disabled:opacity-40 ${
-              isReaderOpen
-                ? "bg-[#EFF6FF] border-[#2563EB] text-[#1D4ED8]"
-                : "bg-white border-[#CBD5E1] text-[#0B0D12] hover:bg-[#F5F7FA]"
-            }`}
-            title={tx("Mở Sách giáo trình song song", "Toggle Reference Textbook Reader")}
-          >
-            <BookOpen className="w-3.5 h-3.5" strokeWidth={1.75} />
-            <span>{isReaderOpen ? tx("Đóng Sách", "Close Text") : tx("Sách", "Text")}</span>
-          </button>
-
-          <button
-            type="button"
-            disabled={!selectedSection || isLoadingSimulation}
-            onClick={() => {
-              if (onSpawnBoardSimulation) {
-                onSpawnBoardSimulation();
-              } else {
-                onOmniTabChange("simulation");
-                onGenerateSimulation();
-              }
-            }}
-            className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-white hover:bg-[#F5F7FA] border border-[#CBD5E1] text-[11px] font-semibold text-[#0B0D12] whitespace-nowrap transition-all duration-150 active:scale-[0.985] disabled:opacity-40"
-          >
-            <FlaskConical className="w-3.5 h-3.5 text-[#1D4ED8]" strokeWidth={1.75} />
-            <span>
-              {isLoadingSimulation ? tx("Đang dựng...", "Building...") : tx("Mô phỏng", "Simulate")}
-            </span>
-          </button>
-
-          {onDepthModeChange && (
-            <div
-              role="group"
-              aria-label={tx("Chế độ độ sâu bài giảng", "Lesson depth mode")}
-              className="inline-flex items-center p-0.5 rounded-lg bg-[#F1F5F9]"
-            >
-              <button
-                type="button"
-                onClick={() => onDepthModeChange("deep")}
-                title={tx(
-                  "Chuyên sâu: Giảng cặn kẽ từng chặng, giải nghĩa ký hiệu, biến đổi từng dòng và có ví dụ áp dụng",
-                  "Deep: Detailed beat-by-beat derivation, symbol breakdown, and worked examples"
-                )}
-                className={`px-2 py-1 rounded-md text-[11px] whitespace-nowrap transition-all duration-150 ${
-                  depthMode === "deep"
-                    ? "bg-white text-[#0B0D12] font-semibold shadow-sm"
-                    : "text-[#4B5565] hover:text-[#0B0D12] font-medium"
-                }`}
-              >
-                {tx("Chuyên sâu", "Deep")}
-              </button>
-              <button
-                type="button"
-                onClick={() => onDepthModeChange("express")}
-                title={tx(
-                  "Cấp tốc: Tóm lược trực giác cốt lõi, công thức đóng khung và 1 bài tập chốt mục trên 1 tờ bảng",
-                  "Express: Concise core intuition, boxed formulas, and one wrap-up exercise on 1 sheet"
-                )}
-                className={`px-2 py-1 rounded-md text-[11px] whitespace-nowrap transition-all duration-150 ${
-                  depthMode === "express"
-                    ? "bg-white text-[#1D4ED8] font-semibold shadow-sm"
-                    : "text-[#4B5565] hover:text-[#0B0D12] font-medium"
-                }`}
-              >
-                {tx("Cấp tốc", "Express")}
-              </button>
-            </div>
-          )}
-
-          <button
-            type="button"
-            disabled={!selectedSection}
-            onClick={() => onStartLesson(activeStep)}
-            className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#1D4ED8] hover:bg-[#1E40AF] text-[11px] font-semibold text-white whitespace-nowrap transition-all duration-150 active:scale-[0.985] disabled:opacity-40"
-          >
-            <Play className="w-3.5 h-3.5" strokeWidth={2} />
-            <span>
-              {depthMode === "express"
-                ? tx("Giảng cấp tốc", "Express Teach")
-                : activeSubsections.length >= 2
-                  ? `${tx("Giảng", "Teach")} ${safeSubIdx + 1}/${activeSubsections.length}`
-                  : activeTeachingBeats.length >= 2
-                    ? tx(`Giảng (${activeTeachingBeats.length} chặng)`, `Teach (${activeTeachingBeats.length} beats)`)
-                    : tx("Giảng bài", "Start Lesson")}
-            </span>
-          </button>
-        </div>
-      </div>
-
+    <div className="flex flex-col h-full bg-[var(--surface-primary)]">
       {/* Time-Travel Snapshot Banner */}
       {timeTravelSnapshot && (
-        <div className="px-4 py-2 bg-[#EFF6FF] border-b border-[#BFDBFE] flex items-center justify-between gap-2 text-xs text-[#1E3A8A]">
+        <div className="px-4 py-2 bg-[var(--accent-soft)] border-b border-[var(--accent-border)] flex items-center justify-between gap-2 text-xs text-[var(--ink-primary)] shrink-0">
           <div className="flex items-center gap-2">
-            <History className="w-4 h-4 text-[#1D4ED8] shrink-0" strokeWidth={1.75} />
+            <History className="w-4 h-4 text-[var(--accent-ink)] shrink-0" strokeWidth={1.75} />
             <span>
               <strong>{tx("Chế độ Du hành Thời gian:", "Time-Travel View:")}</strong>{" "}
               {tx("Đang xem lại mặt bảng lúc", "Inspecting board snapshot from")}{" "}
@@ -651,7 +415,7 @@ export const MainCanvas: React.FC<MainCanvasProps> = ({
           <button
             type="button"
             onClick={onExitTimeTravel}
-            className="px-2.5 py-1 rounded-lg bg-[#0B0D12] hover:bg-[#1E293B] text-[11px] font-semibold text-white whitespace-nowrap"
+            className="px-2.5 py-1 rounded-full bg-[var(--ink-primary)] text-[11px] font-semibold text-[var(--surface-primary)] whitespace-nowrap"
           >
             {tx("Quay về bảng hiện tại", "Return to Live Board")}
           </button>
@@ -662,37 +426,37 @@ export const MainCanvas: React.FC<MainCanvasProps> = ({
       <div
         className={`relative flex-1 min-h-0 flex flex-col ${
           displayedTab === "scratchpad"
-            ? "bg-white"
-            : "p-3.5 overflow-y-auto bg-[#FAFBFD]"
+            ? "bg-[var(--surface-primary)]"
+            : "p-4 overflow-y-auto bg-[var(--bg-canvas)]"
         }`}
       >
         {activeFeedback && (
           <div
-            className={`px-3.5 py-1.5 rounded-xl bg-[#EFF6FF] border border-[#BFDBFE] text-[#1E3A8A] text-xs font-medium inline-flex items-center gap-2 self-start ${
-              displayedTab === "scratchpad" ? "mx-3.5 mt-2.5" : "mb-3"
+            className={`px-3.5 py-1.5 rounded-full bg-[var(--accent-soft)] border border-[var(--accent-border)] text-[var(--accent-ink)] text-xs font-medium inline-flex items-center gap-2 self-start ${
+              displayedTab === "scratchpad" ? "mx-4 mt-2.5" : "mb-3"
             }`}
           >
-            <Sparkles className="w-3.5 h-3.5 text-[#1D4ED8]" strokeWidth={1.75} />
+            <Sparkles className="w-3.5 h-3.5 shrink-0" strokeWidth={1.75} />
             <span>{activeFeedback}</span>
           </div>
         )}
 
-        {/* SURFACE 1: LIVE UNIFIED WHITEBOARD SCRATCHPAD */}
+        {/* SURFACE 1: LIVE UNIFIED MONOGRAPH CHALKBOARD */}
         {displayedTab === "scratchpad" && (
           activeCourse && activeCourse.documents.length === 0 ? (
-            <div className="flex-1 min-h-0 flex items-center justify-center p-6 bg-[#FAFBFD]">
-              <div className="max-w-md w-full rounded-2xl bg-white border border-[#E2E7F0] p-7 text-center space-y-3.5 shadow-[0_1px_2px_rgba(11,13,18,0.03)]">
-                <div className="w-11 h-11 rounded-xl bg-[#EFF6FF] border border-[#BFDBFE] text-[#1D4ED8] flex items-center justify-center mx-auto">
-                  <CourseDocIcon className="w-5 h-5" strokeWidth={1.75} />
+            <div className="flex-1 min-h-0 flex items-center justify-center p-6 bg-[var(--bg-canvas)]">
+              <div className="max-w-md w-full rounded-2xl bg-[var(--surface-elevated)] border border-[var(--border-hairline)] p-7 text-center space-y-3.5">
+                <div className="w-11 h-11 rounded-xl bg-[var(--accent-soft)] border border-[var(--accent-border)] text-[var(--accent-ink)] flex items-center justify-center mx-auto">
+                  <FileText className="w-5 h-5" strokeWidth={1.75} />
                 </div>
                 <div className="space-y-1">
-                  <h3 className="text-sm font-bold text-[#0B0D12]">
+                  <h3 className="text-base font-monograph font-medium text-[var(--ink-primary)]">
                     {tx(
                       `Workspace "${activeCourse.title}" chưa có tài liệu`,
                       `"${activeCourse.title}" workspace has no files yet`
                     )}
                   </h3>
-                  <p className="text-xs text-[#4B5565] leading-relaxed">
+                  <p className="text-xs text-[var(--ink-muted)] leading-relaxed">
                     {tx(
                       "Thêm giáo trình, slide bài giảng hoặc ghi chú (.pdf, .md, .docx, .pptx) vào môn này để hệ thống tự dựng Mục lục, Knowledge Graph và Bảng nháp.",
                       "Add textbooks, slides, or notes (.pdf, .md, .docx, .pptx) to this course to build its curriculum outline, Knowledge Graph, and Chalkboard."
@@ -703,9 +467,9 @@ export const MainCanvas: React.FC<MainCanvasProps> = ({
                   <button
                     type="button"
                     onClick={() => onOpenCourseUpload("add_to_course", selectedCourseId)}
-                    className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-[#0B0D12] hover:bg-[#1D4ED8] text-white text-xs font-semibold transition-colors"
+                    className="inline-flex items-center gap-1.5 px-4 py-2 rounded-full bg-[var(--ink-primary)] text-[var(--surface-primary)] text-xs font-semibold transition-opacity hover:opacity-90"
                   >
-                    <CoursePlusIcon className="w-3.5 h-3.5" strokeWidth={2} />
+                    <Plus className="w-3.5 h-3.5" strokeWidth={2} />
                     <span>{tx("Nạp tài liệu vào môn này", "Add files to this course")}</span>
                   </button>
                 )}
@@ -713,125 +477,93 @@ export const MainCanvas: React.FC<MainCanvasProps> = ({
             </div>
           ) : (
           <div className="flex flex-col flex-1 min-h-0">
-            {activeSubsections.length >= 2 && !timeTravelSnapshot && (
-              <div className="px-3.5 py-2 border-b border-[#E2E7F0] bg-[#FAFBFD] flex items-center gap-1.5 overflow-x-auto shrink-0">
-                <span className="text-[11px] font-semibold text-[#4B5565] shrink-0 mr-1">
-                  {tx("Chặng tiểu mục:", "Subsections:")}
-                </span>
-                {activeSubsections.map((sub, sIdx) => {
-                  const isCurrent = sIdx === safeSubIdx;
-                  const isCompleted = completedSubKeys.includes(
-                    `${documentDetails?.file_name || ""}::${selectedSection}::${sub.sub_id}`
-                  );
-                  return (
-                    <div
-                      key={sub.sub_id || sIdx}
-                      className={`inline-flex items-center gap-1.5 rounded-xl border px-2.5 py-1 text-[11px] shrink-0 transition-all ${
-                        isCurrent
-                          ? "bg-[#EFF6FF] border-[#2563EB] text-[#1E3A8A] font-semibold"
-                          : isCompleted
-                            ? "bg-[#F0FDF4] border-[#BBF7D0] text-[#15803D]"
-                            : "bg-white border-[#E2E7F0] text-[#4B5565] hover:text-[#0B0D12] hover:border-[#CBD5E1]"
-                      }`}
-                    >
-                      <button
-                        type="button"
-                        onClick={() => onSelectSubsection?.(selectedSection, sIdx)}
-                        className="flex items-center gap-1.5 text-left"
-                        title={
-                          sub.start_page != null
-                            ? `${sub.title} (${tx("Trang", "Page")} ${sub.start_page})`
-                            : sub.title
-                        }
-                      >
-                        {isCompleted ? (
-                          <Check className="w-3 h-3 text-[#15803D] shrink-0" strokeWidth={2} />
-                        ) : isCurrent ? (
-                          <CircleDot className="w-3 h-3 text-[#1D4ED8] shrink-0" strokeWidth={2} />
-                        ) : (
-                          <Circle className="w-3 h-3 text-[#94A3B8] shrink-0" strokeWidth={1.75} />
-                        )}
-                        <span className="max-w-[165px] truncate">{sub.title}</span>
-                        {sub.start_page != null && (
-                          <span className="text-[11px] font-mono tabular-nums text-[#1D4ED8]">
-                            {tx("Tr.", "p.")}{sub.start_page}
-                          </span>
-                        )}
-                      </button>
-                      {onStartSubsectionLesson && (
-                        <button
-                          type="button"
-                          onClick={() =>
-                            onStartSubsectionLesson(sIdx, sIdx > 0 && boardState.sheets.length > 0)
-                          }
-                          title={
-                            sIdx > 0 && boardState.sheets.length > 0
-                              ? tx(
-                                  `Giảng tiếp "${sub.title}" trên tờ nháp mới`,
-                                  `Continue teaching "${sub.title}" on a new sheet`
-                                )
-                              : tx(`Bắt đầu giảng từ "${sub.title}"`, `Start teaching "${sub.title}"`)
-                          }
-                          className="p-0.5 rounded bg-[#0B0D12] hover:bg-[#1D4ED8] text-white transition-colors"
-                        >
-                          <Play className="w-2.5 h-2.5" strokeWidth={2} />
-                        </button>
-                      )}
-                    </div>
-                  );
-                })}
-              </div>
-            )}
+            {/* 3px Interactive Beat / Subsection Progress Hairline */}
+            {!timeTravelSnapshot &&
+              (activeSubsections.length >= 2 ||
+                (depthMode === "deep" && activeTeachingBeats.length >= 2)) && (
+                <div
+                  className="relative group/hairline shrink-0"
+                  onMouseLeave={() => setHoveredSegIdx(null)}
+                >
+                  <div className="flex items-stretch gap-0.5 h-[3px] w-full bg-[var(--surface-primary)]">
+                    {activeSubsections.length >= 2
+                      ? activeSubsections.map((sub, sIdx) => {
+                          const isCurrent = sIdx === safeSubIdx;
+                          const isCompleted = completedSubKeys.includes(
+                            `${documentDetails?.file_name || ""}::${selectedSection}::${sub.sub_id}`
+                          );
+                          return (
+                            <button
+                              key={sub.sub_id || sIdx}
+                              type="button"
+                              onMouseEnter={() => setHoveredSegIdx(sIdx)}
+                              onClick={() => onSelectSubsection?.(selectedSection, sIdx)}
+                              aria-label={`${sIdx + 1}/${activeSubsections.length}: ${sub.title}`}
+                              className={`flex-1 h-full transition-colors cursor-pointer ${
+                                isCurrent
+                                  ? "bg-[var(--accent-primary)]"
+                                  : isCompleted
+                                    ? "bg-[#15803D]"
+                                    : "bg-[var(--border-hairline)] hover:bg-[var(--border-strong)]"
+                              }`}
+                            />
+                          );
+                        })
+                      : activeTeachingBeats.map((beat, bIdx) => {
+                          const isCompletedSection = Boolean(activeSectionDetail?.handover);
+                          const isDoneBeat =
+                            isCompletedSection ||
+                            Boolean(
+                              activeSession &&
+                                activeSession.section === selectedSection &&
+                                bIdx < activeSession.current_step_idx - 1
+                            );
+                          const isCurrentBeat =
+                            !isCompletedSection &&
+                            (activeSession?.section === selectedSection
+                              ? bIdx === activeBeatIdx
+                              : bIdx === 0);
+                          const beatLabel = resolveBeatTitle(beat, bIdx + 1);
+                          return (
+                            <div
+                              key={beat.beat_id || bIdx}
+                              onMouseEnter={() => setHoveredSegIdx(bIdx)}
+                              title={`${bIdx + 1}/${activeTeachingBeats.length}: ${beatLabel}`}
+                              className={`flex-1 h-full transition-colors ${
+                                isCurrentBeat
+                                  ? "bg-[var(--accent-primary)]"
+                                  : isDoneBeat
+                                    ? "bg-[#15803D]"
+                                    : "bg-[var(--border-hairline)]"
+                              }`}
+                            />
+                          );
+                        })}
+                  </div>
 
-            {activeSubsections.length < 2 &&
-              depthMode === "deep" &&
-              activeTeachingBeats.length >= 2 &&
-              !timeTravelSnapshot && (
-                <div className="px-3.5 py-2 border-b border-[#E2E7F0] bg-[#FAFBFD] flex items-center gap-1.5 overflow-x-auto shrink-0">
-                  <span className="text-xs font-semibold text-[#4B5565] shrink-0 mr-1">
-                    {tx("Chặng chuyên sâu:", "Deep Beats:")}
-                  </span>
-                  {activeTeachingBeats.map((beat, bIdx) => {
-                    const isCompletedSection = Boolean(activeSectionDetail?.handover);
-                    const isDoneBeat =
-                      isCompletedSection ||
-                      Boolean(
-                        activeSession &&
-                          activeSession.section === selectedSection &&
-                          bIdx < activeSession.current_step_idx - 1
-                      );
-                    const isCurrentBeat =
-                      !isCompletedSection &&
-                      (activeSession?.section === selectedSection
-                        ? bIdx === activeBeatIdx
-                        : bIdx === 0);
-                    const beatLabel = resolveBeatTitle(beat, bIdx + 1);
-                    return (
-                      <div
-                        key={beat.beat_id || bIdx}
-                        className={`inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1 text-xs shrink-0 ${
-                          isCurrentBeat
-                            ? "bg-[#EFF6FF] text-[#1D4ED8] font-semibold"
-                            : isDoneBeat
-                              ? "bg-[#F0FDF4] text-[#15803D] font-medium"
-                              : "bg-white text-[#4B5565]"
-                        }`}
-                        title={`${beatLabel}${beat.start_page != null ? ` (${tx("Tr.", "p.")}${beat.start_page})` : ""}`}
-                      >
-                        {isDoneBeat ? (
-                          <Check className="w-3 h-3 text-[#15803D] shrink-0" strokeWidth={2} />
-                        ) : isCurrentBeat ? (
-                          <CircleDot className="w-3 h-3 text-[#1D4ED8] shrink-0" strokeWidth={2} />
-                        ) : (
-                          <Circle className="w-3 h-3 text-[#94A3B8] shrink-0" strokeWidth={1.75} />
-                        )}
-                        <span className="font-mono tabular-nums">
-                          {bIdx + 1}/{activeTeachingBeats.length}
-                        </span>
-                        <span className="max-w-[170px] truncate">{beatLabel}</span>
-                      </div>
-                    );
-                  })}
+                  {hoveredSegIdx !== null && (
+                    <div className="pointer-events-none absolute top-2 left-1/2 -translate-x-1/2 z-30 px-2.5 py-1 rounded-full bg-[var(--surface-elevated)] border border-[var(--border-hairline)] shadow-sm text-[11px] font-medium text-[var(--ink-primary)] whitespace-nowrap flex items-center gap-1.5">
+                      {activeSubsections.length >= 2 && activeSubsections[hoveredSegIdx] ? (
+                        <>
+                          <span className="font-mono tabular-nums text-[var(--accent-ink)] font-semibold">
+                            {hoveredSegIdx + 1}/{activeSubsections.length}
+                          </span>
+                          <span className="truncate max-w-[260px]">
+                            {activeSubsections[hoveredSegIdx].title}
+                          </span>
+                        </>
+                      ) : activeTeachingBeats[hoveredSegIdx] ? (
+                        <>
+                          <span className="font-mono tabular-nums text-[var(--accent-ink)] font-semibold">
+                            {tx("Chặng", "Beat")} {hoveredSegIdx + 1}/{activeTeachingBeats.length}
+                          </span>
+                          <span className="truncate max-w-[260px]">
+                            {resolveBeatTitle(activeTeachingBeats[hoveredSegIdx], hoveredSegIdx + 1)}
+                          </span>
+                        </>
+                      ) : null}
+                    </div>
+                  )}
                 </div>
               )}
 
@@ -869,6 +601,17 @@ export const MainCanvas: React.FC<MainCanvasProps> = ({
                 isAmbientChecking={isAmbientChecking}
                 onScratchpadIdleWatch={onScratchpadIdleWatch}
                 onCheckpointStruggle={onCheckpointStruggle}
+                stepperState={stepperState}
+                onAdvanceGate={onAdvanceGate}
+                onToggleAutoPlay={onToggleAutoPlay}
+                onToggleStepperPlay={onToggleStepperPlay}
+                onStepPrev={onStepPrev}
+                onStepNext={onStepNext}
+                onSetStepperSpeed={onSetStepperSpeed}
+                onShowAllSteps={onShowAllSteps}
+                onBoardHoverFreeze={onBoardHoverFreeze}
+                onFocusStepInComposer={onFocusStepInComposer}
+                studioTheme={studioTheme}
               />
             </div>
           </div>
@@ -937,12 +680,40 @@ export const MainCanvas: React.FC<MainCanvasProps> = ({
                 {/* Interactive SVG DAG */}
                 <div className="lg:col-span-2 rounded-2xl bg-white border border-[#E2E7F0] p-4 flex flex-col">
                   <div className="flex flex-wrap items-center justify-between gap-2 text-xs pb-3 border-b border-[#E2E7F0] text-[#4B5565]">
-                    <span className="font-semibold text-[#0B0D12] tabular-nums">
-                      {tx(
-                        `Bản đồ khái niệm (${graphNodes.length} nút · ${graphEdges.length} liên kết)`,
-                        `Concept Graph (${graphNodes.length} nodes · ${graphEdges.length} edges)`
+                    <div className="flex items-center gap-2">
+                      <span className="font-semibold text-[#0B0D12] tabular-nums">
+                        {tx(
+                          `Bản đồ khái niệm (${graphNodes.length}/${allGraphNodes.length} nút · ${graphEdges.length} liên kết)`,
+                          `Concept Graph (${graphNodes.length}/${allGraphNodes.length} nodes · ${graphEdges.length} edges)`
+                        )}
+                      </span>
+                      {hasFocusedSubset && (
+                        <div className="inline-flex items-center p-0.5 rounded-lg bg-[#F1F5F9] text-[11px]">
+                          <button
+                            type="button"
+                            onClick={() => setGraphScope("section")}
+                            className={`px-2 py-0.5 rounded-md transition-colors ${
+                              graphScope === "section"
+                                ? "bg-white text-[#0B0D12] font-semibold shadow-sm"
+                                : "text-[#4B5565] hover:text-[#0B0D12]"
+                            }`}
+                          >
+                            {tx("Mục đang học", "Active Section")}
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setGraphScope("all")}
+                            className={`px-2 py-0.5 rounded-md transition-colors ${
+                              graphScope === "all"
+                                ? "bg-white text-[#0B0D12] font-semibold shadow-sm"
+                                : "text-[#4B5565] hover:text-[#0B0D12]"
+                            }`}
+                          >
+                            {tx("Mở rộng", "Overview")}
+                          </button>
+                        </div>
                       )}
-                    </span>
+                    </div>
                     <div className="flex flex-wrap items-center gap-3 text-[11px]">
                       <span className="flex items-center gap-1.5 text-[#15803D] font-medium">
                         <span className="w-2.5 h-2.5 rounded-full bg-[#15803D]" />{" "}
@@ -1068,7 +839,9 @@ export const MainCanvas: React.FC<MainCanvasProps> = ({
                 <div className="rounded-2xl bg-white border border-[#E2E7F0] p-4 flex flex-col justify-between space-y-4">
                   {selectedGraphNode ? (() => {
                     const selectedLabel = resolveConceptLabel(selectedGraphNode);
-                    const viSubLabel = (selectedGraphNode.display_label || selectedGraphNode.label || "").trim();
+                    const visibleAliases = (selectedGraphNode.aliases || []).filter(
+                      (a) => lang !== "en" || !hasVietnameseDiacritics(a)
+                    );
                     return (
                     <>
                       <div className="space-y-3">
@@ -1111,17 +884,6 @@ export const MainCanvas: React.FC<MainCanvasProps> = ({
                             </div>
                           )}
 
-                        {lang === "en" &&
-                          viSubLabel &&
-                          viSubLabel !== selectedLabel &&
-                          hasVietnameseDiacritics(viSubLabel) && (
-                            <div>
-                              <span className="inline-block px-2 py-0.5 rounded-md bg-[#F8FAFC] border border-[#E2E7F0] text-[11px] font-mono text-[#4B5565]">
-                                VI: {viSubLabel}
-                              </span>
-                            </div>
-                          )}
-
                         <p className="text-xs text-[#4B5565] leading-relaxed">
                           {selectedGraphNode.title ||
                             tx(
@@ -1155,13 +917,13 @@ export const MainCanvas: React.FC<MainCanvasProps> = ({
                           </div>
                         )}
 
-                        {selectedGraphNode.aliases && selectedGraphNode.aliases.length > 0 && (
+                        {visibleAliases.length > 0 && (
                           <div>
                             <span className="text-[11px] text-[#697586] block mb-1.5">
                               {tx("Tên gọi khác / Từ đồng nghĩa", "Aliases / Synonyms")}
                             </span>
                             <div className="flex flex-wrap gap-1">
-                              {selectedGraphNode.aliases.map((a) => (
+                              {visibleAliases.map((a) => (
                                 <span
                                   key={a}
                                   className="px-2 py-0.5 rounded-md bg-[#F8FAFC] border border-[#E2E7F0] text-[11px] text-[#4B5565]"

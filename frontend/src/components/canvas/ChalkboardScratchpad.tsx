@@ -2,9 +2,12 @@ import React, { useEffect, useId, useMemo, useRef, useState } from "react";
 import {
   AlertTriangle,
   ArrowDown,
+  ArrowRight,
   BookOpen,
   Camera,
   CheckCircle2,
+  ChevronDown,
+  ChevronLeft,
   ChevronRight,
   CircleDot,
   Edit3,
@@ -17,11 +20,13 @@ import {
   Image as ImageIcon,
   Lightbulb,
   MapPin,
+  Pause,
   PenTool,
   Play,
   Plus,
   Scissors,
   Send,
+  SkipForward,
   Sparkles,
   Table2,
   Target,
@@ -36,11 +41,19 @@ import type {
   BoardStateData,
   GraphNodeItem,
   SectionDetail,
+  StudioTheme,
   VisualActionPayload,
   VisualFigure,
 } from "../../types";
+import type { GuidedStepperState } from "../../hooks/useGuidedStepper";
 import { FormattedContent } from "../common/FormattedContent";
 import { KatexMath } from "../common/KatexMath";
+import {
+  DiagramFlowCard,
+  MathPlotCard,
+  MatrixOpCard,
+  VectorSpaceCard,
+} from "./BoardVisualRenderers";
 import { useI18n } from "../../i18n";
 
 const SimulationSandbox = React.lazy(() =>
@@ -84,6 +97,19 @@ interface ChalkboardScratchpadProps {
   isAmbientChecking?: boolean;
   onScratchpadIdleWatch?: (sheetId: string, inkSnapshotB64?: string) => void;
   onCheckpointStruggle?: (blankId: string) => void;
+  stepperState?: GuidedStepperState;
+  onAdvanceGate?: () => void;
+  onToggleAutoPlay?: () => void;
+  onToggleStepperPlay?: () => void;
+  onStepPrev?: () => void;
+  onStepNext?: () => void;
+  onSetStepperSpeed?: (speed: 1 | 1.5) => void;
+  onShowAllSteps?: () => void;
+  onBoardHoverFreeze?: (hovering: boolean) => void;
+  onQuickAskOnBoard?: (query: string, focusedItemId?: string) => void;
+  onQuickInputFocusChange?: (focused: boolean, hasDraft: boolean) => void;
+  onFocusStepInComposer?: (item: BoardActionItem) => void;
+  studioTheme?: StudioTheme;
 }
 
 function clamp1000(val: number): number {
@@ -116,6 +142,7 @@ interface PinnedFigureCardProps {
   onSelectSocraticBox?: (box: number[]) => void;
   onToggleSelect: () => void;
   onAskBoardElement: (item: BoardActionItem, customQuestion?: string) => void;
+  onFocusStepInComposer?: (item: BoardActionItem) => void;
   onAskFigureInk?: (annotatedImageB64: string, figureId: string) => void;
   onJumpToSource?: (opts: { section?: string; pageNumber?: number; sourceFile?: string }) => void;
 }
@@ -129,6 +156,7 @@ const PinnedFigureCard: React.FC<PinnedFigureCardProps> = ({
   onSelectSocraticBox,
   onToggleSelect,
   onAskBoardElement,
+  onFocusStepInComposer,
   onAskFigureInk,
   onJumpToSource,
 }) => {
@@ -141,7 +169,6 @@ const PinnedFigureCard: React.FC<PinnedFigureCardProps> = ({
   const [figPenColor, setFigPenColor] = useState("#1D4ED8");
   const [figHasInk, setFigHasInk] = useState(false);
   const [previewVis, setPreviewVis] = useState<VisualActionPayload | null>(null);
-  const [customQ, setCustomQ] = useState("");
   const [naturalDims, setNaturalDims] = useState<{ w: number; h: number }>({ w: 800, h: 1100 });
 
   const stageRef = useRef<HTMLDivElement | null>(null);
@@ -242,21 +269,22 @@ const PinnedFigureCard: React.FC<PinnedFigureCardProps> = ({
 
   return (
     <div
-      className={`p-4 rounded-2xl border space-y-3 transition-all ${isSocraticTarget
-          ? "bg-[#EFF6FF]/60 border-[#2563EB] ring-2 ring-[#2563EB]/20"
-          : isSelected
-            ? "bg-white border-[#2563EB] ring-2 ring-[#2563EB]/15"
-            : "bg-white border-[#CBD5E1]"
-        }`}
+      onClick={onToggleSelect}
+      className={`group rounded-2xl border space-y-3 transition-all cursor-pointer ${
+        isSocraticTarget || isSelected
+          ? "p-4 bg-[var(--surface-elevated)] border-[var(--accent-border)] shadow-[var(--active-card-shadow)]"
+          : "p-3.5 border-transparent bg-transparent hover:bg-[var(--surface-subtle)]/70"
+      }`}
     >
       {/* Header */}
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div className="flex items-center gap-2 min-w-0">
           <span
-            className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[11px] font-semibold border ${isStudentCrop
-                ? "bg-[#0B0D12] border-[#0B0D12] text-white"
-                : "bg-[#EFF6FF] border-[#BFDBFE] text-[#1D4ED8]"
-              }`}
+            className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-medium ${
+              isStudentCrop
+                ? "bg-[var(--ink-primary)] text-[var(--surface-primary)]"
+                : "bg-[var(--accent-soft)] text-[var(--accent-ink)]"
+            }`}
           >
             {isStudentCrop ? (
               <Scissors className="w-3 h-3" strokeWidth={1.75} />
@@ -265,12 +293,15 @@ const PinnedFigureCard: React.FC<PinnedFigureCardProps> = ({
             )}
             <span>{isStudentCrop ? tx("Vùng PDF em cắt", "Your PDF Crop") : tx("Hình minh họa", "Figure")}</span>
           </span>
-          <h5 className="text-xs font-bold text-[#0B0D12] truncate">
+          <h5 className="text-xs font-semibold text-[var(--ink-primary)] truncate">
             {item.title || matchedFig?.title || tx("Hình minh họa", "Figure")}
           </h5>
         </div>
 
-        <div className="flex items-center gap-1.5">
+        <div
+          onClick={(e) => e.stopPropagation()}
+          className="flex items-center gap-1 opacity-0 group-hover:opacity-100 focus-within:opacity-100 transition-opacity"
+        >
           {(pageNum || item.section_ref) && onJumpToSource && (
             <button
               type="button"
@@ -281,10 +312,10 @@ const PinnedFigureCard: React.FC<PinnedFigureCardProps> = ({
                   sourceFile: item.source_file || matchedFig?.source_file || undefined,
                 })
               }
-              className="inline-flex items-center gap-1 px-2 py-0.5 rounded-lg bg-[#EFF6FF] hover:bg-[#1D4ED8] border border-[#BFDBFE] text-[11px] font-medium text-[#1D4ED8] hover:text-white transition-colors"
+              className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-[var(--accent-soft)] text-[11px] font-medium text-[var(--accent-ink)]"
             >
               <BookOpen className="w-3 h-3" strokeWidth={1.75} />
-              <span>{pageNum ? `${tx("Tr.", "p.")}${pageNum}` : tx("Xem sách", "Open Book")}</span>
+              <span>{pageNum ? `${tx("Tr.", "p.")}${pageNum}` : tx("Xem sách", "Book")}</span>
               <ExternalLink className="w-2.5 h-2.5" strokeWidth={1.75} />
             </button>
           )}
@@ -292,10 +323,11 @@ const PinnedFigureCard: React.FC<PinnedFigureCardProps> = ({
             <button
               type="button"
               onClick={() => setFigDrawMode((v) => !v)}
-              className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-lg text-[11px] font-medium border transition-colors ${figDrawMode
-                  ? "bg-[#0B0D12] border-[#0B0D12] text-white"
-                  : "bg-[#F8FAFC] border-[#E2E7F0] text-[#4B5565] hover:text-[#0B0D12]"
-                }`}
+              className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-medium border transition-colors ${
+                figDrawMode
+                  ? "bg-[var(--ink-primary)] border-[var(--ink-primary)] text-[var(--surface-primary)]"
+                  : "bg-[var(--surface-subtle)] border-[var(--border-hairline)] text-[var(--ink-muted)] hover:text-[var(--ink-primary)]"
+              }`}
             >
               <PenTool className="w-3 h-3" strokeWidth={1.75} />
               <span>{figDrawMode ? tx("Tắt bút", "Pen Off") : tx("Khoanh hình", "Draw Ink")}</span>
@@ -303,11 +335,13 @@ const PinnedFigureCard: React.FC<PinnedFigureCardProps> = ({
           )}
           <button
             type="button"
-            onClick={onToggleSelect}
-            className="inline-flex items-center gap-1 px-2 py-0.5 rounded-lg bg-[#F8FAFC] hover:bg-[#EFF6FF] border border-[#E2E7F0] hover:border-[#93C5FD] text-[11px] font-medium text-[#4B5565] hover:text-[#1D4ED8]"
+            onClick={() =>
+              onFocusStepInComposer ? onFocusStepInComposer(item) : onAskBoardElement(item)
+            }
+            className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-[var(--surface-subtle)] hover:bg-[var(--accent-soft)] border border-[var(--border-hairline)] text-[11px] font-medium text-[var(--ink-muted)] hover:text-[var(--accent-ink)]"
           >
             <HelpCircle className="w-3 h-3" strokeWidth={1.75} />
-            <span>{tx("Hỏi tiếp", "Ask More")}</span>
+            <span>{tx("Hỏi", "Ask")}</span>
           </button>
         </div>
       </div>
@@ -360,13 +394,19 @@ const PinnedFigureCard: React.FC<PinnedFigureCardProps> = ({
         </div>
       )}
 
-      {/* Stage image + SVG spotlight/arrow/compare overlay */}
+      {/* Stage image + SVG spotlight/arrow/compare overlay (kept on soft pearl mat for PDF clarity in Dark Mode) */}
       {resolvedUrl ? (
         <div
           ref={stageRef}
-          onClick={handleStageClick}
-          className={`relative w-full rounded-lg bg-[#F8FAFC] ${isSocraticTarget && !figDrawMode ? "cursor-crosshair" : ""
-            }`}
+          onClick={(e) => {
+            if (isSocraticTarget && !figDrawMode) {
+              e.stopPropagation();
+            }
+            handleStageClick(e);
+          }}
+          className={`relative w-full rounded-xl overflow-hidden border border-[#E2E7F0] pdf-figure-mat bg-[#F8FAFC] ${
+            isSocraticTarget && !figDrawMode ? "cursor-crosshair" : ""
+          }`}
         >
           <img
             ref={imgRef}
@@ -576,8 +616,10 @@ const PinnedFigureCard: React.FC<PinnedFigureCardProps> = ({
       )}
 
       {matchedFig?.hotspots && matchedFig.hotspots.length > 0 && !cropBox && (
-        <div className="flex flex-wrap items-center gap-1.5">
-          <span className="text-[11px] font-semibold text-[#697586]">{tx("Vùng trên hình:", "Figure regions:")}</span>
+        <div onClick={(e) => e.stopPropagation()} className="flex flex-wrap items-center gap-1.5">
+          <span className="text-[11px] font-medium text-[var(--ink-muted)]">
+            {tx("Vùng trên hình:", "Figure regions:")}
+          </span>
           {matchedFig.hotspots.map((hs) => (
             <button
               key={hs.id}
@@ -590,9 +632,9 @@ const PinnedFigureCard: React.FC<PinnedFigureCardProps> = ({
                   label: hs.label,
                 })
               }
-              className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-[#F8FAFC] hover:bg-[#EFF6FF] border border-[#E2E7F0] hover:border-[#93C5FD] text-[11px] text-[#0B0D12] hover:text-[#1D4ED8] transition-colors"
+              className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-[var(--surface-subtle)] hover:bg-[var(--accent-soft)] border border-[var(--border-hairline)] text-[11px] text-[var(--ink-primary)] hover:text-[var(--accent-ink)] transition-colors"
             >
-              <Target className="w-3 h-3 text-[#1D4ED8]" strokeWidth={1.75} />
+              <Target className="w-3 h-3 text-[var(--accent-ink)]" strokeWidth={1.75} />
               <span>{hs.label}</span>
             </button>
           ))}
@@ -600,37 +642,11 @@ const PinnedFigureCard: React.FC<PinnedFigureCardProps> = ({
             <button
               type="button"
               onClick={() => setPreviewVis(null)}
-              className="px-2 py-0.5 rounded-md bg-[#F1F5F9] hover:bg-[#E2E7F0] text-[11px] text-[#4B5565] font-medium"
+              className="px-2 py-0.5 rounded-full bg-[var(--surface-muted)] text-[11px] text-[var(--ink-muted)] font-medium"
             >
               {tx("Theo điểm nhấn của Thầy", "Follow Tutor highlight")}
             </button>
           )}
-        </div>
-      )}
-
-      {isSelected && (
-        <div
-          onClick={(e) => e.stopPropagation()}
-          className="pt-2.5 border-t border-[#E2E7F0] flex flex-wrap items-center gap-2"
-        >
-          <input
-            type="text"
-            value={customQ}
-            onChange={(e) => setCustomQ(e.target.value)}
-            placeholder={tx(`Hỏi thêm ngay dưới hình ${item.id}...`, `Ask a follow-up under figure ${item.id}...`)}
-            className="flex-1 min-w-[200px] bg-[#F8FAFC] border border-[#CBD5E1] rounded-xl px-3 py-1.5 text-xs text-[#0B0D12] placeholder-[#697586] focus:outline-none focus:bg-white focus:border-[#2563EB]"
-          />
-          <button
-            type="button"
-            onClick={() => {
-              onAskBoardElement(item, customQ.trim() || undefined);
-              setCustomQ("");
-            }}
-            className="flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-[#1D4ED8] hover:bg-[#1E40AF] text-xs font-semibold text-white transition-colors"
-          >
-            <HelpCircle className="w-3.5 h-3.5" strokeWidth={1.75} />
-            <span>{tx("Viết giải thích dưới hình", "Explain below figure")}</span>
-          </button>
         </div>
       )}
     </div>
@@ -687,14 +703,29 @@ export const ChalkboardScratchpad: React.FC<ChalkboardScratchpadProps> = ({
   isAmbientChecking = false,
   onScratchpadIdleWatch,
   onCheckpointStruggle,
+  stepperState,
+  onAdvanceGate,
+  onToggleAutoPlay,
+  onToggleStepperPlay,
+  onStepPrev,
+  onStepNext,
+  onSetStepperSpeed,
+  onShowAllSteps,
+  onBoardHoverFreeze,
+  onQuickAskOnBoard,
+  onQuickInputFocusChange,
+  onFocusStepInComposer,
+  studioTheme = "swiss",
 }) => {
   const { lang, tx, resolveConceptLabel } = useI18n();
+  void onQuickAskOnBoard;
+  void onQuickInputFocusChange;
   const [sheetSelection, setSheetSelection] = useState<{
     chosenId: string;
     forActiveId: string;
   } | null>(null);
+  const [isSheetMenuOpen, setIsSheetMenuOpen] = useState(false);
   const [selectedItemId, setSelectedItemId] = useState<string>("");
-  const [customElementQ, setCustomElementQ] = useState<string>("");
   const [blankInputMap, setBlankInputMap] = useState<Record<string, string>>({});
   const [focusedBlankId, setFocusedBlankId] = useState<string>("");
   const [scratchDraft, setScratchDraft] = useState<string>("");
@@ -704,6 +735,7 @@ export const ChalkboardScratchpad: React.FC<ChalkboardScratchpadProps> = ({
   const [inkSheets, setInkSheets] = useState<Record<string, boolean>>({});
   const [inkRevision, setInkRevision] = useState<number>(0);
 
+  const sheetMenuRef = useRef<HTMLDivElement | null>(null);
   const inkCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const sheetInkMapRef = useRef<Record<string, string>>({});
   const renderedInkSheetRef = useRef<string>("");
@@ -720,6 +752,24 @@ export const ChalkboardScratchpad: React.FC<ChalkboardScratchpadProps> = ({
     onScratchpadWatchRef.current = onScratchpadIdleWatch;
     onCheckpointStruggleRef.current = onCheckpointStruggle;
   }, [onScratchpadIdleWatch, onCheckpointStruggle]);
+
+  useEffect(() => {
+    if (!isSheetMenuOpen) return;
+    const onDocClick = (e: MouseEvent) => {
+      if (sheetMenuRef.current && !sheetMenuRef.current.contains(e.target as Node)) {
+        setIsSheetMenuOpen(false);
+      }
+    };
+    document.addEventListener("mousedown", onDocClick);
+    return () => document.removeEventListener("mousedown", onDocClick);
+  }, [isSheetMenuOpen]);
+
+  const isDarkSurface = studioTheme === "dark" || studioTheme === "slate";
+  const effectivePenColors = isDarkSurface
+    ? ["#60A5FA", "#F8FAFC", "#FB7185"]
+    : ["#1D4ED8", "#0B0D12", "#DC2626"];
+  const activeStrokeColor =
+    isDarkSurface && penColor === "#0B0D12" ? "#F8FAFC" : penColor;
 
   const sheets = boardState.sheets || [];
   const activeSheetId = boardState.active_sheet_id || sheets[0]?.sheet_id || "sheet_1";
@@ -742,9 +792,12 @@ export const ChalkboardScratchpad: React.FC<ChalkboardScratchpadProps> = ({
     if (!activeBoardItemId) return;
     const node = itemRefs.current[activeBoardItemId];
     if (node && typeof node.scrollIntoView === "function") {
-      node.scrollIntoView({ behavior: "smooth", block: "nearest" });
+      node.scrollIntoView({
+        behavior: "smooth",
+        block: "nearest",
+      });
     }
-  }, [activeBoardItemId, activeSheet?.items?.length]);
+  }, [activeBoardItemId, activeSheet?.items?.length, stepperState?.isPlaying, stepperState?.gateKind]);
 
   // Preserve freehand handwriting ink independently for each chalkboard / student sheet
   useEffect(() => {
@@ -942,172 +995,209 @@ export const ChalkboardScratchpad: React.FC<ChalkboardScratchpadProps> = ({
     setDrawingMode(false);
   };
 
-  return (
-    <div className="flex flex-col h-full bg-white">
-      {/* Top Whiteboard Sheet Bar + Student Scratchpad CTA + Ink Controls */}
-      <div className="flex flex-wrap items-center justify-between gap-2 px-3.5 py-2.5 border-b border-[#E2E7F0] bg-[#F8FAFC]">
-        <div className="flex flex-wrap items-center gap-1.5">
-          {sheets.map((sheet, idx) => {
-            const isActive = sheet.sheet_id === activeSheet?.sheet_id;
-            const isSideSheet =
-              sheet.sheet_kind === "side" ||
-              sheet.sheet_id.startsWith("sheet_side_") ||
-              sheet.title.startsWith("Nháp phụ:") ||
-              sheet.title.startsWith("Side:");
-            const isStuSheet =
-              sheet.sheet_kind === "student" || sheet.sheet_id.startsWith("stu_sheet_");
-            const displaySheetTitle = isStuSheet
-              ? lang === "en"
-                ? sheet.title.replace(/^Nháp của em/, "My Scratchpad")
-                : sheet.title.replace(/^My Scratchpad/, "Nháp của em")
-              : isSideSheet
-                ? lang === "en"
-                  ? sheet.title.replace(/^Nháp phụ:/, "Side:")
-                  : sheet.title.replace(/^Side:/, "Nháp phụ:")
-                : sheet.title === "Tờ nháp 1" || sheet.title === "Sheet 1" || !sheet.title
-                  ? `${tx("Tờ", "Sheet")} ${idx + 1}`
-                  : `${tx("Tờ", "Sheet")} ${idx + 1}: ${sheet.title}`;
-            return (
-              <div
-                key={sheet.sheet_id}
-                className={`inline-flex items-center rounded-lg text-[11px] font-medium transition-all border overflow-hidden ${isActive
-                    ? isStuSheet
-                      ? "bg-[#1D4ED8] border-[#1D4ED8] text-white font-semibold"
-                      : isSideSheet
-                        ? "bg-[#1D4ED8] border-[#1D4ED8] text-white font-semibold"
-                        : "bg-[#0B0D12] border-[#0B0D12] text-white font-semibold"
-                    : isStuSheet
-                      ? "bg-[#EFF6FF] border-[#93C5FD] text-[#1D4ED8] hover:border-[#1D4ED8]"
-                      : isSideSheet
-                        ? "bg-[#EFF6FF] border-[#93C5FD] text-[#1D4ED8] hover:border-[#1D4ED8]"
-                        : "bg-white border-[#E2E7F0] text-[#4B5565] hover:text-[#0B0D12] hover:border-[#CBD5E1]"
-                  }`}
-              >
-                <button
-                  type="button"
-                  onClick={() =>
-                    setSheetSelection({ chosenId: sheet.sheet_id, forActiveId: activeSheetId })
-                  }
-                  className="inline-flex items-center gap-1 px-2.5 py-1 whitespace-nowrap"
-                >
-                  {isStuSheet ? (
-                    <Edit3 className="w-3 h-3 shrink-0" strokeWidth={1.75} />
-                  ) : isSideSheet ? (
-                    <GitBranch className="w-3 h-3 shrink-0" strokeWidth={1.75} />
-                  ) : null}
-                  <span>{displaySheetTitle}</span>
-                </button>
-                {isStuSheet && sheets.length > 1 && onDeleteStudentSheet && (
-                  <button
-                    type="button"
-                    aria-label={`${tx("Xóa", "Delete")} ${displaySheetTitle}`}
-                    title={`${tx("Xóa", "Delete")} ${displaySheetTitle}`}
-                    onClick={() => {
-                      delete sheetInkMapRef.current[sheet.sheet_id];
-                      onDeleteStudentSheet(sheet.sheet_id);
-                    }}
-                    className={`pr-1.5 pl-0.5 py-1 transition-colors ${isActive ? "text-white/80 hover:text-white" : "text-[#1D4ED8] hover:text-[#BE123C]"
-                      }`}
-                  >
-                    <X className="w-3 h-3" strokeWidth={2} />
-                  </button>
-                )}
-              </div>
-            );
-          })}
-          {onCreateStudentSheet && (
-            <button
-              id="create-student-sheet-btn"
-              type="button"
-              onClick={() => {
-                setSheetSelection(null);
-                onCreateStudentSheet();
-              }}
-              className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-white hover:bg-[#EFF6FF] border border-dashed border-[#93C5FD] text-[11px] font-semibold text-[#1D4ED8] whitespace-nowrap transition-colors"
-              title={tx("Mở tờ nháp riêng cho em tự gõ công thức và vẽ bút tay", "Open a personal scratchpad to type formulas and sketch")}
-            >
-              <Plus className="w-3.5 h-3.5" strokeWidth={2} />
-              <span>{tx("Nháp của em", "My Scratchpad")}</span>
-            </button>
-          )}
-          {isStreaming && (
-            <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full bg-[#EFF6FF] text-[11px] font-medium text-[#1D4ED8]">
-              <span className="w-1.5 h-1.5 rounded-full bg-[#1D4ED8] animate-ping" />
-              {tx("Đang viết...", "Writing...")}
-            </span>
-          )}
-        </div>
+  const formatSheetTitle = (sheet: { sheet_id: string; sheet_kind?: string; title: string }, idx: number) => {
+    const isSideSheet =
+      sheet.sheet_kind === "side" ||
+      sheet.sheet_id.startsWith("sheet_side_") ||
+      sheet.title.startsWith("Nháp phụ:") ||
+      sheet.title.startsWith("Side:");
+    const isStuSheet =
+      sheet.sheet_kind === "student" || sheet.sheet_id.startsWith("stu_sheet_");
+    if (isStuSheet) {
+      return lang === "en"
+        ? sheet.title.replace(/^Nháp của em/, "My Scratchpad")
+        : sheet.title.replace(/^My Scratchpad/, "Nháp của em");
+    }
+    if (isSideSheet) {
+      return lang === "en"
+        ? sheet.title.replace(/^Nháp phụ:/, "Side:")
+        : sheet.title.replace(/^Side:/, "Nháp phụ:");
+    }
+    if (sheet.title === "Tờ nháp 1" || sheet.title === "Sheet 1" || !sheet.title) {
+      return `${tx("Tờ", "Sheet")} ${idx + 1}`;
+    }
+    return `${tx("Tờ", "Sheet")} ${idx + 1}: ${sheet.title}`;
+  };
 
-        <div className="flex flex-wrap items-center gap-1.5">
+  const activeSheetIdx = Math.max(0, sheets.findIndex((s) => s.sheet_id === currentViewSheetId));
+  const activeSheetLabel = activeSheet
+    ? formatSheetTitle(activeSheet, activeSheetIdx)
+    : `${tx("Tờ", "Sheet")} 1`;
+
+  return (
+    <div className="relative flex flex-col h-full bg-[var(--surface-primary)]">
+      {/* Floating Top-Left Sheet Switcher & Ink Pill */}
+      <div
+        ref={sheetMenuRef}
+        className="sticky top-3 z-30 mx-4 mt-3 w-fit max-w-[calc(100%-2rem)] inline-flex flex-wrap items-center gap-1 rounded-full px-2 py-1 backdrop-blur-md bg-[var(--surface-elevated)]/90 border border-[var(--border-hairline)] shadow-sm self-start shrink-0"
+      >
+        <div className="relative">
           <button
-            id="toggle-pen-mode-btn"
             type="button"
-            onClick={() => {
-              setDrawingMode((v) => !v);
-              setInkTool("pen");
-            }}
-            className={`flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-[11px] font-medium border whitespace-nowrap transition-colors ${drawingMode
-                ? "bg-[#0B0D12] border-[#0B0D12] text-white"
-                : "bg-white border-[#CBD5E1] text-[#0B0D12] hover:bg-[#F5F7FA]"
-              }`}
+            onClick={() => setIsSheetMenuOpen((v) => !v)}
+            className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full hover:bg-[var(--surface-subtle)] text-[11px] font-semibold text-[var(--ink-primary)] transition-colors"
           >
-            <PenTool className="w-3.5 h-3.5" strokeWidth={1.75} />
-            <span>{drawingMode ? tx("Xong nét vẽ", "Done Ink") : tx("Bút viết", "Pen")}</span>
+            {isCurrentStudentSheet ? (
+              <Edit3 className="w-3 h-3 text-[var(--accent-ink)] shrink-0" strokeWidth={1.75} />
+            ) : (
+              <span className="font-mono tabular-nums text-[var(--accent-ink)]">
+                {activeSheetIdx + 1}/{Math.max(1, sheets.length)}
+              </span>
+            )}
+            <span className="truncate max-w-[180px] sm:max-w-[240px]">{activeSheetLabel}</span>
+            <ChevronDown className="w-3 h-3 text-[var(--ink-muted)] shrink-0" strokeWidth={1.75} />
           </button>
 
-          {drawingMode && (
-            <>
-              {["#1D4ED8", "#0B0D12", "#DC2626"].map((col) => (
-                <button
-                  key={col}
-                  type="button"
-                  onClick={() => {
-                    setPenColor(col);
-                    setInkTool("pen");
-                  }}
-                  style={{ backgroundColor: col }}
-                  aria-label={`${tx("Chọn màu bút", "Pen color")} ${col}`}
-                  className={`w-4 h-4 rounded-full border border-white ${inkTool === "pen" && penColor === col ? "ring-2 ring-[#2563EB] scale-110" : ""
+          {isSheetMenuOpen && (
+            <div className="absolute left-0 top-full mt-2 w-72 max-w-[calc(100vw-2rem)] rounded-2xl bg-[var(--surface-elevated)] border border-[var(--border-strong)] shadow-popover z-50 p-2 space-y-1">
+              {sheets.map((sheet, idx) => {
+                const isActive = sheet.sheet_id === activeSheet?.sheet_id;
+                const isStuSheet =
+                  sheet.sheet_kind === "student" || sheet.sheet_id.startsWith("stu_sheet_");
+                const isSideSheet =
+                  sheet.sheet_kind === "side" ||
+                  sheet.sheet_id.startsWith("sheet_side_") ||
+                  sheet.title.startsWith("Nháp phụ:") ||
+                  sheet.title.startsWith("Side:");
+                const title = formatSheetTitle(sheet, idx);
+                return (
+                  <div
+                    key={sheet.sheet_id}
+                    className={`flex items-center justify-between gap-1 rounded-xl px-2.5 py-1.5 text-xs ${
+                      isActive
+                        ? "bg-[var(--accent-soft)] text-[var(--accent-ink)] font-semibold"
+                        : "text-[var(--ink-primary)] hover:bg-[var(--surface-subtle)]"
                     }`}
-                />
-              ))}
-              <button
-                type="button"
-                onClick={() => setInkTool((t) => (t === "eraser" ? "pen" : "eraser"))}
-                className={`inline-flex items-center gap-1 px-2 py-1 rounded-lg border text-[11px] font-medium ${inkTool === "eraser"
-                    ? "bg-[#EFF6FF] border-[#2563EB] text-[#1D4ED8]"
-                    : "bg-white border-[#E2E7F0] text-[#4B5565] hover:text-[#0B0D12]"
-                  }`}
-                title={tx("Tẩy từng nét bút trên bảng", "Erase individual strokes on board")}
-              >
-                <Eraser className="w-3.5 h-3.5" strokeWidth={1.75} />
-                <span>{tx("Tẩy nét", "Eraser")}</span>
-              </button>
-              <button
-                type="button"
-                onClick={clearInk}
-                className="px-2 py-1 rounded-lg bg-white border border-[#E2E7F0] text-[11px] text-[#4B5565] hover:text-[#BE123C]"
-                title={tx("Xóa sạch toàn bộ nét viết trên tờ này", "Clear all ink strokes on this sheet")}
-              >
-                {tx("Xóa hết", "Clear Ink")}
-              </button>
-              <button
-                type="button"
-                disabled={!hasInkOnActiveSheet}
-                onClick={handleSendInk}
-                className="flex items-center gap-1 px-2.5 py-1 rounded-lg bg-[#1D4ED8] hover:bg-[#1E40AF] text-[11px] font-semibold text-white whitespace-nowrap disabled:opacity-35"
-              >
-                <Camera className="w-3.5 h-3.5" strokeWidth={1.75} />
-                <span>{tx("Hỏi chỗ vừa khoanh", "Ask Circled Work")}</span>
-              </button>
-            </>
+                  >
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setSheetSelection({ chosenId: sheet.sheet_id, forActiveId: activeSheetId });
+                        setIsSheetMenuOpen(false);
+                      }}
+                      className="flex items-center gap-1.5 min-w-0 flex-1 text-left"
+                    >
+                      {isStuSheet ? (
+                        <Edit3 className="w-3 h-3 shrink-0" strokeWidth={1.75} />
+                      ) : isSideSheet ? (
+                        <GitBranch className="w-3 h-3 shrink-0" strokeWidth={1.75} />
+                      ) : null}
+                      <span className="truncate">{title}</span>
+                    </button>
+                    {isStuSheet && sheets.length > 1 && onDeleteStudentSheet && (
+                      <button
+                        type="button"
+                        aria-label={`${tx("Xóa", "Delete")} ${title}`}
+                        onClick={() => {
+                          delete sheetInkMapRef.current[sheet.sheet_id];
+                          onDeleteStudentSheet(sheet.sheet_id);
+                        }}
+                        className="p-0.5 text-[var(--ink-muted)] hover:text-[#BE123C]"
+                      >
+                        <X className="w-3 h-3" strokeWidth={2} />
+                      </button>
+                    )}
+                  </div>
+                );
+              })}
+            </div>
           )}
         </div>
+
+        {onCreateStudentSheet && (
+          <button
+            id="create-student-sheet-btn"
+            type="button"
+            onClick={() => {
+              setSheetSelection(null);
+              setIsSheetMenuOpen(false);
+              onCreateStudentSheet();
+            }}
+            className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full hover:bg-[var(--accent-soft)] text-[11px] font-medium text-[var(--accent-ink)] whitespace-nowrap transition-colors"
+            title={tx("Mở tờ nháp riêng cho em tự gõ công thức và vẽ bút tay", "Open a personal scratchpad to type formulas and sketch")}
+          >
+            <Plus className="w-3 h-3" strokeWidth={2} />
+            <span>{tx("Nháp", "My Pad")}</span>
+          </button>
+        )}
+
+        <button
+          id="toggle-pen-mode-btn"
+          type="button"
+          onClick={() => {
+            setDrawingMode((v) => !v);
+            setInkTool("pen");
+          }}
+          className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-[11px] font-medium whitespace-nowrap transition-colors ${
+            drawingMode
+              ? "bg-[var(--ink-primary)] text-[var(--surface-primary)]"
+              : "hover:bg-[var(--surface-subtle)] text-[var(--ink-muted)] hover:text-[var(--ink-primary)]"
+          }`}
+        >
+          <PenTool className="w-3 h-3" strokeWidth={1.75} />
+          <span>{drawingMode ? tx("Xong nét", "Done Ink") : tx("Bút viết", "Pen")}</span>
+        </button>
+
+        {drawingMode && (
+          <div className="flex items-center gap-1 pl-1 border-l border-[var(--border-hairline)]">
+            {effectivePenColors.map((col) => (
+              <button
+                key={col}
+                type="button"
+                onClick={() => {
+                  setPenColor(col);
+                  setInkTool("pen");
+                }}
+                style={{ backgroundColor: col }}
+                aria-label={`${tx("Chọn màu bút", "Pen color")} ${col}`}
+                className={`w-3.5 h-3.5 rounded-full border border-[var(--border-strong)] ${
+                  inkTool === "pen" && activeStrokeColor === col ? "ring-2 ring-[#2563EB] scale-110" : ""
+                }`}
+              />
+            ))}
+            <button
+              type="button"
+              onClick={() => setInkTool((t) => (t === "eraser" ? "pen" : "eraser"))}
+              className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-medium ${
+                inkTool === "eraser"
+                  ? "bg-[var(--accent-soft)] text-[var(--accent-ink)]"
+                  : "text-[var(--ink-muted)] hover:text-[var(--ink-primary)]"
+              }`}
+              title={tx("Tẩy từng nét bút", "Erase individual ink strokes")}
+            >
+              <Eraser className="w-3 h-3" strokeWidth={1.75} />
+            </button>
+            <button
+              type="button"
+              onClick={clearInk}
+              className="px-1.5 py-0.5 rounded-full text-[11px] text-[var(--ink-muted)] hover:text-[#BE123C]"
+              title={tx("Xóa toàn bộ nét viết", "Clear all ink strokes")}
+            >
+              {tx("Xóa", "Clear")}
+            </button>
+            <button
+              type="button"
+              disabled={!hasInkOnActiveSheet}
+              onClick={handleSendInk}
+              className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full bg-[var(--accent-primary)] text-[11px] font-semibold text-white whitespace-nowrap disabled:opacity-35"
+            >
+              <Camera className="w-3 h-3" strokeWidth={1.75} />
+              <span>{tx("Hỏi vùng khoanh", "Ask Ink")}</span>
+            </button>
+          </div>
+        )}
+
+        {isStreaming && (
+          <span className="inline-flex items-center gap-1.5 pl-2 pr-1 text-[11px] font-medium text-[var(--accent-ink)]">
+            <span className="w-1.5 h-1.5 rounded-full bg-[var(--accent-ink)] animate-ping" />
+            <span>{tx("Đang viết", "Live")}</span>
+          </span>
+        )}
       </div>
 
-      {/* Student Personal Scratchpad Composer Strip */}
+      {/* Student Personal Scratchpad Composer Strip (only shown on Student Scratchpad sheet) */}
       {isCurrentStudentSheet && onAddStudentScratchItem && (
-        <div className="px-3.5 py-2 border-b border-[#E2E7F0] bg-[#FAFBFD] flex flex-wrap items-center gap-2">
+        <div className="mx-4 mt-2.5 px-3 py-2 rounded-2xl border border-[var(--border-hairline)] bg-[var(--surface-subtle)] flex flex-wrap items-center gap-2 shrink-0">
           <input
             id="student-scratch-input"
             name="student_scratch_input"
@@ -1126,7 +1216,7 @@ export const ChalkboardScratchpad: React.FC<ChalkboardScratchpadProps> = ({
               "Gõ bước giải nháp hoặc công thức (VD: (2-\\lambda)(3-\\lambda)=0 => \\lambda=2, 3)...",
               "Type a derivation step or formula (e.g., (2-\\lambda)(3-\\lambda)=0 => \\lambda=2, 3)..."
             )}
-            className="flex-1 min-w-[220px] bg-white border border-[#CBD5E1] rounded-xl px-3 py-1.5 text-xs text-[#0B0D12] placeholder-[#525E70] focus:outline-none focus:border-[#2563EB]"
+            className="flex-1 min-w-[200px] bg-[var(--surface-elevated)] border border-[var(--border-strong)] rounded-xl px-3 py-1.5 text-xs text-[var(--ink-primary)] placeholder-[var(--ink-muted)] focus:outline-none focus:border-[#2563EB]"
           />
           <button
             id="add-student-scratch-btn"
@@ -1136,10 +1226,10 @@ export const ChalkboardScratchpad: React.FC<ChalkboardScratchpadProps> = ({
               onAddStudentScratchItem(scratchDraft);
               setScratchDraft("");
             }}
-            className="inline-flex items-center gap-1 px-3 py-1.5 rounded-xl bg-[#0B0D12] hover:bg-[#1E293B] text-xs font-semibold text-white whitespace-nowrap disabled:opacity-40"
+            className="inline-flex items-center gap-1 px-3 py-1.5 rounded-xl bg-[var(--ink-primary)] text-xs font-semibold text-[var(--surface-primary)] whitespace-nowrap disabled:opacity-40"
           >
             <Plus className="w-3.5 h-3.5" strokeWidth={2} />
-            <span>{tx("Thêm dòng nháp", "Add Line")}</span>
+            <span>{tx("Thêm dòng", "Add Line")}</span>
           </button>
           {onCheckStudentSheet && (
             <button
@@ -1147,7 +1237,7 @@ export const ChalkboardScratchpad: React.FC<ChalkboardScratchpadProps> = ({
               type="button"
               disabled={(activeSheet?.items?.length || 0) === 0 && !hasInkOnActiveSheet}
               onClick={() => onCheckStudentSheet(exportCompositedBoardPng())}
-              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-[#1D4ED8] hover:bg-[#1E40AF] text-xs font-semibold text-white whitespace-nowrap disabled:opacity-40"
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-[var(--accent-primary)] hover:bg-[var(--accent-hover)] text-xs font-semibold text-white whitespace-nowrap disabled:opacity-40"
             >
               <CheckCircle2 className="w-3.5 h-3.5" strokeWidth={1.75} />
               <span>{tx("Nhờ Thầy chấm nháp", "Grade Scratchpad")}</span>
@@ -1159,13 +1249,14 @@ export const ChalkboardScratchpad: React.FC<ChalkboardScratchpadProps> = ({
               type="button"
               onClick={onToggleAmbientCopilot}
               title={tx(
-                "Gia sư tự quan sát im lặng sau 10 giây ngừng tay trên tờ nháp (đúng tích xanh êm, sai mới gợi ý nhẹ)",
-                "Tutor silently reviews after 10s of inactivity (green check if correct, gentle hint if off track)"
+                "Gia sư tự quan sát im lặng sau 10 giây ngừng tay trên tờ nháp",
+                "Tutor silently reviews after 10s of inactivity"
               )}
-              className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl border text-xs font-medium whitespace-nowrap transition-colors ${ambientCopilotEnabled
-                  ? "bg-[#EFF6FF] border-[#93C5FD] text-[#1D4ED8]"
-                  : "bg-white border-[#CBD5E1] text-[#4B5565] hover:text-[#0B0D12]"
-                }`}
+              className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl border text-xs font-medium whitespace-nowrap transition-colors ${
+                ambientCopilotEnabled
+                  ? "bg-[var(--accent-soft)] border-[var(--accent-border)] text-[var(--accent-ink)]"
+                  : "bg-[var(--surface-elevated)] border-[var(--border-hairline)] text-[var(--ink-muted)]"
+              }`}
             >
               <Eye className="w-3.5 h-3.5 shrink-0" strokeWidth={1.75} />
               <span>
@@ -1180,16 +1271,16 @@ export const ChalkboardScratchpad: React.FC<ChalkboardScratchpadProps> = ({
         </div>
       )}
 
-      {/* Architectural Dot-Matrix Whiteboard Workspace (Ink layer always mounted so drawings stay visible) */}
+      {/* Tranquil Monograph Surface (Dot-matrix shows ONLY in Pen / Personal Scratchpad mode) */}
       <div
-        className="relative flex-1 overflow-y-auto p-5 bg-white"
+        className="relative flex-1 overflow-y-auto px-5 pt-4 pb-16"
         style={{
-          backgroundColor: "#FFFFFF",
+          backgroundColor: "var(--surface-primary)",
           backgroundImage:
-            isCurrentStudentSheet || (activeSheet && activeSheet.items.length > 0) || hasInkOnActiveSheet
-              ? "radial-gradient(#CBD5E1 1px, #FFFFFF 1px)"
+            drawingMode || isCurrentStudentSheet
+              ? "radial-gradient(var(--border-strong) 1px, transparent 1px)"
               : undefined,
-          backgroundSize: "20px 20px",
+          backgroundSize: "22px 22px",
         }}
       >
         <canvas
@@ -1210,7 +1301,7 @@ export const ChalkboardScratchpad: React.FC<ChalkboardScratchpadProps> = ({
             ctx.beginPath();
             ctx.moveTo(p.x, p.y);
             ctx.globalCompositeOperation = inkTool === "eraser" ? "destination-out" : "source-over";
-            ctx.strokeStyle = penColor;
+            ctx.strokeStyle = activeStrokeColor;
             ctx.lineWidth = inkTool === "eraser" ? 20 : 3.5;
             ctx.lineCap = "round";
             ctx.lineJoin = "round";
@@ -1239,21 +1330,22 @@ export const ChalkboardScratchpad: React.FC<ChalkboardScratchpadProps> = ({
             persistActiveSheetInk();
             setInkRevision((r) => r + 1);
           }}
-          className={`absolute inset-0 w-full h-full touch-none ${drawingMode ? "z-30 cursor-crosshair pointer-events-auto" : "z-20 pointer-events-none"
-            }`}
+          className={`absolute inset-0 w-full h-full touch-none ${
+            drawingMode ? "z-30 cursor-crosshair pointer-events-auto" : "z-20 pointer-events-none"
+          }`}
         />
 
         {!activeSheet || activeSheet.items.length === 0 ? (
           isCurrentStudentSheet ? (
             hasInkOnActiveSheet ? null : (
-              <div className="h-full min-h-[280px] flex flex-col items-center justify-center text-center p-6 space-y-2.5 bg-white/80">
+              <div className="h-full min-h-[280px] flex flex-col items-center justify-center text-center p-6 space-y-2.5">
                 <div className="inline-flex items-center justify-center gap-2 px-3 py-1">
-                  <Edit3 className="w-5 h-5 text-[#1D4ED8] shrink-0" strokeWidth={1.75} />
-                  <h4 className="text-lg font-bold text-[#0B0D12] tracking-[-0.015em]">
+                  <Edit3 className="w-5 h-5 text-[var(--accent-ink)] shrink-0" strokeWidth={1.75} />
+                  <h4 className="font-monograph text-2xl font-medium text-[var(--ink-primary)]">
                     {tx("Tờ nháp cá nhân của em", "Your Personal Scratchpad")}
                   </h4>
                 </div>
-                <p className="text-xs text-[#4B5565] max-w-md leading-relaxed">
+                <p className="text-xs text-[var(--ink-muted)] max-w-md leading-relaxed">
                   {tx("Gõ biểu thức hoặc bật", "Type a step or enable")} <strong>{tx("Bút viết", "Pen")}</strong>{" "}
                   {tx("để tự giải, rồi bấm", "to sketch your solution, then click")}{" "}
                   <strong>{tx("Nhờ Thầy chấm nháp", "Grade Scratchpad")}</strong>.
@@ -1282,18 +1374,18 @@ export const ChalkboardScratchpad: React.FC<ChalkboardScratchpadProps> = ({
             const firstConcept = displayConcepts[0] || tx("khái niệm cốt lõi", "this core concept");
             return (
               <div className="h-full min-h-[340px] flex flex-col items-center justify-center p-6">
-                <div className="w-full max-w-2xl space-y-5 text-center">
-                  <div className="space-y-2">
+                <div className="w-full max-w-2xl space-y-6 text-center">
+                  <div className="space-y-2.5">
                     {currentSectionDetail?.start_page != null && (
-                      <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full bg-[#EFF6FF] text-[11px] font-medium text-[#1D4ED8] tabular-nums">
+                      <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full bg-[var(--accent-soft)] text-[11px] font-mono font-medium text-[var(--accent-ink)] tabular-nums">
                         <BookOpen className="w-3 h-3" strokeWidth={1.75} />
                         <span>{tx("Trang", "Page")} {currentSectionDetail.start_page}</span>
                       </span>
                     )}
-                    <h4 className="text-xl font-bold text-[#0B0D12] tracking-[-0.02em]">
+                    <h4 className="font-monograph text-2xl sm:text-[28px] font-medium text-[var(--ink-primary)] leading-tight">
                       {secTitle}
                     </h4>
-                    <p className="text-sm text-[#4B5565] max-w-xl mx-auto leading-relaxed">
+                    <p className="text-sm text-[var(--ink-muted)] max-w-xl mx-auto leading-relaxed">
                       {(lang === "en" && hookQuestion && isEnQuery(hookQuestion)) ||
                         (lang === "vi" && hookQuestion && !isEnQuery(hookQuestion))
                         ? hookQuestion
@@ -1309,7 +1401,7 @@ export const ChalkboardScratchpad: React.FC<ChalkboardScratchpadProps> = ({
                       {displayConcepts.map((lbl) => (
                         <span
                           key={lbl}
-                          className="px-2.5 py-0.5 rounded-full bg-[#F8FAFC] text-[11px] font-medium text-[#334155]"
+                          className="px-2.5 py-0.5 rounded-full bg-[var(--surface-subtle)] border border-[var(--border-hairline)] text-[11px] font-medium text-[var(--ink-secondary)]"
                         >
                           {lbl}
                         </span>
@@ -1322,13 +1414,13 @@ export const ChalkboardScratchpad: React.FC<ChalkboardScratchpadProps> = ({
                       type="button"
                       onClick={() => onSpawnBoardSimulation?.()}
                       disabled={!onSpawnBoardSimulation}
-                      className="group p-4 rounded-2xl bg-white hover:bg-[#EFF6FF]/60 border border-[#E2E7F0] hover:border-[#93C5FD] transition-all space-y-1.5 disabled:opacity-45"
+                      className="group p-4 rounded-2xl bg-[var(--surface-elevated)] hover:bg-[var(--accent-soft)] border border-[var(--border-hairline)] hover:border-[var(--accent-border)] transition-all space-y-1.5 disabled:opacity-45"
                     >
-                      <div className="inline-flex items-center gap-1.5 text-xs font-bold text-[#0B0D12] group-hover:text-[#1D4ED8]">
-                        <FlaskConical className="w-4 h-4 text-[#1D4ED8] shrink-0" strokeWidth={1.75} />
+                      <div className="inline-flex items-center gap-1.5 text-xs font-bold text-[var(--ink-primary)] group-hover:text-[var(--accent-ink)]">
+                        <FlaskConical className="w-4 h-4 text-[var(--accent-ink)] shrink-0" strokeWidth={1.75} />
                         <span>{tx("Chạm Mô phỏng trước", "Explore Simulation First")}</span>
                       </div>
-                      <p className="text-[11px] text-[#4B5565] leading-relaxed">
+                      <p className="text-[11px] text-[var(--ink-muted)] leading-relaxed">
                         {tx("Kéo thanh trượt để thấy trực giác hình học trước khi học công thức.", "Adjust interactive sliders to build geometric intuition before formulas.")}
                       </p>
                     </button>
@@ -1337,7 +1429,7 @@ export const ChalkboardScratchpad: React.FC<ChalkboardScratchpadProps> = ({
                       type="button"
                       onClick={() => onStartLesson?.()}
                       disabled={!onStartLesson}
-                      className="group p-4 rounded-2xl bg-[#1D4ED8] hover:bg-[#1E40AF] border border-[#1D4ED8] text-white transition-all space-y-1.5 disabled:opacity-45"
+                      className="group p-4 rounded-2xl bg-[var(--accent-primary)] hover:bg-[var(--accent-hover)] text-white transition-all space-y-1.5 disabled:opacity-45 shadow-sm"
                     >
                       <div className="inline-flex items-center gap-1.5 text-xs font-bold">
                         <Play className="w-4 h-4 shrink-0" strokeWidth={2} />
@@ -1355,13 +1447,13 @@ export const ChalkboardScratchpad: React.FC<ChalkboardScratchpadProps> = ({
                         onCreateStudentSheet?.();
                       }}
                       disabled={!onCreateStudentSheet}
-                      className="group p-4 rounded-2xl bg-white hover:bg-[#F8FAFC] border border-[#E2E7F0] hover:border-[#0B0D12] transition-all space-y-1.5 disabled:opacity-45"
+                      className="group p-4 rounded-2xl bg-[var(--surface-elevated)] hover:bg-[var(--surface-subtle)] border border-[var(--border-hairline)] hover:border-[var(--border-strong)] transition-all space-y-1.5 disabled:opacity-45"
                     >
-                      <div className="inline-flex items-center gap-1.5 text-xs font-bold text-[#0B0D12]">
-                        <Edit3 className="w-4 h-4 text-[#0B0D12] shrink-0" strokeWidth={1.75} />
+                      <div className="inline-flex items-center gap-1.5 text-xs font-bold text-[var(--ink-primary)]">
+                        <Edit3 className="w-4 h-4 text-[var(--ink-primary)] shrink-0" strokeWidth={1.75} />
                         <span>{tx("Tự nháp giải thử", "Try on Scratchpad")}</span>
                       </div>
-                      <p className="text-[11px] text-[#4B5565] leading-relaxed">
+                      <p className="text-[11px] text-[var(--ink-muted)] leading-relaxed">
                         {tx("Tự gõ biểu thức hoặc viết bút tay để Thầy chấm ngay trên nháp.", "Write formulas or ink sketches for instant feedback from the Tutor.")}
                       </p>
                     </button>
@@ -1371,80 +1463,148 @@ export const ChalkboardScratchpad: React.FC<ChalkboardScratchpadProps> = ({
             );
           })()
         ) : (
-          <div className="space-y-3.5 max-w-3xl mx-auto">
+          <div
+            onMouseEnter={() => {
+              if (stepperState?.isPlaying) onBoardHoverFreeze?.(true);
+            }}
+            onMouseLeave={() => onBoardHoverFreeze?.(false)}
+            className="space-y-3 max-w-3xl mx-auto pb-10"
+          >
             {blocks.map((block, bIdx) => {
+              const hasNextRow = bIdx < blocks.length - 1;
+              const isLastBlock = bIdx === blocks.length - 1;
+              const showSpineGateHere = isLastBlock && Boolean(onAdvanceGate);
+              const nextStepNo =
+                stepperState?.gateNextStepIndex || (stepperState?.currentStepIndex ?? 0) + 1;
+              const totalClusterSteps =
+                stepperState?.gateTotalClusterSteps || stepperState?.totalSteps || 0;
+              const spineGateNode =
+                showSpineGateHere && stepperState?.gateKind === "next_board_step" ? (
+                  <div className="mt-3 pt-2.5 flex flex-wrap items-center gap-2">
+                    <button
+                      id="gate-next-step-btn"
+                      type="button"
+                      onClick={onAdvanceGate}
+                      className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-full bg-[var(--accent-ink)] hover:opacity-92 text-xs font-semibold text-white shadow-sm transition-all duration-150 active:scale-[0.985]"
+                    >
+                      <ArrowDown className="w-3.5 h-3.5 shrink-0" strokeWidth={2} />
+                      <span>
+                        {totalClusterSteps > 0
+                          ? tx(
+                              `Bước tiếp theo (${nextStepNo}/${totalClusterSteps})`,
+                              `Next Step (${nextStepNo}/${totalClusterSteps})`
+                            )
+                          : tx("Bước tiếp theo", "Next Step")}
+                      </span>
+                    </button>
+                    {onShowAllSteps && (
+                      <button
+                        type="button"
+                        onClick={onShowAllSteps}
+                        className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-full bg-[var(--surface-subtle)] hover:bg-[var(--accent-soft)] border border-[var(--border-hairline)] text-xs font-medium text-[var(--ink-secondary)] hover:text-[var(--accent-ink)] transition-colors"
+                      >
+                        <SkipForward className="w-3 h-3 shrink-0" strokeWidth={1.75} />
+                        <span>{tx("Hiện hết", "Show All")}</span>
+                      </button>
+                    )}
+                  </div>
+                ) : showSpineGateHere && stepperState?.gateKind === "continue_theory" ? (
+                  <div className="mt-3 pt-2.5 flex flex-wrap items-center gap-2">
+                    <button
+                      id="gate-continue-theory-btn"
+                      type="button"
+                      onClick={onAdvanceGate}
+                      className="inline-flex items-center gap-1.5 px-4 py-2 rounded-full bg-[var(--ink-primary)] hover:bg-[var(--accent-ink)] text-xs font-semibold text-[var(--surface-primary)] hover:text-white shadow-sm transition-all duration-150 active:scale-[0.985]"
+                    >
+                      <span>
+                        {stepperState.gateBoardTitle === "checkpoint"
+                          ? tx("Qua câu hỏi kiểm chứng bên trái", "Continue to Checkpoint on Left")
+                          : tx("Đọc tiếp lý thuyết bên trái", "Continue Theory on Left")}
+                      </span>
+                      <ArrowRight className="w-3.5 h-3.5 shrink-0" strokeWidth={2} />
+                    </button>
+                  </div>
+                ) : null;
+
               if (block.kind === "flowchart") {
                 return (
-                  <div
-                    key={block.id}
-                    className="p-4 rounded-2xl bg-[#F8FAFC] border border-[#E2E7F0] space-y-3"
-                  >
-                    <div className="flex items-center gap-2 text-[11px] font-mono uppercase tracking-wider text-[#1D4ED8] font-semibold">
-                      <GitBranch className="w-3.5 h-3.5" strokeWidth={1.75} />
-                      <span>{tx("Sơ đồ khái niệm & Liên kết Neo4j", "Concept Map & Graph Links")}</span>
+                  <div key={block.id} className="flex items-stretch gap-3">
+                    <div className="w-8 shrink-0 flex flex-col items-center pt-3 select-none">
+                      <GitBranch className="w-3.5 h-3.5 text-[var(--accent-ink)]" strokeWidth={1.75} />
+                      {hasNextRow && (
+                        <div aria-hidden="true" className="w-px flex-1 mt-1.5 bg-[var(--spine-line)]" />
+                      )}
                     </div>
-
-                    <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-3 gap-3">
-                      {block.nodes.map((node) => {
-                        const gn = matchGraphStatus(node, graphNodes);
-                        const isSelected = selectedItemId === node.id;
-                        const statusStyle = gn?.has_misconception
-                          ? "bg-[#FFF1F2] border-[#FECDD3] text-[#BE123C]"
-                          : gn?.is_paused_target
-                            ? "bg-[#EFF6FF] border-[#2563EB] text-[#1E3A8A]"
-                            : gn?.learned
-                              ? "bg-[#F0FDF4] border-[#BBF7D0] text-[#15803D]"
-                              : "bg-white border-[#E2E7F0] text-[#0B0D12]";
-                        return (
-                          <button
-                            key={node.id}
-                            type="button"
-                            onClick={() =>
-                              setSelectedItemId(isSelected ? "" : node.id)
-                            }
-                            className={`text-left p-3 rounded-xl border transition-all ${statusStyle} ${isSelected ? "ring-2 ring-[#2563EB]" : "hover:border-[#93C5FD]"
-                              }`}
-                          >
-                            <div className="flex items-center justify-between gap-2 mb-1">
-                              <span className="text-[11px] font-mono text-[#697586]">
-                                #{node.id}
-                              </span>
-                              {gn?.has_misconception && (
-                                <span className="text-[11px] px-1.5 py-0.5 rounded bg-white text-[#BE123C] font-semibold">
-                                  {tx("Cần ôn lại", "Needs Review")}
-                                </span>
-                              )}
-                              {gn?.learned && !gn.has_misconception && (
-                                <span className="text-[11px] px-1.5 py-0.5 rounded bg-white text-[#15803D] font-semibold">
-                                  {tx("Đã hiểu", "Mastered")}
-                                </span>
-                              )}
-                            </div>
-                            <div className="text-xs font-semibold">
-                              {gn ? resolveConceptLabel(gn) : (node.label || node.concept_id || node.id)}
-                            </div>
-                          </button>
-                        );
-                      })}
-                    </div>
-
-                    {block.edges.length > 0 && (
-                      <div className="flex flex-wrap gap-2 pt-2 border-t border-[#E2E7F0]">
-                        {block.edges.map((ed) => (
-                          <div
-                            key={ed.id}
-                            className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-white border border-[#E2E7F0] text-[11px] text-[#0B0D12]"
-                          >
-                            <span className="font-mono font-medium">{ed.from_id}</span>
-                            <ChevronRight className="w-3.5 h-3.5 text-[#1D4ED8]" strokeWidth={1.75} />
-                            <span className="font-mono font-medium">{ed.to_id}</span>
-                            {ed.label && (
-                              <span className="text-[#1D4ED8] italic">({ed.label})</span>
-                            )}
-                          </div>
-                        ))}
+                    <div className="flex-1 min-w-0">
+                      <div className="p-4 rounded-2xl bg-[var(--surface-subtle)]/75 border border-transparent hover:border-[var(--border-hairline)] transition-all space-y-3">
+                      <div className="flex items-center gap-2 text-[11px] font-mono uppercase tracking-wider text-[var(--accent-ink)] font-semibold">
+                        <span>{tx("Sơ đồ khái niệm & Liên kết Neo4j", "Concept Map & Graph Links")}</span>
                       </div>
-                    )}
+
+                      <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-3 gap-2.5">
+                        {block.nodes.map((node) => {
+                          const gn = matchGraphStatus(node, graphNodes);
+                          const isSelected = selectedItemId === node.id;
+                          const statusStyle = gn?.has_misconception
+                            ? "bg-rose-500/10 border-rose-500/30 text-rose-700"
+                            : gn?.is_paused_target
+                              ? "bg-[var(--accent-soft)] border-[var(--accent-ring)] text-[var(--accent-ink)]"
+                              : gn?.learned
+                                ? "bg-emerald-500/10 border-emerald-500/30 text-emerald-700"
+                                : "bg-[var(--surface-elevated)] border-[var(--border-hairline)] text-[var(--ink-primary)]";
+                          return (
+                            <button
+                              key={node.id}
+                              type="button"
+                              onClick={() =>
+                                setSelectedItemId(isSelected ? "" : node.id)
+                              }
+                              className={`text-left p-3 rounded-xl border transition-all ${statusStyle} ${isSelected ? "shadow-[var(--active-card-shadow)] border-[var(--accent-ring)]" : "hover:border-[var(--border-strong)]"
+                                }`}
+                            >
+                              <div className="flex items-center justify-between gap-2 mb-1">
+                                <span className="text-[11px] font-mono text-[var(--ink-muted)] tabular-nums">
+                                  #{node.id}
+                                </span>
+                                {gn?.has_misconception && (
+                                  <span className="text-[10px] px-1.5 py-0.5 rounded bg-[var(--surface-elevated)] text-rose-600 font-semibold">
+                                    {tx("Cần ôn lại", "Needs Review")}
+                                  </span>
+                                )}
+                                {gn?.learned && !gn.has_misconception && (
+                                  <span className="text-[10px] px-1.5 py-0.5 rounded bg-[var(--surface-elevated)] text-emerald-600 font-semibold">
+                                    {tx("Đã hiểu", "Mastered")}
+                                  </span>
+                                )}
+                              </div>
+                              <div className="text-xs font-semibold">
+                                {gn ? resolveConceptLabel(gn) : (node.label || node.concept_id || node.id)}
+                              </div>
+                            </button>
+                          );
+                        })}
+                      </div>
+
+                      {block.edges.length > 0 && (
+                        <div className="flex flex-wrap gap-2 pt-2 border-t border-[var(--border-hairline)]">
+                          {block.edges.map((ed) => (
+                            <div
+                              key={ed.id}
+                              className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-[var(--surface-elevated)] border border-[var(--border-hairline)] text-[11px] text-[var(--ink-primary)]"
+                            >
+                              <span className="font-mono font-medium">{ed.from_id}</span>
+                              <ChevronRight className="w-3.5 h-3.5 text-[var(--accent-ink)]" strokeWidth={1.75} />
+                              <span className="font-mono font-medium">{ed.to_id}</span>
+                              {ed.label && (
+                                <span className="text-[var(--accent-ink)] italic">({ed.label})</span>
+                              )}
+                            </div>
+                          ))}
+                        </div>
+                      )}
+                      </div>
+                      {spineGateNode}
+                    </div>
                   </div>
                 );
               }
@@ -1464,6 +1624,13 @@ export const ChalkboardScratchpad: React.FC<ChalkboardScratchpadProps> = ({
               );
               const isSelected = selectedItemId === item.id;
               const isActiveStep = Boolean(activeBoardItemId && activeBoardItemId === item.id);
+              const isElevated = isActiveStep || isSelected;
+              const spotlightDimClass =
+                (stepperState?.isPlaying || (stepperState?.gateKind && stepperState.gateKind !== "none")) &&
+                activeBoardItemId &&
+                item.id !== activeBoardItemId
+                  ? "opacity-55 hover:opacity-100 transition-opacity duration-200"
+                  : "";
               const emphAnn = (item.annotations || []).find((a) => a.op === "emphasize");
               const isEmerald = emphAnn?.color === "emerald" || item.filled_correct;
               const toggleCardSelection = () => {
@@ -1471,47 +1638,135 @@ export const ChalkboardScratchpad: React.FC<ChalkboardScratchpadProps> = ({
                 setSelectedItemId(nextId);
                 onSelectBoardItem?.(nextId || item.id);
               };
+              const askCardInComposer = (e: React.MouseEvent) => {
+                e.stopPropagation();
+                if (onFocusStepInComposer) {
+                  onFocusStepInComposer(item);
+                } else {
+                  onAskBoardElement(item);
+                }
+              };
+
+              const spineNum = String(item.step_no ?? bIdx + 1).padStart(2, "0");
+              const wrapSpineRow = (inner: React.ReactNode) => (
+                <div
+                  key={item.id}
+                  ref={(el) => {
+                    itemRefs.current[item.id] = el;
+                  }}
+                  className={`flex items-stretch gap-3 ${spotlightDimClass}`}
+                >
+                  <div className="w-8 shrink-0 flex flex-col items-center pt-3.5 select-none">
+                    <span
+                      className={`font-mono text-[11px] font-semibold tabular-nums transition-colors ${isElevated
+                        ? "text-[var(--accent-ink)]"
+                        : "text-[var(--ink-muted)]"
+                        }`}
+                    >
+                      {spineNum}
+                    </span>
+                    {hasNextRow && (
+                      <div aria-hidden="true" className="w-px flex-1 mt-1.5 bg-[var(--spine-line)]" />
+                    )}
+                  </div>
+                  <div className="flex-1 min-w-0">
+                    {inner}
+                    {spineGateNode}
+                  </div>
+                </div>
+              );
+
+              if (item.op === "plot_math") {
+                return wrapSpineRow(
+                  <MathPlotCard
+                    item={item}
+                    isActiveStep={isActiveStep}
+                    isStreaming={isStreaming}
+                    onSelect={toggleCardSelection}
+                    onAskStep={() => (onFocusStepInComposer ? onFocusStepInComposer(item) : onAskBoardElement(item))}
+                  />
+                );
+              }
+
+              if (item.op === "vector_space") {
+                return wrapSpineRow(
+                  <VectorSpaceCard
+                    item={item}
+                    isActiveStep={isActiveStep}
+                    isStreaming={isStreaming}
+                    onSelect={toggleCardSelection}
+                    onAskStep={() => (onFocusStepInComposer ? onFocusStepInComposer(item) : onAskBoardElement(item))}
+                  />
+                );
+              }
+
+              if (item.op === "diagram_flow") {
+                return wrapSpineRow(
+                  <DiagramFlowCard
+                    item={item}
+                    isActiveStep={isActiveStep}
+                    isStreaming={isStreaming}
+                    onSelect={toggleCardSelection}
+                    onAskStep={() => (onFocusStepInComposer ? onFocusStepInComposer(item) : onAskBoardElement(item))}
+                  />
+                );
+              }
+
+              if (item.op === "matrix_op") {
+                return wrapSpineRow(
+                  <MatrixOpCard
+                    item={item}
+                    isActiveStep={isActiveStep}
+                    isStreaming={isStreaming}
+                    onSelect={toggleCardSelection}
+                    onAskStep={() => (onFocusStepInComposer ? onFocusStepInComposer(item) : onAskBoardElement(item))}
+                  />
+                );
+              }
 
               if (item.op === "pin_simulation" && item.simulation) {
                 const simData = item.simulation;
-                return (
+                return wrapSpineRow(
                   <div
-                    key={item.id}
-                    ref={(el) => {
-                      itemRefs.current[item.id] = el;
-                    }}
-                    className={`group p-4 rounded-2xl border bg-white space-y-2.5 transition-all ${isActiveStep || isSelected
-                        ? "border-[#2563EB] ring-2 ring-[#2563EB]/15"
-                        : "border-[#E2E7F0] hover:border-[#93C5FD]"
+                    onClick={toggleCardSelection}
+                    className={`group p-4 rounded-2xl border cursor-pointer transition-all space-y-2.5 ${isElevated
+                      ? "bg-[var(--surface-elevated)] border-[var(--accent-ring)]/40 shadow-[var(--active-card-shadow)]"
+                      : "bg-transparent border-transparent hover:bg-[var(--surface-subtle)]/70"
                       }`}
                   >
                     <div className="flex flex-wrap items-center justify-between gap-2">
-                      <div className="flex items-center gap-2 min-w-0">
-                        {item.step_no && (
-                          <span className="inline-flex items-center px-2 py-0.5 rounded-md bg-[#0B0D12] text-[11px] font-mono font-semibold text-white tabular-nums">
-                            {tx("Bước", "Step")} {item.step_no}
-                          </span>
+                      <span className="inline-flex items-center gap-1.5 text-[11px] font-semibold text-[var(--accent-ink)]">
+                        <FlaskConical className="w-3.5 h-3.5" strokeWidth={1.75} />
+                        <span>{simData.title || tx("Mô phỏng tương tác", "Interactive Simulation")}</span>
+                      </span>
+                      <div className="opacity-0 group-hover:opacity-100 focus-within:opacity-100 transition-opacity flex items-center gap-1">
+                        {item.narration && onSpeakStep && (
+                          <button
+                            type="button"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              onSpeakStep(item);
+                            }}
+                            title={tx("Nghe Thầy giải thích mô phỏng", "Listen to Tutor explanation")}
+                            className="p-1 rounded-md text-[var(--ink-secondary)] hover:text-[var(--accent-ink)] hover:bg-[var(--accent-soft)] transition-colors"
+                          >
+                            <Volume2 className="w-3.5 h-3.5" strokeWidth={1.75} />
+                          </button>
                         )}
-                        <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-[#EFF6FF] text-[11px] font-semibold text-[#1D4ED8]">
-                          <FlaskConical className="w-3 h-3" strokeWidth={1.75} />
-                          <span>{tx("Mô phỏng tương tác", "Interactive Simulation")}</span>
-                        </span>
-                      </div>
-                      {item.narration && onSpeakStep && (
                         <button
                           type="button"
-                          onClick={() => onSpeakStep(item)}
-                          title={tx("Nghe Thầy giải thích mô phỏng", "Listen to Tutor explanation")}
-                          className="opacity-70 group-hover:opacity-100 p-1 rounded-lg text-[#4B5565] hover:text-[#1D4ED8] hover:bg-[#EFF6FF] transition-all"
+                          onClick={askCardInComposer}
+                          className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-medium text-[var(--ink-secondary)] hover:text-[var(--accent-ink)] hover:bg-[var(--accent-soft)] transition-colors"
                         >
-                          <Volume2 className="w-3.5 h-3.5" strokeWidth={1.75} />
+                          <HelpCircle className="w-3 h-3" strokeWidth={1.75} />
+                          <span>{tx("Hỏi", "Ask")}</span>
                         </button>
-                      )}
+                      </div>
                     </div>
 
                     <React.Suspense
                       fallback={
-                        <div className="p-6 text-center text-xs text-[#4B5565]">
+                        <div className="p-6 text-center text-xs text-[var(--ink-secondary)]">
                           {tx("Đang khởi tạo mô phỏng tương tác...", "Initializing interactive simulation...")}
                         </div>
                       }
@@ -1536,7 +1791,7 @@ export const ChalkboardScratchpad: React.FC<ChalkboardScratchpadProps> = ({
                     </React.Suspense>
 
                     {item.narration && (
-                      <div className="pt-2 border-t border-[#F1F5F9] text-xs text-[#334155] leading-relaxed">
+                      <div className="pt-2 border-t border-[var(--border-hairline)] text-xs text-[var(--ink-secondary)] leading-relaxed">
                         <FormattedContent content={item.narration} />
                       </div>
                     )}
@@ -1545,123 +1800,92 @@ export const ChalkboardScratchpad: React.FC<ChalkboardScratchpadProps> = ({
               }
 
               if (item.op === "pin_figure") {
-                return (
-                  <div
-                    key={item.id}
-                    ref={(el) => {
-                      itemRefs.current[item.id] = el;
-                    }}
-                  >
-                    <PinnedFigureCard
-                      item={item}
-                      figures={figures}
-                      isSelected={isSelected || isActiveStep}
-                      socraticTargetFigureId={socraticTargetFigureId}
-                      selectedSocraticBox={selectedSocraticBox}
-                      onSelectSocraticBox={onSelectSocraticBox}
-                      onToggleSelect={toggleCardSelection}
-                      onAskBoardElement={onAskBoardElement}
-                      onAskFigureInk={onAskFigureInk}
-                      onJumpToSource={onJumpToSource}
-                    />
-                  </div>
+                return wrapSpineRow(
+                  <PinnedFigureCard
+                    item={item}
+                    figures={figures}
+                    isSelected={isSelected || isActiveStep}
+                    socraticTargetFigureId={socraticTargetFigureId}
+                    selectedSocraticBox={selectedSocraticBox}
+                    onSelectSocraticBox={onSelectSocraticBox}
+                    onToggleSelect={toggleCardSelection}
+                    onAskBoardElement={onAskBoardElement}
+                    onFocusStepInComposer={onFocusStepInComposer}
+                    onAskFigureInk={onAskFigureInk}
+                    onJumpToSource={onJumpToSource}
+                  />
                 );
               }
 
               if (item.op === "pin_excerpt") {
                 const isStudentPin = item.source_kind === "student";
                 const locText = [
-                  item.page_number ? `${tx("Trang", "Page")} ${item.page_number}` : "",
+                  item.page_number ? `${tx("Tr.", "p.")} ${item.page_number}` : "",
                   item.section_ref || "",
                 ]
                   .filter(Boolean)
                   .join(" · ");
-                return (
+                return wrapSpineRow(
                   <div
-                    key={item.id}
-                    ref={(el) => {
-                      itemRefs.current[item.id] = el;
-                    }}
                     onClick={toggleCardSelection}
-                    className={`p-4 rounded-2xl border cursor-pointer transition-all space-y-2.5 ${isActiveStep || isSelected
-                        ? "bg-white border-[#2563EB] ring-2 ring-[#2563EB]/15"
-                        : "bg-white border-[#CBD5E1] hover:border-[#2563EB]"
+                    className={`group p-4 rounded-2xl border cursor-pointer transition-all space-y-2.5 ${isElevated
+                      ? "bg-[var(--surface-elevated)] border-[var(--accent-ring)]/40 shadow-[var(--active-card-shadow)]"
+                      : "bg-transparent border-transparent hover:bg-[var(--surface-subtle)]/70"
                       }`}
                   >
                     <div className="flex flex-wrap items-center justify-between gap-2">
                       <div className="flex items-center gap-2 min-w-0">
-                        {item.step_no && (
-                          <span className="inline-flex items-center px-2 py-0.5 rounded-md bg-[#F1F5F9] text-[11px] font-mono font-semibold text-[#0B0D12] tabular-nums">
-                            {tx("Bước", "Step")} {item.step_no}
-                          </span>
-                        )}
                         <span
-                          className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[11px] font-semibold ${isStudentPin
-                              ? "bg-[#0B0D12] text-white"
-                              : "bg-[#EFF6FF] text-[#1D4ED8]"
+                          className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-semibold ${isStudentPin
+                            ? "bg-[var(--ink-primary)] text-[var(--surface-primary)]"
+                            : "bg-[var(--accent-soft)] text-[var(--accent-ink)]"
                             }`}
                         >
                           <BookOpen className="w-3 h-3" strokeWidth={1.75} />
                           <span>{isStudentPin ? tx("Đoạn em ghim hỏi", "Your Pinned Excerpt") : tx("Trích giáo trình", "Textbook Excerpt")}</span>
                         </span>
                         {item.title && (
-                          <span className="text-xs font-bold text-[#0B0D12] truncate">
+                          <span className="text-xs font-semibold text-[var(--ink-primary)] truncate">
                             {item.title}
                           </span>
                         )}
                       </div>
-                      {(locText || onJumpToSource) && onJumpToSource && (
+                      <div className="opacity-0 group-hover:opacity-100 focus-within:opacity-100 transition-opacity flex items-center gap-1">
+                        {(locText || onJumpToSource) && onJumpToSource && (
+                          <button
+                            type="button"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              onJumpToSource({
+                                section: item.section_ref || undefined,
+                                pageNumber: item.page_number ?? undefined,
+                                sourceFile: item.source_file || undefined,
+                              });
+                            }}
+                            className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-[var(--accent-soft)] hover:bg-[var(--accent-ink)] text-[11px] font-medium text-[var(--accent-ink)] hover:text-white transition-colors"
+                          >
+                            <span>{locText || tx("Mở sách gốc", "Open Source")}</span>
+                            <ExternalLink className="w-2.5 h-2.5" strokeWidth={1.75} />
+                          </button>
+                        )}
                         <button
                           type="button"
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            onJumpToSource({
-                              section: item.section_ref || undefined,
-                              pageNumber: item.page_number ?? undefined,
-                              sourceFile: item.source_file || undefined,
-                            });
-                          }}
-                          className="inline-flex items-center gap-1 px-2 py-0.5 rounded-lg bg-[#EFF6FF] hover:bg-[#1D4ED8] text-[11px] font-medium text-[#1D4ED8] hover:text-white transition-colors"
+                          onClick={askCardInComposer}
+                          className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-medium text-[var(--ink-secondary)] hover:text-[var(--accent-ink)] hover:bg-[var(--accent-soft)] transition-colors"
                         >
-                          <span>{locText || tx("Mở sách gốc", "Open Source")}</span>
-                          <ExternalLink className="w-2.5 h-2.5" strokeWidth={1.75} />
+                          <HelpCircle className="w-3 h-3" strokeWidth={1.75} />
+                          <span>{tx("Hỏi", "Ask")}</span>
                         </button>
-                      )}
+                      </div>
                     </div>
 
-                    <div className="p-3 rounded-xl bg-[#F8FAFC] text-xs text-[#0B0D12]">
+                    <div className="p-3 rounded-xl bg-[var(--surface-subtle)] border border-[var(--border-hairline)] text-xs text-[var(--ink-primary)]">
                       <FormattedContent content={item.markdown || item.text || ""} />
                     </div>
 
                     {item.narration && (
-                      <div className="pt-2.5 border-t border-[#F1F5F9] text-xs text-[#334155] leading-relaxed">
+                      <div className="pt-2 border-t border-[var(--border-hairline)] text-xs text-[var(--ink-secondary)] leading-relaxed">
                         <FormattedContent content={item.narration} />
-                      </div>
-                    )}
-
-                    {isSelected && (
-                      <div
-                        onClick={(e) => e.stopPropagation()}
-                        className="pt-2 border-t border-[#E2E7F0] flex flex-wrap items-center gap-2"
-                      >
-                        <input
-                          type="text"
-                          value={customElementQ}
-                          onChange={(e) => setCustomElementQ(e.target.value)}
-                          placeholder={tx(`Hỏi Thầy chi tiết hơn về đoạn ${item.id}...`, `Ask Tutor for details on excerpt ${item.id}...`)}
-                          className="flex-1 min-w-[200px] bg-[#F8FAFC] border border-[#CBD5E1] rounded-xl px-3 py-1.5 text-xs text-[#0B0D12] placeholder-[#525E70] focus:outline-none focus:bg-white focus:border-[#2563EB]"
-                        />
-                        <button
-                          type="button"
-                          onClick={() => {
-                            onAskBoardElement(item, customElementQ.trim() || undefined);
-                            setCustomElementQ("");
-                          }}
-                          className="flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-[#1D4ED8] hover:bg-[#1E40AF] text-xs font-semibold text-white transition-colors"
-                        >
-                          <HelpCircle className="w-3.5 h-3.5" strokeWidth={1.75} />
-                          <span>{tx("Giải thích ngay bên dưới", "Explain below")}</span>
-                        </button>
                       </div>
                     )}
                   </div>
@@ -1671,17 +1895,11 @@ export const ChalkboardScratchpad: React.FC<ChalkboardScratchpadProps> = ({
               if (item.op === "write_eq" || item.op === "transform_eq") {
                 const narrationText = (item.narration || "").trim();
                 const showStandaloneNote = Boolean(item.note && item.note.trim());
-                return (
-                  <div
-                    key={item.id}
-                    ref={(el) => {
-                      itemRefs.current[item.id] = el;
-                    }}
-                    className="space-y-2"
-                  >
+                return wrapSpineRow(
+                  <div className="space-y-1.5">
                     {(showStepBridge || (bIdx === 0 && item.op === "transform_eq")) && (
-                      <div className="flex items-center gap-2 pl-5 text-[11px] text-[#4B5565]">
-                        <ArrowDown className="w-3.5 h-3.5 text-[#1D4ED8] shrink-0" strokeWidth={2} />
+                      <div className="flex items-center gap-2 pl-2 text-[11px] text-[var(--ink-secondary)]">
+                        <ArrowDown className="w-3 h-3 text-[var(--accent-ink)] shrink-0" strokeWidth={2} />
                         <span className="font-medium">
                           {item.reason || item.note || tx("Bước tiếp theo", "Next step")}
                         </span>
@@ -1689,7 +1907,7 @@ export const ChalkboardScratchpad: React.FC<ChalkboardScratchpadProps> = ({
                           <button
                             type="button"
                             onClick={() => onUnfoldStepBridge(prevMathItem, item)}
-                            className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-[#EFF6FF] hover:bg-[#1D4ED8] text-[11px] font-semibold text-[#1D4ED8] hover:text-white transition-colors"
+                            className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-[var(--accent-soft)] hover:bg-[var(--accent-ink)] text-[11px] font-semibold text-[var(--accent-ink)] hover:text-white transition-colors"
                             title={tx("Mở thêm bước giải thích trung gian ngay tại khớp chuyển này", "Reveal an intermediate derivation step here")}
                           >
                             <Sparkles className="w-2.5 h-2.5" strokeWidth={2} />
@@ -1701,43 +1919,63 @@ export const ChalkboardScratchpad: React.FC<ChalkboardScratchpadProps> = ({
 
                     <div
                       onClick={toggleCardSelection}
-                      className={`group relative p-4 rounded-2xl border cursor-pointer transition-all ${item.struck_out
-                          ? "bg-[#FFF1F2] border-[#FECDD3]"
-                          : isEmerald
-                            ? "bg-[#F0FDF4] border-[#86EFAC] ring-2 ring-[#15803D]/15"
-                            : isActiveStep
-                              ? "bg-white border-[#2563EB] ring-2 ring-[#2563EB]/20"
-                              : emphAnn
-                                ? "bg-[#EFF6FF]/55 border-[#2563EB]"
-                                : isSelected
-                                  ? "bg-white border-[#2563EB] ring-2 ring-[#2563EB]/20"
-                                  : "bg-white border-[#E2E7F0] hover:border-[#93C5FD]"
+                      className={`group relative px-4 py-3.5 rounded-2xl border cursor-pointer transition-all ${item.struck_out
+                        ? "bg-rose-500/10 border-rose-500/35"
+                        : isEmerald
+                          ? "bg-emerald-500/10 border-emerald-500/40 shadow-[var(--active-card-shadow)]"
+                          : isElevated
+                            ? "bg-[var(--surface-elevated)] border-[var(--accent-ring)]/40 shadow-[var(--active-card-shadow)]"
+                            : emphAnn
+                              ? "bg-[var(--accent-soft)]/50 border-[var(--accent-ring)]/35"
+                              : "bg-transparent border-transparent hover:bg-[var(--surface-subtle)]/70"
                         }`}
                     >
-                      <div className="flex flex-wrap items-center justify-between gap-2 mb-2">
+                      <div className="flex flex-wrap items-center justify-between gap-2 mb-1.5 min-h-[20px]">
                         <div className="flex flex-wrap items-center gap-1.5">
-                          {item.step_no && (
-                            <span
-                              className={`text-[11px] font-mono font-semibold px-2 py-0.5 rounded-md tabular-nums ${isActiveStep
-                                  ? "bg-[#1D4ED8] text-white"
-                                  : "bg-[#0B0D12] text-white"
-                                }`}
-                            >
-                              {tx("Bước", "Step")} {item.step_no}
-                            </span>
-                          )}
                           {item.source_kind === "student" && (
-                            <span className="text-[11px] px-2 py-0.5 rounded-md bg-[#EFF6FF] text-[#1D4ED8] font-semibold">
+                            <span className="text-[11px] px-2 py-0.5 rounded-full bg-[var(--accent-soft)] text-[var(--accent-ink)] font-semibold">
                               {tx("Nháp của em", "My Scratchpad")}
                             </span>
                           )}
                           {showStandaloneNote && narrationText && (
-                            <span className="text-[11px] font-medium text-[#4B5565]">
+                            <span className="text-[11px] font-medium text-[var(--ink-secondary)]">
                               {item.note}
                             </span>
                           )}
+                          {item.pointer_label && (
+                            <span className="inline-flex items-center gap-1 text-[11px] px-2 py-0.5 rounded-full bg-amber-500/15 text-amber-700 font-semibold">
+                              <Target className="w-3 h-3 shrink-0" strokeWidth={1.75} />
+                              <span>{item.pointer_label}</span>
+                            </span>
+                          )}
+                          {isActiveStep && (
+                            <span className="inline-flex items-center gap-1.5 text-[11px] px-2 py-0.5 rounded-full bg-[var(--accent-soft)] text-[var(--accent-ink)] font-semibold">
+                              {isStreaming && (
+                                <span className="w-1.5 h-1.5 rounded-full bg-[var(--accent-ink)] animate-ping" />
+                              )}
+                              <span>{isStreaming ? tx("Đang giảng", "Teaching") : tx("Đang xem", "Active")}</span>
+                            </span>
+                          )}
+                          {emphAnn?.label && (
+                            <span
+                              className={`inline-flex items-center gap-1 text-[11px] px-2 py-0.5 rounded-full font-semibold ${isEmerald
+                                ? "bg-emerald-600 text-white"
+                                : "bg-[var(--accent-ink)] text-white"
+                                }`}
+                            >
+                              <CircleDot className="w-3 h-3" strokeWidth={2} />
+                              {emphAnn.label}
+                            </span>
+                          )}
+                          {item.struck_out && (
+                            <span className="text-[11px] px-2 py-0.5 rounded-full bg-[var(--surface-elevated)] text-rose-600 font-semibold flex items-center gap-1">
+                              <XCircle className="w-3 h-3" strokeWidth={1.75} />
+                              {item.strike_reason || tx("Cần sửa", "Needs fix")}
+                            </span>
+                          )}
                         </div>
-                        <div className="flex items-center gap-1.5">
+
+                        <div className="opacity-0 group-hover:opacity-100 focus-within:opacity-100 transition-opacity flex items-center gap-1">
                           {item.page_number != null && onJumpToSource && (
                             <button
                               type="button"
@@ -1749,7 +1987,7 @@ export const ChalkboardScratchpad: React.FC<ChalkboardScratchpadProps> = ({
                                   sourceFile: item.source_file || undefined,
                                 });
                               }}
-                              className="opacity-0 group-hover:opacity-100 inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-[#EFF6FF] text-[11px] font-medium text-[#1D4ED8] transition-opacity"
+                              className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-[var(--accent-soft)] text-[11px] font-medium text-[var(--accent-ink)]"
                             >
                               <BookOpen className="w-3 h-3" strokeWidth={1.75} />
                               <span>{tx("Tr.", "p.")}{item.page_number}</span>
@@ -1764,11 +2002,32 @@ export const ChalkboardScratchpad: React.FC<ChalkboardScratchpadProps> = ({
                                 e.stopPropagation();
                                 onSpeakStep(item);
                               }}
-                              className="opacity-0 group-hover:opacity-100 p-1 rounded-md text-[#4B5565] hover:text-[#1D4ED8] hover:bg-[#EFF6FF] transition-all"
+                              className="p-1 rounded-full text-[var(--ink-secondary)] hover:text-[var(--accent-ink)] hover:bg-[var(--accent-soft)] transition-colors"
                             >
                               <Volume2 className="w-3.5 h-3.5" strokeWidth={1.75} />
                             </button>
                           )}
+                          <button
+                            type="button"
+                            onClick={askCardInComposer}
+                            className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-medium text-[var(--ink-secondary)] hover:text-[var(--accent-ink)] hover:bg-[var(--accent-soft)] transition-colors"
+                            title={tx("Ghim bước này vào khung hỏi ở dưới", "Pin this step into the composer below")}
+                          >
+                            <HelpCircle className="w-3 h-3" strokeWidth={1.75} />
+                            <span>{tx("Hỏi", "Ask")}</span>
+                          </button>
+                          <button
+                            type="button"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              onAskBoardElement(item);
+                            }}
+                            className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-medium text-[var(--ink-secondary)] hover:text-[var(--accent-ink)] hover:bg-[var(--accent-soft)] transition-colors"
+                            title={tx("Bung bước giải thích trung gian ngay tại đây", "Unfold intermediate step here")}
+                          >
+                            <Sparkles className="w-3 h-3" strokeWidth={1.75} />
+                            <span>{tx("Bung chi tiết", "Unfold")}</span>
+                          </button>
                           {item.source_kind === "student" && onDeleteStudentScratchItem && (
                             <button
                               type="button"
@@ -1778,64 +2037,39 @@ export const ChalkboardScratchpad: React.FC<ChalkboardScratchpadProps> = ({
                                 e.stopPropagation();
                                 onDeleteStudentScratchItem(currentViewSheetId, item.id);
                               }}
-                              className="opacity-65 group-hover:opacity-100 p-1 rounded-md text-[#4B5565] hover:text-[#BE123C] hover:bg-[#FFF1F2] transition-all"
+                              className="p-1 rounded-full text-[var(--ink-secondary)] hover:text-rose-600 hover:bg-rose-500/10 transition-colors"
                             >
                               <Trash2 className="w-3.5 h-3.5" strokeWidth={1.75} />
                             </button>
-                          )}
-                          {isActiveStep && (
-                            <span className="inline-flex items-center gap-1.5 text-[11px] px-2.5 py-0.5 rounded-full bg-[#EFF6FF] text-[#1D4ED8] font-semibold">
-                              {isStreaming && (
-                                <span className="w-1.5 h-1.5 rounded-full bg-[#1D4ED8] animate-ping" />
-                              )}
-                              <span>{isStreaming ? tx("Đang giảng", "Teaching") : tx("Đang xem", "Active")}</span>
-                            </span>
-                          )}
-                          {emphAnn?.label && (
-                            <span
-                              className={`inline-flex items-center gap-1 text-[11px] px-2.5 py-0.5 rounded-full font-semibold ${isEmerald
-                                  ? "bg-white text-[#15803D]"
-                                  : "bg-[#1D4ED8] text-white"
-                                }`}
-                            >
-                              <CircleDot className="w-3 h-3" strokeWidth={2} />
-                              {emphAnn.label}
-                            </span>
-                          )}
-                          {item.struck_out && (
-                            <span className="text-[11px] px-2.5 py-0.5 rounded-full bg-white text-[#BE123C] font-semibold flex items-center gap-1">
-                              <XCircle className="w-3 h-3" strokeWidth={1.75} />
-                              {item.strike_reason || tx("Cần sửa", "Needs fix")}
-                            </span>
                           )}
                         </div>
                       </div>
 
                       <div
-                        className={`text-center text-base text-[#0B0D12] py-1 ${item.struck_out ? "line-through decoration-[#BE123C] decoration-2" : ""
+                        className={`text-center text-base text-[var(--ink-primary)] py-1.5 ${item.struck_out ? "line-through decoration-rose-600 decoration-2" : ""
                           }`}
                       >
                         <KatexMath tex={item.latex || ""} displayMode />
                       </div>
 
                       {item.focus && (
-                        <div className="mt-2.5 flex items-center justify-center gap-2 text-xs text-[#1E3A8A]">
-                          <span className="text-[11px] font-mono font-semibold text-[#1D4ED8]">
+                        <div className="mt-2 flex items-center justify-center gap-2 text-xs text-[var(--accent-ink)]">
+                          <span className="text-[11px] font-mono font-semibold">
                             {tx("Điểm nhấn:", "Key Focus:")}
                           </span>
-                          <span className="px-2.5 py-0.5 rounded-lg bg-[#EFF6FF] text-[#0B0D12]">
+                          <span className="px-2.5 py-0.5 rounded-lg bg-[var(--accent-soft)] text-[var(--ink-primary)]">
                             <KatexMath tex={item.focus} />
                           </span>
                         </div>
                       )}
 
                       {narrationText ? (
-                        <div className="mt-3 pt-2.5 border-t border-[#F1F5F9] text-xs text-[#334155] leading-relaxed">
+                        <div className="mt-2.5 pt-2 border-t border-[var(--border-hairline)] text-xs text-[var(--ink-secondary)] leading-relaxed">
                           <FormattedContent content={narrationText} />
                         </div>
                       ) : (
                         showStandaloneNote && (
-                          <p className="mt-2.5 px-3 py-1.5 rounded-lg bg-[#F8FAFC] text-xs text-[#4B5565] text-center">
+                          <p className="mt-2 text-xs text-[var(--ink-secondary)] text-center">
                             {item.note}
                           </p>
                         )
@@ -1857,39 +2091,10 @@ export const ChalkboardScratchpad: React.FC<ChalkboardScratchpadProps> = ({
                                 item.id
                               )
                             }
-                            className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-white hover:bg-[#1D4ED8] text-[11px] font-semibold text-[#BE123C] hover:text-white transition-colors"
+                            className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-[var(--surface-elevated)] hover:bg-[var(--accent-ink)] text-[11px] font-semibold text-rose-600 hover:text-white border border-[var(--border-hairline)] transition-colors"
                           >
                             <FlaskConical className="w-3.5 h-3.5" strokeWidth={1.75} />
                             <span>{tx("Phản ví dụ Mô phỏng", "Visual Counterexample")}</span>
-                          </button>
-                        </div>
-                      )}
-
-                      {isSelected && (
-                        <div
-                          onClick={(e) => e.stopPropagation()}
-                          className="mt-3 pt-3 border-t border-[#E2E7F0] flex flex-wrap items-center gap-2"
-                        >
-                          <input
-                            id={`board-step-q-${item.id}`}
-                            name="board_step_question"
-                            aria-label={`${tx("Hỏi thêm về bước", "Ask about step")} ${item.step_no || ""}`}
-                            type="text"
-                            value={customElementQ}
-                            onChange={(e) => setCustomElementQ(e.target.value)}
-                            placeholder={tx("Hỏi riêng bước này (hoặc để trống để bung chi tiết)...", "Ask about this step (or leave blank to unfold details)...")}
-                            className="flex-1 min-w-[200px] bg-[#F8FAFC] border border-[#CBD5E1] rounded-xl px-3 py-1.5 text-xs text-[#0B0D12] placeholder-[#525E70] focus:outline-none focus:bg-white focus:border-[#2563EB]"
-                          />
-                          <button
-                            type="button"
-                            onClick={() => {
-                              onAskBoardElement(item, customElementQ.trim() || undefined);
-                              setCustomElementQ("");
-                            }}
-                            className="flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-[#0B0D12] hover:bg-[#1D4ED8] text-xs font-semibold text-white transition-colors"
-                          >
-                            <HelpCircle className="w-3.5 h-3.5" strokeWidth={1.75} />
-                            <span>{tx("Bung bước trung gian", "Unfold Intermediate Step")}</span>
                           </button>
                         </div>
                       )}
@@ -1901,34 +2106,39 @@ export const ChalkboardScratchpad: React.FC<ChalkboardScratchpadProps> = ({
               if (item.op === "trace_table") {
                 const headers = item.headers || [];
                 const rows = item.rows || [];
-                return (
+                return wrapSpineRow(
                   <div
-                    key={item.id}
-                    ref={(el) => {
-                      itemRefs.current[item.id] = el;
-                    }}
-                    className={`p-4 rounded-2xl bg-white border space-y-2.5 overflow-x-auto transition-all ${isActiveStep ? "border-[#2563EB] ring-2 ring-[#2563EB]/20" : "border-[#E2E7F0]"
+                    onClick={toggleCardSelection}
+                    className={`group p-4 rounded-2xl border cursor-pointer space-y-2.5 overflow-x-auto transition-all ${isElevated
+                      ? "bg-[var(--surface-elevated)] border-[var(--accent-ring)]/40 shadow-[var(--active-card-shadow)]"
+                      : "bg-transparent border-transparent hover:bg-[var(--surface-subtle)]/70"
                       }`}
                   >
-                    <div className="flex flex-wrap items-center justify-between gap-2 text-xs font-bold text-[#0B0D12]">
+                    <div className="flex flex-wrap items-center justify-between gap-2 text-xs font-semibold text-[var(--ink-primary)]">
                       <div className="flex items-center gap-2">
-                        {item.step_no && (
-                          <span className="text-[11px] font-mono font-semibold px-2 py-0.5 rounded-md bg-[#0B0D12] text-white tabular-nums">
-                            {tx("Bước", "Step")} {item.step_no}
-                          </span>
-                        )}
-                        <Table2 className="w-4 h-4 text-[#1D4ED8]" strokeWidth={1.75} />
+                        <Table2 className="w-4 h-4 text-[var(--accent-ink)]" strokeWidth={1.75} />
                         <span>{item.title || tx("Bảng chạy tay từng bước", "Step-by-step Trace Table")}</span>
                       </div>
-                      {isActiveStep && (
-                        <span className="text-[11px] px-2.5 py-0.5 rounded-full bg-[#EFF6FF] text-[#1D4ED8] font-semibold">
-                          {tx("Đang theo dõi bảng này", "Active table")}
-                        </span>
-                      )}
+                      <div className="flex items-center gap-1.5">
+                        {item.pointer_label && (
+                          <span className="inline-flex items-center gap-1 text-[11px] px-2 py-0.5 rounded-full bg-amber-500/15 text-amber-700 font-semibold">
+                            <Target className="w-3 h-3 shrink-0" strokeWidth={1.75} />
+                            <span>{item.pointer_label}</span>
+                          </span>
+                        )}
+                        <button
+                          type="button"
+                          onClick={askCardInComposer}
+                          className="opacity-0 group-hover:opacity-100 inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-medium text-[var(--ink-secondary)] hover:text-[var(--accent-ink)] hover:bg-[var(--accent-soft)] transition-all"
+                        >
+                          <HelpCircle className="w-3 h-3" strokeWidth={1.75} />
+                          <span>{tx("Hỏi", "Ask")}</span>
+                        </button>
+                      </div>
                     </div>
                     <table className="w-full text-left border-collapse text-xs">
                       <thead>
-                        <tr className="bg-[#F8FAFC] border-y border-[#E2E7F0] text-[#1D4ED8] font-mono">
+                        <tr className="bg-[var(--surface-subtle)] border-y border-[var(--border-hairline)] text-[var(--accent-ink)] font-mono">
                           {headers.map((h, hIdx) => (
                             <th key={hIdx} className="py-2 px-3 font-semibold">
                               {h}
@@ -1940,9 +2150,9 @@ export const ChalkboardScratchpad: React.FC<ChalkboardScratchpadProps> = ({
                         {rows.map((r, rIdx) => (
                           <tr
                             key={rIdx}
-                            className={`border-b border-[#E2E7F0] font-mono tabular-nums ${rIdx === rows.length - 1
-                                ? "bg-[#EFF6FF] text-[#1E3A8A] font-semibold"
-                                : "text-[#0B0D12]"
+                            className={`border-b border-[var(--border-hairline)] font-mono tabular-nums ${rIdx === rows.length - 1
+                              ? "bg-[var(--accent-soft)]/70 text-[var(--accent-ink)] font-semibold"
+                              : "text-[var(--ink-primary)]"
                               }`}
                           >
                             {r.map((cell, cIdx) => (
@@ -1955,7 +2165,7 @@ export const ChalkboardScratchpad: React.FC<ChalkboardScratchpadProps> = ({
                       </tbody>
                     </table>
                     {item.narration && (
-                      <div className="pt-2.5 border-t border-[#F1F5F9] text-xs text-[#334155] leading-relaxed">
+                      <div className="pt-2 border-t border-[var(--border-hairline)] text-xs text-[var(--ink-secondary)] leading-relaxed">
                         <FormattedContent content={item.narration} />
                       </div>
                     )}
@@ -1971,65 +2181,54 @@ export const ChalkboardScratchpad: React.FC<ChalkboardScratchpadProps> = ({
                   if (!trimmed || !onSubmitBlank) return;
                   onSubmitBlank(trimmed, item);
                 };
-                return (
+                return wrapSpineRow(
                   <div
-                    key={item.id}
-                    ref={(el) => {
-                      itemRefs.current[item.id] = el;
-                    }}
                     className={`p-4 rounded-2xl border space-y-3 transition-all ${item.filled_correct
-                        ? "bg-[#F0FDF4] border-[#86EFAC]"
-                        : item.struck_out
-                          ? "bg-[#FFF1F2] border-[#FECDD3]"
-                          : isActiveStep
-                            ? "bg-[#EFF6FF]/85 border-[#2563EB] ring-2 ring-[#2563EB]/20"
-                            : "bg-[#EFF6FF]/65 border-[#93C5FD]"
+                      ? "bg-emerald-500/10 border-emerald-500/40"
+                      : item.struck_out
+                        ? "bg-rose-500/10 border-rose-500/40"
+                        : isElevated
+                          ? "bg-[var(--surface-elevated)] border-[var(--accent-ring)] shadow-[var(--active-card-shadow)]"
+                          : "bg-[var(--accent-soft)]/45 border-[var(--accent-ring)]/30"
                       }`}
                   >
                     <div className="flex flex-wrap items-center justify-between gap-2">
-                      <div className="flex flex-wrap items-center gap-2">
-                        {item.step_no && (
-                          <span className="text-[11px] font-mono font-semibold px-2 py-0.5 rounded-md bg-[#1D4ED8] text-white tabular-nums">
-                            {tx("Bước", "Step")} {item.step_no}
-                          </span>
-                        )}
-                        <span className="inline-flex items-center gap-1.5 text-xs font-bold text-[#0B0D12]">
-                          <PenTool className="w-3.5 h-3.5 text-[#1D4ED8]" strokeWidth={1.75} />
-                          <span>{item.title || tx("Bài tập tương tác trên bảng", "Interactive Board Exercise")}</span>
-                        </span>
-                      </div>
+                      <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-[var(--ink-primary)]">
+                        <PenTool className="w-3.5 h-3.5 text-[var(--accent-ink)]" strokeWidth={1.75} />
+                        <span>{item.title || tx("Bài tập tương tác trên bảng", "Interactive Board Exercise")}</span>
+                      </span>
                       {item.filled_correct ? (
-                        <span className="inline-flex items-center gap-1 text-xs font-semibold text-[#15803D]">
+                        <span className="inline-flex items-center gap-1 text-xs font-semibold text-emerald-600">
                           <CheckCircle2 className="w-3.5 h-3.5" strokeWidth={1.75} />
                           <span>{tx("Đã giải đúng:", "Solved:")}</span>
                           {renderMathOrText(item.filled_value)}
                         </span>
                       ) : item.struck_out ? (
-                        <span className="inline-flex items-center gap-1 text-xs font-semibold text-[#BE123C]">
+                        <span className="inline-flex items-center gap-1 text-xs font-semibold text-rose-600">
                           <XCircle className="w-3.5 h-3.5" strokeWidth={1.75} />
                           {item.strike_reason || `${tx("Cần thử lại", "Try again")} (${item.filled_value || "?"})`}
                         </span>
                       ) : (
-                        <span className="px-2.5 py-0.5 rounded-full bg-white text-[11px] font-semibold text-[#1D4ED8]">
+                        <span className="px-2 py-0.5 rounded-full bg-[var(--surface-elevated)] text-[11px] font-semibold text-[var(--accent-ink)]">
                           {tx("Đang chờ em giải", "Waiting for your answer")}
                         </span>
                       )}
                     </div>
 
                     {exerciseBody && (
-                      <div className="p-3 rounded-xl bg-white text-xs text-[#0B0D12] leading-relaxed">
+                      <div className="p-3 rounded-xl bg-[var(--surface-elevated)] text-xs text-[var(--ink-primary)] leading-relaxed">
                         <FormattedContent content={exerciseBody} />
                       </div>
                     )}
 
                     {item.prompt_latex && (
-                      <div className="p-3 rounded-xl bg-white text-center text-[#0B0D12]">
+                      <div className="p-3 rounded-xl bg-[var(--surface-elevated)] text-center text-[var(--ink-primary)]">
                         <KatexMath tex={item.prompt_latex} displayMode />
                       </div>
                     )}
 
                     {item.hint && !item.filled_correct && (
-                      <p className="text-xs text-[#1E3A8A]">
+                      <p className="text-xs text-[var(--accent-ink)]">
                         <strong>{tx("Gợi ý:", "Hint:")}</strong> {item.hint}
                       </p>
                     )}
@@ -2043,7 +2242,7 @@ export const ChalkboardScratchpad: React.FC<ChalkboardScratchpadProps> = ({
                                 key={ch}
                                 type="button"
                                 onClick={() => submitBlankAnswer(ch)}
-                                className="px-3 py-1.5 rounded-xl bg-white hover:bg-[#1D4ED8] border border-[#BFDBFE] text-xs font-medium text-[#0B0D12] hover:text-white transition-colors"
+                                className="px-3 py-1.5 rounded-xl bg-[var(--surface-elevated)] hover:bg-[var(--accent-ink)] border border-[var(--border-hairline)] text-xs font-medium text-[var(--ink-primary)] hover:text-white transition-colors"
                               >
                                 {renderMathOrText(ch)}
                               </button>
@@ -2073,7 +2272,7 @@ export const ChalkboardScratchpad: React.FC<ChalkboardScratchpadProps> = ({
                               item.blank_placeholder ||
                               tx("Nhập đáp án điền vào chỗ khuyết [?] hoặc lời giải ngắn...", "Type your answer for [?] or a short solution...")
                             }
-                            className="flex-1 min-w-[180px] bg-white border border-[#CBD5E1] rounded-xl px-3 py-1.5 text-xs text-[#0B0D12] placeholder-[#525E70] focus:outline-none focus:border-[#2563EB]"
+                            className="flex-1 min-w-[180px] bg-[var(--surface-elevated)] border border-[var(--border-strong)] rounded-xl px-3 py-1.5 text-xs text-[var(--ink-primary)] placeholder-[var(--ink-muted)] focus:outline-none focus:border-[var(--accent-ring)]"
                           />
                           <button
                             type="button"
@@ -2082,7 +2281,7 @@ export const ChalkboardScratchpad: React.FC<ChalkboardScratchpadProps> = ({
                               submitBlankAnswer(draftVal);
                               setBlankInputMap((prev) => ({ ...prev, [item.id]: "" }));
                             }}
-                            className="flex items-center gap-1 px-3 py-1.5 rounded-xl bg-[#1D4ED8] hover:bg-[#1E40AF] text-xs font-semibold text-white disabled:opacity-40"
+                            className="flex items-center gap-1 px-3 py-1.5 rounded-xl bg-[var(--accent-ink)] text-xs font-semibold text-white disabled:opacity-40"
                           >
                             <Send className="w-3.5 h-3.5" strokeWidth={1.75} />
                             <span>{tx("Nộp lên bảng", "Submit to Board")}</span>
@@ -2098,9 +2297,9 @@ export const ChalkboardScratchpad: React.FC<ChalkboardScratchpadProps> = ({
                                 )
                               )
                             }
-                            className="flex items-center gap-1 px-2.5 py-1.5 rounded-xl bg-white hover:bg-[#F5F7FA] border border-[#CBD5E1] text-xs font-medium text-[#0B0D12]"
+                            className="flex items-center gap-1 px-2.5 py-1.5 rounded-xl bg-[var(--surface-elevated)] hover:bg-[var(--surface-subtle)] border border-[var(--border-hairline)] text-xs font-medium text-[var(--ink-primary)]"
                           >
-                            <Lightbulb className="w-3.5 h-3.5 text-[#1D4ED8]" strokeWidth={1.75} />
+                            <Lightbulb className="w-3.5 h-3.5 text-[var(--accent-ink)]" strokeWidth={1.75} />
                             <span>{tx("Gợi ý từng bước", "Step-by-Step Hint")}</span>
                           </button>
                         </div>
@@ -2112,56 +2311,59 @@ export const ChalkboardScratchpad: React.FC<ChalkboardScratchpadProps> = ({
 
               const isBridge = item.tone === "bridge";
               const isWarn = item.tone === "warning";
-              return (
+              return wrapSpineRow(
                 <div
-                  key={item.id}
-                  ref={(el) => {
-                    itemRefs.current[item.id] = el;
-                  }}
-                  className={`p-3.5 rounded-xl border text-xs flex items-start gap-2.5 transition-all ${isWarn
-                      ? "bg-[#FFF1F2] border-[#FECDD3] text-[#BE123C]"
-                      : isBridge
-                        ? "bg-[#FFFBEB] border-[#FDE68A] text-[#B45309]"
-                        : isActiveStep
-                          ? "bg-[#EFF6FF] border-[#2563EB] ring-2 ring-[#2563EB]/15 text-[#1E3A8A]"
-                          : "bg-[#EFF6FF] border-[#BFDBFE] text-[#1E3A8A]"
+                  onClick={toggleCardSelection}
+                  className={`group p-3.5 rounded-2xl border cursor-pointer text-xs flex items-start gap-2.5 transition-all ${isWarn
+                    ? "bg-rose-500/10 border-rose-500/35 text-rose-700"
+                    : isBridge
+                      ? "bg-amber-500/10 border-amber-500/35 text-amber-800"
+                      : isElevated
+                        ? "bg-[var(--surface-elevated)] border-[var(--accent-ring)]/40 shadow-[var(--active-card-shadow)] text-[var(--ink-primary)]"
+                        : "bg-transparent border-transparent hover:bg-[var(--surface-subtle)]/70 text-[var(--ink-primary)]"
                     }`}
                 >
                   {isWarn ? (
-                    <AlertTriangle className="w-4 h-4 text-[#BE123C] shrink-0 mt-0.5" strokeWidth={1.75} />
+                    <AlertTriangle className="w-4 h-4 text-rose-600 shrink-0 mt-0.5" strokeWidth={1.75} />
                   ) : (
-                    <Lightbulb className="w-4 h-4 text-[#1D4ED8] shrink-0 mt-0.5" strokeWidth={1.75} />
+                    <Lightbulb className="w-4 h-4 text-[var(--accent-ink)] shrink-0 mt-0.5" strokeWidth={1.75} />
                   )}
                   <div className="space-y-1 flex-1 min-w-0">
-                    {(item.title || item.step_no || item.source_kind === "student") && (
-                      <div className="flex flex-wrap items-center justify-between gap-2 font-semibold text-[#0B0D12]">
-                        <div className="flex flex-wrap items-center gap-1.5">
-                          {item.step_no && (
-                            <span className="text-[11px] font-mono px-1.5 py-0.2 rounded bg-white text-[#1D4ED8] tabular-nums">
-                              {tx("Bước", "Step")} {item.step_no}
-                            </span>
-                          )}
-                          {item.source_kind === "student" && (
-                            <span className="text-[11px] px-1.5 py-0.2 rounded bg-white text-[#1D4ED8] font-semibold">
-                              {tx("Nháp của em", "My Scratchpad")}
-                            </span>
-                          )}
-                          {item.title && <span>{item.title}</span>}
-                        </div>
+                    <div className="flex flex-wrap items-center justify-between gap-2 font-semibold text-[var(--ink-primary)]">
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        {item.source_kind === "student" && (
+                          <span className="text-[11px] px-2 py-0.5 rounded-full bg-[var(--accent-soft)] text-[var(--accent-ink)] font-semibold">
+                            {tx("Nháp của em", "My Scratchpad")}
+                          </span>
+                        )}
+                        {item.title && <span>{item.title}</span>}
+                      </div>
+                      <div className="opacity-0 group-hover:opacity-100 focus-within:opacity-100 transition-opacity flex items-center gap-1">
+                        <button
+                          type="button"
+                          onClick={askCardInComposer}
+                          className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-medium text-[var(--ink-secondary)] hover:text-[var(--accent-ink)] hover:bg-[var(--accent-soft)] transition-colors"
+                        >
+                          <HelpCircle className="w-3 h-3" strokeWidth={1.75} />
+                          <span>{tx("Hỏi", "Ask")}</span>
+                        </button>
                         {item.source_kind === "student" && onDeleteStudentScratchItem && (
                           <button
                             type="button"
                             aria-label={`${tx("Xóa dòng nháp", "Delete line")} ${item.id}`}
                             title={tx("Xóa dòng nháp này", "Delete this scratchpad line")}
-                            onClick={() => onDeleteStudentScratchItem(currentViewSheetId, item.id)}
-                            className="p-1 rounded-md text-[#4B5565] hover:text-[#BE123C] hover:bg-white transition-colors"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              onDeleteStudentScratchItem(currentViewSheetId, item.id);
+                            }}
+                            className="p-1 rounded-full text-[var(--ink-secondary)] hover:text-rose-600 hover:bg-rose-500/10 transition-colors"
                           >
                             <Trash2 className="w-3.5 h-3.5" strokeWidth={1.75} />
                           </button>
                         )}
                       </div>
-                    )}
-                    <div className="leading-relaxed">
+                    </div>
+                    <div className="leading-relaxed text-[var(--ink-secondary)]">
                       <FormattedContent content={item.text || item.label || item.narration || ""} />
                     </div>
                   </div>
@@ -2171,6 +2373,118 @@ export const ChalkboardScratchpad: React.FC<ChalkboardScratchpadProps> = ({
           </div>
         )}
       </div>
+
+      {/* Centered Floating Guided Stepper Media Pill (only during active playback or unrevealed steps) */}
+      {stepperState &&
+        (stepperState.isActive || stepperState.hasUnrevealedSteps) &&
+        Boolean(activeSheet && (activeSheet.items.length > 0 || stepperState.isActive)) && (
+          <div className="pointer-events-none sticky bottom-3 z-30 flex justify-center px-4 pb-1 shrink-0">
+            <div className="pointer-events-auto inline-flex items-center gap-1.5 rounded-full px-2.5 py-1.5 backdrop-blur-md bg-[var(--surface-elevated)]/92 border border-[var(--border-hairline)] shadow-popover">
+              {onToggleAutoPlay && (
+                <button
+                  id="stepper-autoplay-toggle-btn"
+                  type="button"
+                  onClick={onToggleAutoPlay}
+                  title={
+                    stepperState.autoPlay
+                      ? tx("Đang tự động chạy từng bước (bấm để chuyển sang Thủ công)", "Auto-playing steps (click for Manual pace)")
+                      : tx("Chế độ Thủ công theo nhịp đọc (bấm để bật Tự động)", "Manual reader-paced mode (click for Auto-Play)")
+                  }
+                  className={`inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-[11px] font-semibold transition-colors ${
+                    stepperState.autoPlay
+                      ? "bg-[var(--accent-ink)] text-white"
+                      : "bg-[var(--surface-subtle)] text-[var(--ink-primary)] hover:bg-[var(--accent-soft)] hover:text-[var(--accent-ink)]"
+                  }`}
+                >
+                  {stepperState.autoPlay ? (
+                    <>
+                      <Play className="w-3 h-3" strokeWidth={2} />
+                      <span>{tx("Tự chạy: Bật", "Auto: On")}</span>
+                    </>
+                  ) : (
+                    <>
+                      <Pause className="w-3 h-3" strokeWidth={2} />
+                      <span>{tx("Thủ công", "Manual")}</span>
+                    </>
+                  )}
+                </button>
+              )}
+
+              {stepperState.autoPlay && onToggleStepperPlay && (
+                <button
+                  type="button"
+                  onClick={onToggleStepperPlay}
+                  title={
+                    stepperState.isPlaying
+                      ? tx("Tạm dừng nhịp bảng (Phím Space)", "Pause board flow (Space)")
+                      : tx("Tiếp tục giảng trên bảng (Phím Space)", "Resume board flow (Space)")
+                  }
+                  className="p-1.5 rounded-full hover:bg-[var(--surface-subtle)] text-[var(--ink-primary)] transition-colors"
+                >
+                  {stepperState.isPlaying ? (
+                    <Pause className="w-3 h-3" strokeWidth={2} />
+                  ) : (
+                    <Play className="w-3 h-3" strokeWidth={2} />
+                  )}
+                </button>
+              )}
+
+              {onStepPrev && (
+                <button
+                  type="button"
+                  onClick={onStepPrev}
+                  disabled={stepperState.currentStepIndex <= 1}
+                  title={tx("Lùi lại bước trước (←)", "Previous board step (←)")}
+                  className="p-1.5 rounded-full hover:bg-[var(--surface-subtle)] text-[var(--ink-primary)] disabled:opacity-35 transition-colors"
+                >
+                  <ChevronLeft className="w-3.5 h-3.5" strokeWidth={1.75} />
+                </button>
+              )}
+
+              {stepperState.totalSteps > 0 && (
+                <span className="px-1.5 text-[11px] font-mono tabular-nums text-[var(--ink-secondary)]">
+                  {stepperState.currentStepIndex}/{stepperState.totalSteps}
+                </span>
+              )}
+
+              {(onStepNext || onAdvanceGate) && (
+                <button
+                  type="button"
+                  onClick={
+                    stepperState.gateKind !== "none" && onAdvanceGate ? onAdvanceGate : onStepNext
+                  }
+                  disabled={!stepperState.hasUnrevealedSteps && stepperState.gateKind === "none"}
+                  title={tx("Bước kế tiếp (→)", "Next board step (→)")}
+                  className="p-1.5 rounded-full hover:bg-[var(--surface-subtle)] text-[var(--ink-primary)] disabled:opacity-35 transition-colors"
+                >
+                  <ChevronRight className="w-3.5 h-3.5" strokeWidth={1.75} />
+                </button>
+              )}
+
+              {onSetStepperSpeed && (
+                <button
+                  type="button"
+                  onClick={() => onSetStepperSpeed(stepperState.speed === 1 ? 1.5 : 1)}
+                  className="px-2 py-0.5 rounded-full hover:bg-[var(--surface-subtle)] text-[11px] font-mono tabular-nums font-semibold text-[var(--accent-ink)] transition-colors"
+                  title={tx("Đổi tốc độ trình diễn", "Toggle pacing speed")}
+                >
+                  {stepperState.speed}x
+                </button>
+              )}
+
+              {onShowAllSteps && stepperState.hasUnrevealedSteps && (
+                <button
+                  type="button"
+                  onClick={onShowAllSteps}
+                  className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full bg-[var(--accent-soft)] hover:bg-[var(--accent-ink)] text-[11px] font-semibold text-[var(--accent-ink)] hover:text-white transition-colors"
+                >
+                  <SkipForward className="w-3 h-3" strokeWidth={1.75} />
+                  <span>{tx("Hiện hết", "Show All")}</span>
+                </button>
+              )}
+            </div>
+          </div>
+        )}
     </div>
   );
 };

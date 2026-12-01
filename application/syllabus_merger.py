@@ -30,6 +30,7 @@ import unicodedata
 import uuid
 from typing import Any, Dict, List, Literal, Optional, Sequence, Set, Tuple
 
+from core.i18n import has_vietnamese_diacritics
 from database.entity_resolver import has_sibling_contrast, is_acronym_match
 from runtime.protocols import coerce_text_content, fallback_slice_markdown_beats, parse_json_list
 
@@ -904,11 +905,23 @@ class CourseSyllabusBuilder:
         total_paras = 0
         deduped_paras = 0
 
-        role_headers = {
-            "skeleton": "SƯỜN Ý BÀI GIẢNG",
-            "deep_theory": "LÝ THUYẾT CHUYÊN SÂU & CHỨNG MINH",
-            "practice": "BÀI TẬP & THỰC HÀNH",
-        }
+        sample_text = " ".join(str(sl.get("page_content") or "")[:300] for sl in slice_items)
+        is_vi = has_vietnamese_diacritics(sample_text)
+        role_headers = (
+            {
+                "skeleton": "SƯỜN Ý BÀI GIẢNG",
+                "deep_theory": "LÝ THUYẾT CHUYÊN SÂU & CHỨNG MINH",
+                "practice": "BÀI TẬP & THỰC HÀNH",
+            }
+            if is_vi
+            else {
+                "skeleton": "LECTURE OUTLINE",
+                "deep_theory": "DEEP THEORY & PROOFS",
+                "practice": "EXERCISES & PRACTICE",
+            }
+        )
+        page_prefix = "Tr." if is_vi else "p."
+        fallback_role = "TÀI LIỆU" if is_vi else "SOURCE"
 
         for sl in slice_items:
             raw_text = str(sl.get("page_content") or "").strip()
@@ -933,11 +946,11 @@ class CourseSyllabusBuilder:
                 pages_tag = ""
                 if sl.get("start_page") is not None:
                     pages_tag = (
-                        f" · Tr.{sl['start_page']}-{sl['end_page']}"
+                        f" · {page_prefix}{sl['start_page']}-{sl['end_page']}"
                         if sl.get("end_page") and sl["end_page"] != sl["start_page"]
-                        else f" · Tr.{sl['start_page']}"
+                        else f" · {page_prefix}{sl['start_page']}"
                     )
-                hdr = f"[{role_headers.get(sl['role'], 'TÀI LIỆU')} — {sl['display_name']}{pages_tag}]"
+                hdr = f"[{role_headers.get(sl['role'], fallback_role)} — {sl['display_name']}{pages_tag}]"
                 kept_blocks.append(f"{hdr}\n" + "\n\n".join(slice_kept))
 
         dedup_ratio = float(deduped_paras / total_paras) if total_paras > 0 else 0.0

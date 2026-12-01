@@ -37,6 +37,12 @@ export default {
           '"Segoe UI"',
           "sans-serif",
         ],
+        serif: [
+          '"Newsreader"',
+          "Georgia",
+          '"Times New Roman"',
+          "serif",
+        ],
         mono: [
           '"Fira Code"',
           "ui-monospace",

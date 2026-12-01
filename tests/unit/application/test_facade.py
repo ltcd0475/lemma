@@ -711,3 +711,50 @@ def test_support_agent_invokes_llm_without_provider_specific_max_tokens():
     assert result["response"] == "Chào em!"
     assert "max_tokens" not in captured["kwargs"]
 
+
+def test_reset_user_clears_in_memory_runtime_sessions():
+    from runtime.agent_runtime import MultiAgentRuntime
+    from runtime.engine import RuntimeEngine
+    from runtime.sleep_consolidator import SleepTimeConsolidator
+
+    class _ResettableGraphDB(_InMemorySocraticGraphDB):
+        def reset_user_data(self, user_id: str = "guest_01"):
+            for k in [key for key in list(self.sessions.keys()) if key[0] == user_id]:
+                self.sessions.pop(k, None)
+
+    graph_db = _ResettableGraphDB()
+    consolidator = SleepTimeConsolidator(graph_db=graph_db, debounce_seconds=30.0)
+    rt = MultiAgentRuntime(critic_enabled=False, graph_db=graph_db, sleep_consolidator=consolidator)
+    engine = RuntimeEngine(multi_agent_runtime=rt, graph_db=graph_db)
+    app = make_app(engine=engine, graph_store=graph_db)
+
+    # Seed in-memory _local_sessions for u1 and u2, clear graph_db entry for u1 to simulate partial reset
+    rt._save_session(
+        user_id="u1",
+        target_file="course::c1",
+        target_section="Attention",
+        session_data={"session_id": "s1", "status": "WAITING_SOCRATIC"},
+    )
+    rt._save_session(
+        user_id="u2",
+        target_file="course::c1",
+        target_section="Attention",
+        session_data={"session_id": "s2", "status": "WAITING_SOCRATIC"},
+    )
+    consolidator.schedule(user_id="u1", target_file="course::c1", current_section="Attention", reason="test")
+    consolidator.schedule(user_id="u2", target_file="course::c1", current_section="Attention", reason="test")
+    graph_db.sessions.pop(("u1", "course::c1", "Attention"), None)
+
+    # Without the fix, RAM fallback still returns s1 even though graph_db is empty
+    assert app.get_active_session("u1", "course::c1", "Attention") is not None
+
+    app.reset_user("u1")
+    try:
+        assert app.get_active_session("u1", "course::c1", "Attention") is None
+        assert ("u1", "course::c1") not in consolidator._timers
+        # Other users remain isolated
+        assert app.get_active_session("u2", "course::c1", "Attention") is not None
+        assert ("u2", "course::c1") in consolidator._timers
+    finally:
+        consolidator.cancel_pending()
+

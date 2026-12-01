@@ -154,16 +154,99 @@ def has_remediation_intent(query: str) -> bool:
     )
 
 
+_LATEX_CTRL_PREFIX_RE = re.compile(
+    r"^(?:text|textbf|textit|textrm|texttt|theta|times|tau|tilde|to|top|triangle|tanh|tan|tfrac|trace|"
+    r"frac|forall|flat|fbox|"
+    r"begin|beta|bar|bf|binom|bigcup|bigcap|bigoplus|bigotimes|bot|bullet|boxed|backslash|breve|"
+    r"right|rightarrow|Rightarrow|rho|rangle|rceil|rfloor|"
+    r"nabla|neq|ne|nu|notin|ni|neg|natural|norm)(?![a-zA-Z])"
+)
+
+_HEAL_TAB_RE = re.compile(
+    r"\t(extbf|extit|extrm|exttt|ext|imes|heta|au|ilde|o|op|riangle|anh|an|frac|race)(?![a-zA-Z])"
+)
+_HEAL_FF_RE = re.compile(r"\f(rac|orall|lat|box)(?![a-zA-Z])")
+_HEAL_BS_RE = re.compile(
+    r"\x08(egin|eta|ar|f|inom|igcup|igcap|igoplus|igotimes|ot|ullet|oxed|ackslash|reve)(?![a-zA-Z])"
+)
+_HEAL_CR_RE = re.compile(r"\r(ightarrow|ight|ho|angle|ceil|floor)(?![a-zA-Z])")
+_HEAL_SPACE_TEXT_RE = re.compile(r"\{\s+ext\{")
+
+
+def heal_latex_escapes(text: Any) -> str:
+    """Restore LaTeX commands corrupted into JSON control chars (\\t, \\f, \\b, \\r) or space-collapsed `{ ext{...}}`."""
+    s = coerce_text_content(text)
+    if not s:
+        return ""
+    s = _HEAL_TAB_RE.sub(r"\\t\1", s)
+    s = _HEAL_FF_RE.sub(r"\\f\1", s)
+    s = _HEAL_BS_RE.sub(r"\\b\1", s)
+    s = _HEAL_CR_RE.sub(r"\\r\1", s)
+    s = _HEAL_SPACE_TEXT_RE.sub(r"{\\text{", s)
+    return s
+
+
+def validate_and_repair_katex(tex: Any) -> tuple[str, List[str]]:
+    """Repair common KaTeX delimiters, control-char escapes, and unbalanced braces/brackets."""
+    s = heal_latex_escapes(tex).strip()
+    issues: List[str] = []
+    if not s:
+        return "", issues
+
+    if s.startswith("$$") and s.endswith("$$") and len(s) > 4:
+        s = s[2:-2].strip()
+    elif s.startswith("$") and s.endswith("$") and len(s) > 2 and "$" not in s[1:-1]:
+        s = s[1:-1].strip()
+    elif s.startswith(r"\(") and s.endswith(r"\)") and len(s) > 4:
+        s = s[2:-2].strip()
+    elif s.startswith(r"\[") and s.endswith(r"\]") and len(s) > 4:
+        s = s[2:-2].strip()
+
+    depth = 0
+    escaped = False
+    for ch in s:
+        if escaped:
+            escaped = False
+            continue
+        if ch == "\\":
+            escaped = True
+        elif ch == "{":
+            depth += 1
+        elif ch == "}":
+            depth -= 1
+
+    if depth > 0:
+        issues.append(f"added {depth} missing '}}'")
+        s = s + ("}" * depth)
+    elif depth < 0:
+        excess = -depth
+        issues.append(f"trimmed {excess} extra '}}'")
+        while excess > 0 and s.endswith("}"):
+            s = s[:-1]
+            excess -= 1
+
+    left_cnt = len(re.findall(r"\\left(?![a-zA-Z])", s))
+    right_cnt = len(re.findall(r"\\right(?![a-zA-Z])", s))
+    if left_cnt > right_cnt:
+        issues.append("balanced \\left with \\right.")
+        s = s + (" \\right." * (left_cnt - right_cnt))
+
+    return s.strip(), issues
+
+
+_BRACE3 = r"\{(?:[^{}\n]|\{(?:[^{}\n]|\{[^{}\n]*\})*\})*\}"
+_LATEX_SUB_SUP = rf"(?:{_BRACE3}|_[a-zA-Z0-9]+|_{_BRACE3}|\^[a-zA-Z0-9]+|\^{_BRACE3})"
+
 _BARE_LATEX_SEG_SPLIT = re.compile(r"(\$\$[\s\S]*?\$\$|\$[^$\n]+\$|`[^`]+`|\[[^\]]+\]\(board:[^)]+\))")
 _BARE_LATEX_PAREN_RE = re.compile(r"\(([^()\n]*\\[a-zA-Z]{2,}[^()\n]*)\)")
 _BARE_LATEX_CMD_RE = re.compile(
-    r"(?<![\\$a-zA-Z0-9])(\\(?:lambda|sigma|Sigma|Delta|Gamma|Omega|Theta|Phi|Psi|alpha|beta|gamma|delta|epsilon|varepsilon|theta|phi|psi|omega|mu|nu|rho|tau|pi|det|dim|rank|ker|tr|trace|diag|frac|sqrt|sum|prod|int|mathbf|mathrm|mathcal|mathbb|text|textbf|vec|hat|bar|tilde|neq|ne|leq|le|geq|ge|approx|equiv|sim|cdot|times|pm|mp|infty|partial|nabla|forall|exists|in|notin|subset|subseteq|cup|cap|rightarrow|Rightarrow|implies|iff|to|leftarrow|Leftarrow)(?![a-zA-Z])(?:\{[^{}\n]*\}|_[a-zA-Z0-9{}]+|\^[a-zA-Z0-9{}]+)*)"
+    rf"(?<![\\$a-zA-Z0-9])(\\(?:lambda|sigma|Sigma|Delta|Gamma|Omega|Theta|Phi|Psi|alpha|beta|gamma|delta|epsilon|varepsilon|theta|phi|psi|omega|mu|nu|rho|tau|pi|det|dim|rank|ker|tr|trace|diag|frac|dfrac|tfrac|sqrt|sum|prod|int|mathbf|mathrm|mathcal|mathbb|text|textbf|textit|vec|hat|bar|tilde|neq|ne|leq|le|geq|ge|approx|equiv|sim|cdot|times|pm|mp|infty|partial|nabla|forall|exists|in|notin|subset|subseteq|cup|cap|rightarrow|Rightarrow|implies|iff|to|leftarrow|Leftarrow|dots|cdots|ldots|softmax|log|exp|max|min)(?![a-zA-Z]){_LATEX_SUB_SUP}*)"
 )
 
 
 def wrap_bare_latex_in_prose(text: Any) -> str:
-    """Wrap bare LaTeX expressions (e.g. `(A - \\lambda I)`, `\\lambda_1`) in `$...$` without touching existing math/code."""
-    src = coerce_text_content(text)
+    """Wrap bare LaTeX expressions (including nested braces & leading variables) in `$...$` without touching existing math/code."""
+    src = heal_latex_escapes(coerce_text_content(text))
     if not src or "\\" not in src:
         return src
     parts = _BARE_LATEX_SEG_SPLIT.split(src)
@@ -175,19 +258,43 @@ def wrap_bare_latex_in_prose(text: Any) -> str:
             (seg.startswith("$$") and seg.endswith("$$"))
             or (seg.startswith("$") and seg.endswith("$"))
             or (seg.startswith("`") and seg.endswith("`"))
-            or seg.endswith(")") and "(board:" in seg
+            or (seg.endswith(")") and "(board:" in seg)
         ):
             rebuilt.append(seg)
             continue
         wrapped = _BARE_LATEX_PAREN_RE.sub(r"$(\1)$", seg)
         sub_parts = re.split(r"(\$[^$\n]+\$)", wrapped)
-        for sub in sub_parts:
-            if not sub:
+        wrapped_seg = "".join(
+            sub if (sub.startswith("$") and sub.endswith("$")) else _BARE_LATEX_CMD_RE.sub(r"$\1$", sub)
+            for sub in sub_parts
+            if sub
+        )
+        # Merge adjacent math fragments separated only by operators/spaces or short subscripts
+        for _ in range(6):
+            next_seg = re.sub(
+                r"\$([^$\n]+)\$([\s0-9=<>+\-*/^_:|()\[\]]*)\$([^$\n]+)\$",
+                r"$\1\2\3$",
+                wrapped_seg,
+            )
+            if next_seg == wrapped_seg:
+                break
+            wrapped_seg = next_seg
+        # Absorb leading variable with sub/superscript (e.g. W_i^Q $\in ...$) strictly at plain->math segment boundaries
+        seg_tokens = re.split(r"(\$[^$\n]+\$)", wrapped_seg)
+        for ti in range(len(seg_tokens) - 1):
+            plain_s = seg_tokens[ti]
+            math_s = seg_tokens[ti + 1]
+            if not (math_s.startswith("$") and math_s.endswith("$") and not plain_s.startswith("$")):
                 continue
-            if sub.startswith("$") and sub.endswith("$"):
-                rebuilt.append(sub)
-            else:
-                rebuilt.append(_BARE_LATEX_CMD_RE.sub(r"$\1$", sub))
+            lead_m = re.search(
+                r"(?<![A-Za-zÀ-ỹ$])([A-Za-z](?:_[A-Za-z0-9{}]+|\^[A-Za-z0-9{}]+)+)\s*$",
+                plain_s,
+            )
+            if lead_m:
+                seg_tokens[ti] = plain_s[: lead_m.start()]
+                seg_tokens[ti + 1] = f"${lead_m.group(1)} {math_s[1:-1]}$"
+        wrapped_seg = "".join(seg_tokens)
+        rebuilt.append(wrapped_seg)
     return "".join(rebuilt)
 
 
@@ -297,6 +404,45 @@ def repair_truncated_json(text: str) -> str:
     return candidate
 
 
+def _protect_latex_in_json_strings(text: str) -> str:
+    """Escape single unescaped backslashes before LaTeX commands inside JSON strings before json.loads runs."""
+    if "\\" not in text:
+        return text
+    out: List[str] = []
+    in_string = False
+    idx = 0
+    n = len(text)
+    while idx < n:
+        ch = text[idx]
+        if ch == '"':
+            bs = 0
+            lb = idx - 1
+            while lb >= 0 and text[lb] == "\\":
+                bs += 1
+                lb -= 1
+            if bs % 2 == 0:
+                in_string = not in_string
+            out.append(ch)
+            idx += 1
+            continue
+        if in_string and ch == "\\":
+            nxt = text[idx + 1] if idx + 1 < n else ""
+            if nxt == "\\":
+                out.append("\\\\")
+                idx += 2
+                continue
+            if nxt in {"t", "f", "b", "r", "n"} and _LATEX_CTRL_PREFIX_RE.match(text[idx + 1 :]):
+                out.append("\\\\" + nxt)
+                idx += 2
+                continue
+            out.append(ch)
+            idx += 1
+            continue
+        out.append(ch)
+        idx += 1
+    return "".join(out)
+
+
 def _sanitize_json_string_content(text: str) -> str:
     """Escape raw control chars and invalid backslash escapes inside JSON strings."""
     escaped = []
@@ -337,7 +483,10 @@ def _sanitize_json_string_content(text: str) -> str:
                     idx += 6
                     continue
             elif next_char and next_char in {'"', "/", "b", "f", "n", "r", "t"}:
-                escaped.append("\\" + next_char)
+                if next_char in {"b", "f", "n", "r", "t"} and _LATEX_CTRL_PREFIX_RE.match(text[idx + 1 :]):
+                    escaped.append("\\\\" + next_char)
+                else:
+                    escaped.append("\\" + next_char)
                 idx += 2
                 continue
             # Single unescaped backslash (e.g. \lambda, \underline): double it cleanly.
@@ -353,7 +502,7 @@ def _sanitize_json_string_content(text: str) -> str:
 
 def parse_json_object(text: str) -> Dict[str, Any]:
     """Parse an LLM JSON object with cleaning and best-effort repair."""
-    candidate = extract_json_object(text)
+    candidate = _protect_latex_in_json_strings(extract_json_object(text))
     try:
         parsed = json.loads(candidate)
     except json.JSONDecodeError:
@@ -411,6 +560,13 @@ _BOARD_OP_ALIASES = {
     "eq": "write_eq",
     "derive": "transform_eq",
     "transform": "transform_eq",
+    "plot": "plot_math",
+    "graph": "plot_math",
+    "vectors": "vector_space",
+    "vector": "vector_space",
+    "flowchart": "diagram_flow",
+    "diagram": "diagram_flow",
+    "matrix": "matrix_op",
     "node": "add_node",
     "edge": "connect",
     "circle": "emphasize",
@@ -434,6 +590,10 @@ _ALLOWED_BOARD_OPS = {
     "new_sheet",
     "write_eq",
     "transform_eq",
+    "plot_math",
+    "vector_space",
+    "diagram_flow",
+    "matrix_op",
     "add_node",
     "connect",
     "trace_step",
@@ -529,9 +689,27 @@ def normalize_board_action(raw: Any, idx: int = 1) -> Optional[Dict[str, Any]]:
     else:
         data["visual_action"] = None
 
-    for dict_field in ("simulation", "preset_params", "challenge"):
+    for domain_field in ("x_domain", "y_domain"):
+        raw_dom = data.get(domain_field)
+        if isinstance(raw_dom, (list, tuple)) and len(raw_dom) == 2:
+            try:
+                lo_v, hi_v = float(raw_dom[0]), float(raw_dom[1])
+                data[domain_field] = [lo_v, hi_v] if hi_v > lo_v else [hi_v, lo_v + 1.0]
+            except (TypeError, ValueError):
+                data[domain_field] = None
+        else:
+            data[domain_field] = None
+
+    for dict_field in ("simulation", "preset_params", "challenge", "shaded_region", "slider", "angle_arc", "result_matrix"):
         val = data.get(dict_field)
         data[dict_field] = dict(val) if isinstance(val, dict) else None
+
+    for dict_list_field in ("functions", "points", "vectors", "nodes", "edges", "matrices"):
+        val = data.get(dict_list_field)
+        if isinstance(val, list):
+            data[dict_list_field] = [dict(x) for x in val if isinstance(x, dict)]
+        else:
+            data[dict_list_field] = []
 
     for list_field in ("headers", "row_values", "choices"):
         val = data.get(list_field)
@@ -574,16 +752,24 @@ def normalize_board_action(raw: Any, idx: int = 1) -> Optional[Dict[str, Any]]:
         "image_url",
         "caption",
         "simulation_id",
+        "layout",
+        "operator",
+        "pointer_label",
+        "pinned_takeaway",
     ):
         if data.get(str_field) is None:
             data.pop(str_field, None)
         else:
-            data[str_field] = str(data[str_field])
+            data[str_field] = heal_latex_escapes(str(data[str_field]))
 
-    if data.get("narration") and "\\" in data["narration"]:
-        data["narration"] = wrap_bare_latex_in_prose(data["narration"])
-    if data.get("hint") and "\\" in data["hint"]:
-        data["hint"] = wrap_bare_latex_in_prose(data["hint"])
+    for tex_field in ("latex", "prompt_latex"):
+        if data.get(tex_field):
+            repaired_tex, _ = validate_and_repair_katex(data[tex_field])
+            data[tex_field] = repaired_tex
+
+    for prose_field in ("narration", "hint", "text", "markdown", "note", "reason"):
+        if data.get(prose_field) and "\\" in data[prose_field]:
+            data[prose_field] = wrap_bare_latex_in_prose(data[prose_field])
 
     if op == "pin_excerpt" and not data.get("markdown") and data.get("text"):
         data["markdown"] = data["text"]
@@ -663,6 +849,10 @@ def _ensure_board_state(board_state: Optional[Dict[str, Any]], default_title: st
 _STEP_BOARD_OPS = frozenset({
     "write_eq",
     "transform_eq",
+    "plot_math",
+    "vector_space",
+    "diagram_flow",
+    "matrix_op",
     "pin_excerpt",
     "pin_figure",
     "pin_simulation",
@@ -674,6 +864,10 @@ _STEP_BOARD_OPS = frozenset({
 _NARRATION_BOARD_OPS = frozenset({
     "write_eq",
     "transform_eq",
+    "plot_math",
+    "vector_space",
+    "diagram_flow",
+    "matrix_op",
     "pin_excerpt",
     "pin_figure",
     "pin_simulation",
@@ -954,6 +1148,30 @@ def summarize_board_state_for_prompt(board_state: Optional[Dict[str, Any]]) -> s
             row["text"] = str(it["text"])[:100]
         elif it.get("op") == "trace_table":
             row["rows_count"] = len(it.get("rows") or [])
+        elif it.get("op") == "plot_math":
+            if it.get("title"):
+                row["title"] = str(it["title"])[:80]
+            funcs = [str(f.get("expr") or "")[:40] for f in (it.get("functions") or [])[:3] if isinstance(f, dict)]
+            if funcs:
+                row["functions"] = funcs
+        elif it.get("op") == "vector_space":
+            if it.get("title"):
+                row["title"] = str(it["title"])[:80]
+            vecs = [str(v.get("label") or f"({v.get('dx')},{v.get('dy')})")[:30] for v in (it.get("vectors") or [])[:4] if isinstance(v, dict)]
+            if vecs:
+                row["vectors"] = vecs
+        elif it.get("op") == "diagram_flow":
+            if it.get("title"):
+                row["title"] = str(it["title"])[:80]
+            nodes = [str(n.get("label") or n.get("id") or "")[:30] for n in (it.get("nodes") or [])[:6] if isinstance(n, dict)]
+            if nodes:
+                row["nodes"] = nodes
+        elif it.get("op") == "matrix_op":
+            if it.get("title"):
+                row["title"] = str(it["title"])[:80]
+            mats = [str(m.get("label") or "")[:30] for m in (it.get("matrices") or [])[:3] if isinstance(m, dict)]
+            if mats:
+                row["matrices"] = mats
         if it.get("struck_out"):
             row["struck_out"] = True
         compact_items.append(row)
@@ -967,12 +1185,21 @@ def summarize_board_state_for_prompt(board_state: Optional[Dict[str, Any]]) -> s
     return json.dumps(summary, ensure_ascii=False)
 
 
+_BOARD_BLOCK_ANCHOR_OPS = _NARRATION_BOARD_OPS | {"fill_blank", "note"}
+
+
 class StreamingBeatExtractor:
-    """Incrementally separates plain speech deltas from inline ``[[BOARD:{...}]]``, ``[[VISUAL:{...}]]``, and Professor control cues."""
+    """Incrementally separates plain speech deltas from ``[[BOARD_START]]...[[BOARD_END]]``, ``[[BOARD:{...}]]``, ``[[VISUAL:{...}]]``, and Professor control cues."""
 
     _TAG_MARKERS = (
         "[[TOOL_CALL:",
+        "[[BOARD_START]]",
+        "[[BOARD_START:",
+        "[[BOARD_END]]",
+        "[[BOARD_END:",
+        "[[STEP:",
         "[[BOARD:",
+        "[[STAGE:",
         "[[VISUAL:",
         "[[CHECKPOINT:",
         "[[SPAWN_SIMULATION:",
@@ -986,6 +1213,14 @@ class StreamingBeatExtractor:
     def __init__(self) -> None:
         self._buf: str = ""
         self._action_seq: int = 0
+        self._in_board_block: bool = False
+        self._board_session_seq: int = 0
+        self._board_session_id: str = ""
+        self._board_session_title: str = ""
+        self._board_session_steps: List[Dict[str, str]] = []
+        self._active_board_step_id: str = ""
+        self._pending_board_intro: str = ""
+        self._started_step_ids: set[str] = set()
 
     def _find_earliest_marker(self) -> tuple[int, str]:
         best_idx = -1
@@ -1050,54 +1285,219 @@ class StreamingBeatExtractor:
                 return k
         return 0
 
-    def _emit_tag(self, marker: str, body: str) -> Optional[Dict[str, Any]]:
+    def _route_prose_chunk(self, chunk: str) -> List[Dict[str, Any]]:
+        if not chunk:
+            return []
+        if not self._in_board_block:
+            return [{"type": "token_delta", "content": chunk}]
+        if self._active_board_step_id:
+            txt = chunk
+            if self._active_board_step_id not in self._started_step_ids:
+                txt = txt.lstrip("\r\n ")
+                if not txt:
+                    return []
+                self._started_step_ids.add(self._active_board_step_id)
+            return [
+                {
+                    "type": "board_narration_delta",
+                    "target_id": self._active_board_step_id,
+                    "content": txt,
+                }
+            ]
+        self._pending_board_intro += chunk
+        return []
+
+    def _open_board_block(self, obj: Optional[Dict[str, Any]] = None) -> List[Dict[str, Any]]:
+        events: List[Dict[str, Any]] = []
+        if self._in_board_block:
+            events.extend(self._close_board_block({}))
+        meta = obj if isinstance(obj, dict) else {}
+        self._board_session_seq += 1
+        self._in_board_block = True
+        self._board_session_id = f"bsess_{self._board_session_seq}"
+        self._board_session_title = str(meta.get("title") or meta.get("topic") or "").strip()
+        self._board_session_steps = []
+        self._active_board_step_id = ""
+        self._pending_board_intro = ""
+        self._started_step_ids = set()
+        events.append(
+            {
+                "type": "stage_directive",
+                "stage": {
+                    "mode": "board",
+                    "board_event": "start",
+                    "session_id": self._board_session_id,
+                    "title": self._board_session_title,
+                },
+            }
+        )
+        return events
+
+    def _close_board_block(self, obj: Optional[Dict[str, Any]] = None) -> List[Dict[str, Any]]:
+        if not self._in_board_block:
+            return []
+        meta = obj if isinstance(obj, dict) else {}
+        takeaway = str(meta.get("takeaway") or meta.get("pin_takeaway") or "").strip()
+        events: List[Dict[str, Any]] = []
+        if self._board_session_steps:
+            pills = " ".join(f"[↗ #{s['id']}](board:{s['id']})" for s in self._board_session_steps)
+            clean_title = self._board_session_title.replace("|", "·").replace("\n", " ").strip()
+            clean_takeaway = takeaway.replace("\n", " ").strip()
+            card_line = f"\n\n> [BOARD_SESSION] {clean_title} | {pills}"
+            if clean_takeaway:
+                card_line += f" || {clean_takeaway}"
+            card_line += "\n\n"
+            events.append(
+                {
+                    "type": "token_delta",
+                    "content": card_line,
+                    "is_board_session_card": True,
+                }
+            )
+        elif self._pending_board_intro.strip():
+            events.append({"type": "token_delta", "content": self._pending_board_intro})
+
+        events.append(
+            {
+                "type": "stage_directive",
+                "stage": {
+                    "mode": "board_end",
+                    "board_event": "end",
+                    "session_id": self._board_session_id,
+                    "title": self._board_session_title,
+                    "steps": list(self._board_session_steps),
+                    "pin_takeaway": takeaway,
+                },
+            }
+        )
+        self._in_board_block = False
+        self._active_board_step_id = ""
+        self._board_session_steps = []
+        self._pending_board_intro = ""
+        self._started_step_ids = set()
+        return events
+
+    def _emit_board_action_events(self, obj: Dict[str, Any]) -> List[Dict[str, Any]]:
+        norm = normalize_board_action(obj, idx=self._action_seq)
+        if not norm:
+            return []
+        events: List[Dict[str, Any]] = []
+        ev_payload: Dict[str, Any] = {"type": "board_action", "board_action": norm}
+        if self._in_board_block:
+            ev_payload["in_board_block"] = True
+            ev_payload["board_session_id"] = self._board_session_id
+            op = norm.get("op", "")
+            target_id = (
+                str(norm.get("table_id") or "trace_1")
+                if op == "trace_step"
+                else str(norm.get("id") or "")
+            )
+            if op in _BOARD_BLOCK_ANCHOR_OPS and target_id:
+                self._active_board_step_id = target_id
+                if not any(s["id"] == target_id for s in self._board_session_steps):
+                    self._board_session_steps.append(
+                        {
+                            "id": target_id,
+                            "op": str(op),
+                            "label": str(norm.get("title") or norm.get("label") or op),
+                        }
+                    )
+        events.append(ev_payload)
+        if self._in_board_block and self._pending_board_intro.strip() and self._active_board_step_id:
+            intro = self._pending_board_intro.strip()
+            self._pending_board_intro = ""
+            self._started_step_ids.add(self._active_board_step_id)
+            events.append(
+                {
+                    "type": "board_narration_delta",
+                    "target_id": self._active_board_step_id,
+                    "content": intro + " ",
+                }
+            )
+        return events
+
+    def _emit_tag(self, marker: str, body: str) -> List[Dict[str, Any]]:
         if marker in {"[[LESSON_COMPLETE]]", "[[LESSON_COMPLETE:"}:
-            return {"type": "lesson_complete"}
+            events = self._close_board_block({}) if self._in_board_block else []
+            events.append({"type": "lesson_complete"})
+            return events
+        if marker == "[[BOARD_START]]":
+            return self._open_board_block({})
+        if marker == "[[BOARD_END]]":
+            return self._close_board_block({})
 
         self._action_seq += 1
         try:
-            obj = parse_json_object(body)
+            obj = parse_json_object(body) if body.strip() else {}
         except Exception:
-            return None
+            if marker == "[[BOARD_START:":
+                return self._open_board_block({})
+            if marker == "[[BOARD_END:":
+                return self._close_board_block({})
+            return []
 
+        if marker == "[[BOARD_START:":
+            return self._open_board_block(obj)
+        if marker == "[[BOARD_END:":
+            return self._close_board_block(obj)
         if marker == "[[TOOL_CALL:":
             tool_name = str(obj.get("tool") or obj.get("name") or "").strip()
             raw_args = obj.get("args")
             if not isinstance(raw_args, dict):
                 raw_args = {k: v for k, v in obj.items() if k not in {"tool", "name", "thought"}}
-            return {
-                "type": "tool_call",
-                "tool_call": {
-                    "tool": tool_name,
-                    "args": raw_args,
-                    "thought": str(obj.get("thought") or "").strip(),
-                },
-            }
-        if marker == "[[BOARD:":
-            norm = normalize_board_action(obj, idx=self._action_seq)
-            return {"type": "board_action", "board_action": norm} if norm else None
+            return [
+                {
+                    "type": "tool_call",
+                    "tool_call": {
+                        "tool": tool_name,
+                        "args": raw_args,
+                        "thought": str(obj.get("thought") or "").strip(),
+                    },
+                }
+            ]
+        if marker in {"[[BOARD:", "[[STEP:"}:
+            return self._emit_board_action_events(obj)
+        if marker == "[[STAGE:":
+            raw_mode = str(obj.get("mode") or "split").strip().lower()
+            if raw_mode in {"theory", "chat", "dialogue", "conceptual"}:
+                norm_mode = "dialogue"
+            elif raw_mode in {"board", "canvas", "scratchpad", "visual"}:
+                norm_mode = "board"
+            else:
+                norm_mode = "split"
+            return [
+                {
+                    "type": "stage_directive",
+                    "stage": {
+                        "mode": norm_mode,
+                        "pin_takeaway": str(obj.get("pin_takeaway") or obj.get("takeaway") or "").strip(),
+                    },
+                }
+            ]
         if marker == "[[VISUAL:":
             norm_v = _normalize_visual_action(obj)
-            return {"type": "visual_action", "visual_action": norm_v} if norm_v else None
+            return [{"type": "visual_action", "visual_action": norm_v}] if norm_v else []
         if marker == "[[CHECKPOINT:":
-            return {"type": "checkpoint_directive", "checkpoint": obj}
+            return [{"type": "checkpoint_directive", "checkpoint": obj}]
         if marker == "[[SPAWN_SIMULATION:":
-            return {"type": "spawn_simulation", "spawn_simulation": obj}
+            return [{"type": "spawn_simulation", "spawn_simulation": obj}]
         if marker == "[[LOOKUP_SECTION:":
-            return {"type": "lookup_section", "lookup_section": obj}
+            return [{"type": "lookup_section", "lookup_section": obj}]
         if marker == "[[ESCALATE_GLOBAL:":
-            return {
-                "type": "escalate_global",
-                "escalate_global": {
-                    "query": str(obj.get("query") or "").strip(),
-                    "scope": str(obj.get("scope") or "file").strip().lower(),
-                },
-            }
+            return [
+                {
+                    "type": "escalate_global",
+                    "escalate_global": {
+                        "query": str(obj.get("query") or "").strip(),
+                        "scope": str(obj.get("scope") or "file").strip().lower(),
+                    },
+                }
+            ]
         if marker == "[[VERIFIED:":
             raw_list = obj.get("concepts") or []
             concepts = [str(c).strip() for c in raw_list if str(c).strip()] if isinstance(raw_list, list) else []
-            return {"type": "verified_concepts", "concepts": concepts}
-        return None
+            return [{"type": "verified_concepts", "concepts": concepts}]
+        return []
 
     def feed(self, delta: str) -> List[Dict[str, Any]]:
         if not delta:
@@ -1111,44 +1511,43 @@ class StreamingBeatExtractor:
                 hold = self._trailing_prefix_len(self._buf)
                 emit_len = len(self._buf) - hold
                 if emit_len > 0:
-                    events.append({"type": "token_delta", "content": self._buf[:emit_len]})
+                    events.extend(self._route_prose_chunk(self._buf[:emit_len]))
                     self._buf = self._buf[emit_len:]
                 break
 
             if idx > 0:
-                events.append({"type": "token_delta", "content": self._buf[:idx]})
+                events.extend(self._route_prose_chunk(self._buf[:idx]))
                 self._buf = self._buf[idx:]
 
-            if marker == "[[LESSON_COMPLETE]]":
+            if marker in {"[[LESSON_COMPLETE]]", "[[BOARD_START]]", "[[BOARD_END]]"}:
                 self._buf = self._buf[len(marker):]
-                events.append({"type": "lesson_complete"})
+                events.extend(self._emit_tag(marker, ""))
                 continue
 
             end_pos = self._scan_tag_end(self._buf, len(marker))
             if end_pos is None:
                 if len(self._buf) >= 2400:
-                    events.append({"type": "token_delta", "content": self._buf[:2]})
+                    events.extend(self._route_prose_chunk(self._buf[:2]))
                     self._buf = self._buf[2:]
                     continue
                 break
 
             inner = self._buf[len(marker) : end_pos - 2].strip()
             self._buf = self._buf[end_pos:]
-            tag_event = self._emit_tag(marker, inner)
-            if tag_event is not None:
-                events.append(tag_event)
+            events.extend(self._emit_tag(marker, inner))
 
         return events
 
     def flush(self) -> List[Dict[str, Any]]:
-        if not self._buf:
-            return []
-        leftover = self._buf
-        self._buf = ""
-        if any(leftover.startswith(m) for m in self._TAG_MARKERS):
-            # Incomplete unclosed tag at end-of-stream: drop bracket noise if clearly malformed JSON
-            return []
-        return [{"type": "token_delta", "content": leftover}]
+        events: List[Dict[str, Any]] = []
+        if self._buf:
+            leftover = self._buf
+            self._buf = ""
+            if not any(leftover.startswith(m) for m in self._TAG_MARKERS):
+                events.extend(self._route_prose_chunk(leftover))
+        if self._in_board_block:
+            events.extend(self._close_board_block({}))
+        return events
 
 
 def _to_speech_text(markdown_chunk: str, fallback_label: str = "") -> str:
@@ -1160,17 +1559,67 @@ def _to_speech_text(markdown_chunk: str, fallback_label: str = "") -> str:
     return plain or fallback_label
 
 
-_INLINE_REF_OPS = frozenset(
-    {"write_eq", "transform_eq", "fill_blank", "pin_excerpt", "pin_simulation", "trace_step"}
-)
+_INLINE_REF_OPS = frozenset({
+    "write_eq",
+    "transform_eq",
+    "plot_math",
+    "vector_space",
+    "diagram_flow",
+    "matrix_op",
+    "fill_blank",
+    "pin_excerpt",
+    "pin_simulation",
+    "trace_step",
+})
 
 
 def _strip_board_tags(raw: str) -> str:
-    """Remove balanced non-visual inline markers, inserting inline board step refs where primary steps appeared."""
-    stripped = str(raw or "").replace("[[LESSON_COMPLETE]]", "")
+    """Remove balanced non-visual inline markers, collapsing [[BOARD_START]]...[[BOARD_END]] into one Board Session card."""
+    text_in = str(raw or "")
+    if "[[BOARD_START" in text_in or "[[STEP:" in text_in:
+        vis_matches: List[str] = []
+
+        def _mask_vis(match: re.Match[str]) -> str:
+            token = f" __YLP_VIS_{len(vis_matches)}__ "
+            vis_matches.append(match.group(0))
+            return token
+
+        masked = re.sub(r"\[\[VISUAL:(\{.*?\})\]\]", _mask_vis, text_in, flags=re.DOTALL)
+        ext = StreamingBeatExtractor()
+        streamed = ext.feed(masked) + ext.flush()
+        out_parts: List[str] = []
+        for ev in streamed:
+            ev_type = ev.get("type")
+            if ev_type == "token_delta":
+                out_parts.append(str(ev.get("content") or ""))
+            elif ev_type == "board_action" and not ev.get("in_board_block"):
+                act = ev.get("board_action") or {}
+                if act.get("op") in _INLINE_REF_OPS:
+                    ref_id = (
+                        str(act.get("table_id") or "trace_1")
+                        if act.get("op") == "trace_step"
+                        else str(act.get("id") or "")
+                    )
+                    if ref_id:
+                        out_parts.append(f" [↗ #{ref_id}](board:{ref_id}) ")
+        stripped_vis = "".join(out_parts)
+        for v_idx, v_raw in enumerate(vis_matches):
+            token = f"__YLP_VIS_{v_idx}__"
+            if token in stripped_vis:
+                stripped_vis = stripped_vis.replace(token, v_raw)
+            else:
+                stripped_vis = f"{stripped_vis}\n\n{v_raw}"
+        stripped_vis = re.sub(r"[ \t]{2,}", " ", stripped_vis)
+        return re.sub(r"\n{3,}", "\n\n", stripped_vis).strip()
+
+    stripped = text_in.replace("[[LESSON_COMPLETE]]", "").replace("[[BOARD_START]]", "").replace("[[BOARD_END]]", "")
     markers = (
         "[[TOOL_CALL:",
+        "[[BOARD_START:",
+        "[[BOARD_END:",
+        "[[STEP:",
         "[[BOARD:",
+        "[[STAGE:",
         "[[CHECKPOINT:",
         "[[SPAWN_SIMULATION:",
         "[[LOOKUP_SECTION:",
@@ -1271,6 +1720,7 @@ def extract_professor_directives(text: str) -> Dict[str, Any]:
             "clean_markdown": "",
             "visual_beats": [],
             "board_actions": [],
+            "stage_directives": [],
             "tool_calls": [],
             "checkpoint": None,
             "spawn_simulation": None,
@@ -1282,13 +1732,32 @@ def extract_professor_directives(text: str) -> Dict[str, Any]:
     extractor = StreamingBeatExtractor()
     streamed = extractor.feed(raw) + extractor.flush()
 
-    # Pair trailing spoken explanation with each formula/diagram/table line on the board
+    narration_by_id: Dict[str, List[str]] = {}
+    for ev in streamed:
+        if ev.get("type") == "board_narration_delta":
+            tid = str(ev.get("target_id") or "").strip()
+            chunk_n = str(ev.get("content") or "")
+            if tid and chunk_n:
+                narration_by_id.setdefault(tid, []).append(chunk_n)
+
+    # Pair in-block narration or trailing spoken explanation with each board step
     board_actions: List[Dict[str, Any]] = []
     for pos, ev in enumerate(streamed):
         if ev.get("type") != "board_action":
             continue
         act = dict(ev["board_action"])
-        if act.get("op") in _NARRATION_BOARD_OPS and not str(act.get("narration") or "").strip():
+        tid = (
+            str(act.get("table_id") or "trace_1")
+            if act.get("op") == "trace_step"
+            else str(act.get("id") or "")
+        )
+        block_chunks = narration_by_id.get(tid)
+        if block_chunks:
+            merged_n = wrap_bare_latex_in_prose(re.sub(r"\s+", " ", "".join(block_chunks)).strip())
+            if merged_n:
+                existing_n = str(act.get("narration") or "").strip()
+                act["narration"] = f"{existing_n} {merged_n}".strip() if existing_n else merged_n
+        elif act.get("op") in _NARRATION_BOARD_OPS and not str(act.get("narration") or "").strip() and not ev.get("in_board_block"):
             trailing: List[str] = []
             for nxt in streamed[pos + 1 :]:
                 nxt_type = nxt.get("type")
@@ -1296,6 +1765,8 @@ def extract_professor_directives(text: str) -> Dict[str, Any]:
                     trailing.append(str(nxt.get("content") or ""))
                 elif nxt_type in {
                     "board_action",
+                    "board_narration_delta",
+                    "stage_directive",
                     "checkpoint_directive",
                     "spawn_simulation",
                     "lookup_section",
@@ -1314,6 +1785,7 @@ def extract_professor_directives(text: str) -> Dict[str, Any]:
     spawn_simulation = next((ev["spawn_simulation"] for ev in streamed if ev.get("type") == "spawn_simulation"), None)
     lookup_section = next((ev["lookup_section"] for ev in streamed if ev.get("type") == "lookup_section"), None)
     escalate_global = next((ev["escalate_global"] for ev in streamed if ev.get("type") == "escalate_global"), None)
+    stage_directives = [ev["stage"] for ev in streamed if ev.get("type") == "stage_directive" and isinstance(ev.get("stage"), dict)]
     tool_calls = [ev["tool_call"] for ev in streamed if ev.get("type") == "tool_call" and isinstance(ev.get("tool_call"), dict)]
     lesson_complete = any(ev.get("type") == "lesson_complete" for ev in streamed)
     spoken_text = "".join(ev["content"] for ev in streamed if ev.get("type") == "token_delta").strip()
@@ -1325,6 +1797,7 @@ def extract_professor_directives(text: str) -> Dict[str, Any]:
         "clean_markdown": clean_md,
         "visual_beats": visual_beats,
         "board_actions": board_actions,
+        "stage_directives": stage_directives,
         "tool_calls": tool_calls,
         "checkpoint": checkpoint,
         "spawn_simulation": spawn_simulation,

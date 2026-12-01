@@ -105,13 +105,13 @@ export const CourseHubGrid: React.FC<CourseHubGridProps> = ({
           <div className="flex items-center gap-2">
             <Layers className="w-4 h-4 text-[#1D4ED8] shrink-0" strokeWidth={1.9} />
             <h1 className="text-[17px] font-bold tracking-[-0.02em] text-[#0B0D12]">
-              {tx("Sảnh chính · Không gian môn học", "Course Hub · Study Workspaces")}
+              {tx("Không gian môn học", "Learning Workspaces")}
             </h1>
           </div>
           <p className="text-xs text-[#4B5565] mt-0.5 leading-relaxed">
             {tx(
-              "Mỗi ô là một workspace môn học độc lập (chứa 1 hoặc nhiều tài liệu). Chọn môn để vào bàn học hoặc hỏi Cố vấn đa môn ở khung chat bên trái.",
-              "Each card is an independent course workspace holding one or more study files. Open a course to enter its workspace or chat across all courses on the left."
+              "Mỗi ô là một learning space môn học độc lập. Chọn môn để vào bàn học hoặc hỏi Cố vấn đa môn ở khung chat bên trái.",
+              "Each learning space is an independent course learning space. Open a course to enter its workspace or chat across all courses on the left."
             )}
           </p>
         </div>
@@ -195,7 +195,7 @@ export const CourseHubGrid: React.FC<CourseHubGridProps> = ({
                 <p className="text-xs text-[#4B5565] leading-relaxed">
                   {tx(
                     "Tạo một môn học mới và tải lên bài giảng, slide hoặc giáo trình (.pdf, .md, .docx, .pptx). Bạn có thể gộp nhiều file vào cùng 1 môn học.",
-                    "Create a course workspace and add lecture slides, textbooks, or notes (.pdf, .md, .docx, .pptx). Multiple files can live inside one course."
+                    "Create a course workspace and add lecture slides, textbooks, or notes (.pdf, .md, .docx, .pptx)."
                   )}
                 </p>
               </div>
@@ -421,9 +421,9 @@ export const CourseHubGrid: React.FC<CourseHubGridProps> = ({
                           <BookOpen className="w-3 h-3 text-[#697586]" strokeWidth={1.75} />
                           {totalConcepts > 0
                             ? tx(
-                                `${learnedConcepts}/${totalConcepts} khái niệm`,
-                                `${learnedConcepts}/${totalConcepts} concepts`
-                              )
+                              `${learnedConcepts}/${totalConcepts} khái niệm`,
+                              `${learnedConcepts}/${totalConcepts} concepts`
+                            )
                             : hasActiveProcessing
                               ? tx("Đang trích xuất khái niệm...", "Indexing concepts...")
                               : tx(`${course.documents.length} file`, `${course.documents.length} files`)}

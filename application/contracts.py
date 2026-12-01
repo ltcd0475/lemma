@@ -36,6 +36,7 @@ class ResumeLessonRequest:
     board_answer: str = ""
     language: str = "vi"
     cancel_event: Any = None
+    playhead_commit: dict[str, Any] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -62,6 +63,7 @@ class QuestionRequest:
     focused_element_id: str = ""
     language: str = "vi"
     course_id: str = ""
+    playhead_commit: dict[str, Any] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)

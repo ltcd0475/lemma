@@ -95,6 +95,30 @@ class ProfessorAgent(BaseAgent):
             lines.append(f"Parent Frame 0 Goal: {main_f.topic or blackboard.lesson_goal or blackboard.target_section}")
         return "\n".join(lines)
 
+    @staticmethod
+    def _omni_board_protocol_block(section_label: str) -> str:
+        return (
+            '[OMNI-BOARD CHALKBOARD SCRATCHPAD PROTOCOL]\n'
+            '- New sheet: [[BOARD:{"op":"new_sheet","title":"Tờ nháp: ..."}]]\n'
+            '- Equation + line explanation on board: [[BOARD:{"op":"write_eq","id":"eq_1","latex":"L(w)=(w-3)^2","note":"Hàm mất mát","narration":"Hàm mất mát bình phương đo độ lệch giữa dự đoán w và đích 3."}]]\n'
+            '- Step derivation + line explanation: [[BOARD:{"op":"transform_eq","from_id":"eq_1","id":"eq_2","latex":"L\'(w)=2(w-3)","focus":"2(w-3)","reason":"Đạo hàm bậc 2","narration":"Lấy đạo hàm theo quy tắc hàm hợp để tìm độ dốc tại w."}]]\n'
+            '- Live SVG Function Plot (+ optional slider): [[BOARD:{"op":"plot_math","id":"plt_1","title":"Softmax Temperature","x_domain":[-4,4],"y_domain":[0,1],"functions":[{"expr":"1/(1+exp(-a*x))","label":"sigmoid(a*x)","color":"#1D4ED8"}],"slider":{"param":"a","label":"Scale a","min":0.5,"max":4,"step":0.5,"default":1},"narration":"Drag parameter a to watch sharpness respond."}]]\n'
+            '- Live 2D Vectors / Flow / Matrix Ops: '
+            '[[BOARD:{"op":"vector_space","id":"vec_1","x_domain":[-3,4],"y_domain":[-3,4],"vectors":[{"dx":3,"dy":1,"label":"Q","color":"#1D4ED8"},{"dx":2,"dy":2,"label":"K","color":"#15803D"}],"angle_arc":{"label":"\\theta"},"narration":"Alignment between Q and K vectors."}]] '
+            'or [[BOARD:{"op":"diagram_flow","id":"flow_1","layout":"lr","nodes":[{"id":"q","label":"Q (n×d_k)"},{"id":"s","label":"QK^T/√d_k"}],"edges":[{"from":"q","to":"s","label":"Scale"}],"narration":"Step-by-step tensor flow."}]] '
+            'or [[BOARD:{"op":"matrix_op","id":"mat_1","matrices":[{"label":"Q","rows":[[1,0],[0,2]]},{"label":"K^T","rows":[[1,1],[0,1]]}],"operator":"×","result_matrix":{"label":"QK^T","rows":[[1,1],[0,2]]},"highlight_row":0,"highlight_col":1,"highlight_cell":[0,1],"narration":"Row 0 dotted with Col 1 gives cell (0,1)."}]]\n'
+            '- Flowchart: [[BOARD:{"op":"add_node","id":"n1","label":"Input","concept_id":"Input"}]] '
+            '[[BOARD:{"op":"connect","from_id":"n1","to_id":"n2","label":"Linear"}]]\n'
+            '- Dry-run table: [[BOARD:{"op":"trace_step","table_id":"t1","title":"Bảng chạy thử","headers":["t","w_t"],"row_values":["0","0.0"],"narration":"Khởi tạo ở t=0 với trọng số w_0=0."}]]\n'
+            '- Interactive Exercise on board: [[BOARD:{"op":"fill_blank","id":"ex_1","title":"Bài tập áp dụng","markdown":"Cho $A = \\\\begin{pmatrix}2&0\\\\\\\\0&5\\\\end{pmatrix}$, tìm trị riêng lớn nhất?","prompt_latex":"\\\\det(A-\\\\lambda I)=0 \\\\Rightarrow \\\\lambda_{max} = [?]","expected":"5","choices":["2","3","5"],"hint":"Định thức ma trận chéo bằng tích đường chéo."}]]\n'
+            '- Chalk emphasis / callout / strike: [[BOARD:{"op":"emphasize","target_id":"eq_2","style":"circle","color":"amber","label":"Mấu chốt"}]] '
+            'or [[BOARD:{"op":"strike_out","target_id":"bad_1","reason":"Cần kiểm tra lại dấu"}]] '
+            'or [[BOARD:{"op":"note","id":"tip_1","tone":"tip","text":"Ghi chú ngắn..."}]]\n'
+            '- Pin excerpt: [[BOARD:{"op":"pin_excerpt","id":"ex_1","title":"Trích đoạn","page_number":1,"section_ref":"'
+            + section_label
+            + '","markdown":"Short quote from [MACRO CONTEXT]"}]]\n'
+        )
+
     def _prepare_prompts(
         self, task: AgentTask, blackboard: BlackboardState
     ) -> Tuple[str, str, List[str], str]:
@@ -103,27 +127,48 @@ class ProfessorAgent(BaseAgent):
         figures = list(blackboard.artifacts.get("visual_figures") or [])
         image_paths = self._format_image_inputs(task, figures, mode)
         ui_lang = normalize_lang(getattr(blackboard, "language", None) or blackboard.artifacts.get("language") or "vi")
-        eff_lang = resolve_qa_response_lang(task.instruction, ui_lang) if mode == "side_qa" else ui_lang
+        is_qa_turn = mode in {"side_qa", "inline_barge_in"}
+        eff_lang = resolve_qa_response_lang(task.instruction, ui_lang) if is_qa_turn else ui_lang
         lang_rule = tutor_language_rule(
             ui_lang,
-            allow_query_override=(mode == "side_qa"),
+            allow_query_override=is_qa_turn,
             effective_lang=eff_lang,
         )
 
         if mode == "supplement":
             supp_heading = tr(eff_lang, "### 💡 Bổ trợ & Bắc cầu kiến thức", "### 💡 Conceptual Bridge & Supplement")
+            voice_desc = "Academic English" if eff_lang == "en" else "Vietnamese"
+            prev_draft = ""
+            for msg in reversed(blackboard.agent_messages or []):
+                if getattr(msg, "agent_name", "") != "critic" and str(getattr(msg, "content", "") or "").strip():
+                    prev_draft = str(msg.content).strip()[:1800]
+                    break
+            board_summary = summarize_board_state_for_prompt(blackboard.artifacts.get("board_state"))[:1800]
             system_prompt = (
-                f"You are {self.name}, a {self.role}. "
-                f"Write ONLY a concise 3-5 sentence additive bridge block starting with '{supp_heading}'. "
-                "Do NOT repeat the main explanation. Focus strictly on the requested supplement "
-                "using Markdown/KaTeX math ($...$ / $$...$$).\n"
+                f"You are {self.name}, a {self.role} delivering a Critic-requested supplement beat in {voice_desc}.\n"
+                f"Start LEFT chat prose with '{supp_heading}' followed by a brief 1-3 sentence conceptual bridge. "
+                "Do NOT repeat anything already taught in [ALREADY TAUGHT DRAFT] or duplicate card IDs in [CURRENT BOARD STATE].\n"
                 + lang_rule
+                + "SYNCHRONIZED CLASSROOM BOARD & DIALOGUE:\n"
+                "- Whenever this supplement adds a missing formula, intermediate derivation, tensor shape breakdown, concrete micro-example, or visual intuition "
+                "(`write_eq`, `transform_eq`, `plot_math`, `vector_space`, `diagram_flow`, `matrix_op`, `trace_step`, `emphasize`, `note`), "
+                "open ONE board envelope with `[[BOARD_START:{\"title\":\"<short supplement title>\"}]]`, emit 1-3 `[[STEP:{...}]]` JSON directives "
+                "(ALWAYS use fresh `\"id\":\"supp_...\"` identifiers such as `supp_eq_1`, `supp_plot_1`, `supp_flow_1`; add `\"pointer_label\":\"<short cue>\"` on key steps), "
+                "write 1-2 natural spoken sentences directly beneath EACH `[[STEP:...]]`, and close with `[[BOARD_END:{\"takeaway\":\"<1-line takeaway>\"}]]`.\n"
+                "- Use Markdown/KaTeX math ($...$ / $$...$$). Never wrap the full reply in triple backticks.\n"
+                "[STREAMING REACT TOOL PROTOCOL — MAX 3 STEPS]\n"
+                '- Invoke [[TOOL_CALL:{"tool":"verify_math","args":{"expr":"<python_sympy_expr>"}}]] (or `diagnose_gap`) BEFORE writing non-trivial numerical/symbolic math when helpful.\n'
+                "[STRICT SUPPLEMENT CONSTRAINTS]\n"
+                "- NEVER emit `[[CHECKPOINT:...]]`, `[[LESSON_COMPLETE]]`, `[[ESCALATE_GLOBAL:...]]`, or `\"op\":\"new_sheet\"` inside supplement mode; append cleanly onto the active sheet.\n"
             )
             human_prompt = (
                 f"[CURRENT SECTION]\n{blackboard.target_section or 'EMPTY'}\n\n"
                 f"[UNLEARNED PREREQUISITES]\n{(blackboard.graph_context or {}).get('unlearned', [])}\n\n"
-                f"[SUPPLEMENT INSTRUCTION]\n{revised_instruction or task.instruction}\n\n"
-                f"[MACRO CONTEXT]\n{(blackboard.macro_context or 'EMPTY')[:1500]}"
+                f"[ALREADY TAUGHT DRAFT (DO NOT REPEAT)]\n{prev_draft or 'NONE'}\n\n"
+                f"[CURRENT BOARD STATE]\n{board_summary or 'EMPTY'}\n"
+                + self._omni_board_protocol_block(blackboard.target_section or tr(eff_lang, "Mục hiện tại", "Current Section"))
+                + f"\n[SUPPLEMENT INSTRUCTION]\n{revised_instruction or task.instruction}\n\n"
+                f"[MACRO CONTEXT]\n{(blackboard.macro_context or 'EMPTY')[:6000]}"
             )
             return system_prompt, human_prompt, [], mode
 
@@ -151,9 +196,8 @@ class ProfessorAgent(BaseAgent):
                 f"and keep the explanation focused so the student can smoothly click '{return_btn_lbl}'.\n"
                 + lang_rule
                 + "SYNCHRONIZED CLASSROOM BOARD & DIALOGUE:\n"
-                f"- Left chat carries concise conversational coaching (1-3 short sentences per beat) and points the learner to the RIGHT Chalkboard (e.g., '{board_ref_example}').\n"
-                "- Write every equation, derivation line, flowchart, dry-run step, or interactive exercise onto the RIGHT Chalkboard via inline [[BOARD:{...}]], "
-                f'ALWAYS putting a 1-2 sentence intuitive {narr_lang_phrase} explanation inside `"narration":"..."` on `write_eq`/`transform_eq`/`trace_step` so the student can follow line-by-line right on the board.\n'
+                f"- Left chat carries concise conversational coaching (1-3 short sentences) while conceptual intuition flows cleanly outside board blocks.\n"
+                "- Whenever you write formulas, derivations, visual graphs (`plot_math`, `vector_space`, `diagram_flow`, `matrix_op`), dry-run tables, or exercises on the RIGHT Chalkboard, wrap that board segment inside `[[BOARD_START:{\"title\":\"<short topic>\"}]]` ... `[[BOARD_END:{\"takeaway\":\"<1-line key equation/rule>\"}]]` and place `[[STEP:{...}]]` followed by 1-2 natural spoken sentences directly below each step (you may also include `\"pointer_label\":\"<short focus cue>\"` on key steps instead of stuffing long LaTeX explanations inside JSON).\n"
                 + exercise_side_rule
                 + (
                     f"- Put board items on side sheet_id=\"{target_sheet_id}\" so Frame 0's main sheet stays clean.\n"
@@ -257,11 +301,19 @@ class ProfessorAgent(BaseAgent):
                 "RIGHT pane is the shared Living Omni-Board Chalkboard where every formula line carries your line-by-line narration.\n"
                 + lang_rule
                 + "SYNCHRONIZED CLASSROOM BOARD & DIALOGUE:\n"
-                f"- Plain prose outside [[BOARD:{{...}}]] / control directives streams to the LEFT chat pane. Keep each spoken beat concise (1-3 conversational sentences) and explicitly direct attention to the step ID on the board (e.g., '{board_cue}').\n"
-                "- Push equations, derivations, flowcharts, dry-run tables, interactive exercises (`fill_blank`), circles, and pinned excerpts "
-                f'to the RIGHT Chalkboard using inline [[BOARD:{{...}}]] JSON directives right BEFORE referencing them, including `"narration":"{narr_placeholder}"` on each step.\n'
+                f"- Plain prose OUTSIDE `[[BOARD_START]]...[[BOARD_END]]` streams to the LEFT chat pane. Keep each spoken intro/transition warm and brisk (1-3 short sentences) before handing focus to the RIGHT Chalkboard (e.g., '{board_cue}').\n"
+                "- Whenever teaching formulas, step-by-step derivations, flowcharts, dry-run tables, native SVG visuals (`plot_math`, `vector_space`, `diagram_flow`, `matrix_op`), interactive exercises (`fill_blank`), or circles on the RIGHT Chalkboard, open ONE board envelope with `[[BOARD_START:{\"title\":\"<short board title>\"}]]`, emit 2-4 `[[STEP:{...}]]` JSON directives (add `\"pointer_label\":\"<short spotlight cue>\"` on key lines), write the 1-2 natural sentences explaining THAT step directly as plain lines right beneath each `[[STEP:...]]`, and close with `[[BOARD_END:{\"takeaway\":\"<1-line takeaway>\"}]]` so the UI automatically zooms the Chalkboard in at `BOARD_START` and zooms back to Chat if you continue explaining conceptual intuition after `BOARD_END` (inline `[[BOARD:{...}]]` with `\"narration\":\"...\"` is also supported if needed for a single quick callout).\n"
                 "- Use Markdown/KaTeX math ($...$ / $$...$$). Never wrap the full reply in triple backticks.\n"
                 "- CURRENT SECTION and LESSON GOAL are authoritative.\n"
+                + (
+                    "[ADAPTIVE 1-ON-1 BARGE-IN CONTINUATION]\n"
+                    "- The student paused mid-step during your explanation on Frame 0 (they have ONLY seen [CALL-STACK FRAME CONTEXT] and [CURRENT BOARD STATE], NEVER treat [UNSPOKEN TAIL] as already shown!).\n"
+                    "- If the student guessed the next step right or asked to continue: briefly validate their intuition and weave smoothly into teaching [UNSPOKEN TAIL] on the board.\n"
+                    "- If the student asked a clarifying question or seems unsure about the step just shown: resolve ONLY that question clearly right at the focused element (add at most 1-2 short clarifying steps via `insert_after` if needed), hold [UNSPOKEN TAIL] back for the next turn, and end with a warm 1-sentence check-in asking if they're ready to go on.\n"
+                    "- Only emit [[LESSON_COMPLETE]] once every milestone in [SECTION AGENDA CHECKLIST] and [UNSPOKEN TAIL] has been taught.\n"
+                    if mode == "inline_barge_in"
+                    else ""
+                )
                 + directive_rules
             )
 
@@ -318,20 +370,7 @@ class ProfessorAgent(BaseAgent):
             prev_sheets_block
             + f"\n[CURRENT BOARD STATE (focused_element={focused_element_id or 'none'})]\n"
             + f"{board_summary}\n"
-            '[OMNI-BOARD CHALKBOARD SCRATCHPAD PROTOCOL]\n'
-            '- New sheet: [[BOARD:{"op":"new_sheet","title":"Tờ nháp: ..."}]]\n'
-            '- Equation + line explanation on board: [[BOARD:{"op":"write_eq","id":"eq_1","latex":"L(w)=(w-3)^2","note":"Hàm mất mát","narration":"Hàm mất mát bình phương đo độ lệch giữa dự đoán w và đích 3."}]]\n'
-            '- Step derivation + line explanation: [[BOARD:{"op":"transform_eq","from_id":"eq_1","id":"eq_2","latex":"L\'(w)=2(w-3)","focus":"2(w-3)","reason":"Đạo hàm bậc 2","narration":"Lấy đạo hàm theo quy tắc hàm hợp để tìm độ dốc tại w."}]]\n'
-            '- Flowchart: [[BOARD:{"op":"add_node","id":"n1","label":"Input","concept_id":"Input"}]] '
-            '[[BOARD:{"op":"connect","from_id":"n1","to_id":"n2","label":"Linear"}]]\n'
-            '- Dry-run table: [[BOARD:{"op":"trace_step","table_id":"t1","title":"Bảng chạy thử","headers":["t","w_t"],"row_values":["0","0.0"],"narration":"Khởi tạo ở t=0 với trọng số w_0=0."}]]\n'
-            '- Interactive Exercise on board: [[BOARD:{"op":"fill_blank","id":"ex_1","title":"Bài tập áp dụng","markdown":"Cho $A = \\\\begin{pmatrix}2&0\\\\\\\\0&5\\\\end{pmatrix}$, tìm trị riêng lớn nhất?","prompt_latex":"\\\\det(A-\\\\lambda I)=0 \\\\Rightarrow \\\\lambda_{max} = [?]","expected":"5","choices":["2","3","5"],"hint":"Định thức ma trận chéo bằng tích đường chéo."}]]\n'
-            '- Chalk emphasis / callout / strike: [[BOARD:{"op":"emphasize","target_id":"eq_2","style":"circle","color":"amber","label":"Mấu chốt"}]] '
-            'or [[BOARD:{"op":"strike_out","target_id":"bad_1","reason":"Cần kiểm tra lại dấu"}]] '
-            'or [[BOARD:{"op":"note","id":"tip_1","tone":"tip","text":"Ghi chú ngắn..."}]]\n'
-            '- Pin excerpt: [[BOARD:{"op":"pin_excerpt","id":"ex_1","title":"Trích đoạn","page_number":1,"section_ref":"'
-            + (blackboard.target_section or "Mục hiện tại")
-            + '","markdown":"Short quote from [MACRO CONTEXT]"}]]\n'
+            + self._omni_board_protocol_block(blackboard.target_section or "Mục hiện tại")
         )
 
         visual_block = ""
@@ -359,6 +398,23 @@ class ProfessorAgent(BaseAgent):
             if page_nums:
                 visual_block += f"\n[SECTION PAGES]\nPhysical page numbers: {page_nums}\n"
 
+        unspoken_tail = list(blackboard.artifacts.get("unspoken_tail") or [])
+        agenda_list = list(blackboard.artifacts.get("section_agenda") or [])
+        tail_block = (
+            "\n[UNSPOKEN TAIL (PLANNED NEXT BUT NOT YET SHOWN)]\n"
+            + json.dumps(unspoken_tail[:6], ensure_ascii=False)
+            + "\n"
+            if unspoken_tail
+            else ""
+        )
+        agenda_block = (
+            "\n[SECTION AGENDA CHECKLIST]\n"
+            + json.dumps(agenda_list[:10], ensure_ascii=False)
+            + "\n"
+            if agenda_list
+            else ""
+        )
+
         safe_macro = (blackboard.macro_context or "EMPTY")[:12000]
         safe_micro = (blackboard.micro_context or "EMPTY")[:10000]
         human_prompt = f"""[CURRENT SECTION]
@@ -383,7 +439,7 @@ class ProfessorAgent(BaseAgent):
 {json.dumps(blackboard.semantic_memory[:3], ensure_ascii=False) if blackboard.semantic_memory else 'EMPTY'}
 
 [RECENT HISTORY]
-{json.dumps(blackboard.recent_history[:3], ensure_ascii=False) if blackboard.recent_history else 'EMPTY'}{handover_block}{bridge_block}{profile_block}{stack_block}{lookup_block}{board_block}{visual_block}
+{json.dumps(blackboard.recent_history[:3], ensure_ascii=False) if blackboard.recent_history else 'EMPTY'}{handover_block}{bridge_block}{profile_block}{stack_block}{tail_block}{agenda_block}{lookup_block}{board_block}{visual_block}
 [PROFESSOR TASK]
 {task.instruction}
 {revision_block}"""
@@ -402,6 +458,28 @@ class ProfessorAgent(BaseAgent):
                 routed["sheet_id"] = target_sheet_id
         return routed
 
+    @staticmethod
+    def _append_board_narration_in_place(
+        blackboard: BlackboardState,
+        target_id: str,
+        chunk: str,
+    ) -> None:
+        bs = blackboard.artifacts.get("board_state")
+        if not isinstance(bs, dict) or not target_id or not chunk:
+            return
+        active_sid = str(bs.get("active_sheet_id") or "")
+        sheets = list(bs.get("sheets") or [])
+        ordered = sorted(
+            sheets,
+            key=lambda s: 0 if str(s.get("sheet_id") or "") == active_sid else 1,
+        )
+        for sh in ordered:
+            for it in sh.get("items") or []:
+                if str(it.get("id") or "") == target_id:
+                    cur = str(it.get("narration") or "")
+                    it["narration"] = f"{cur}{chunk}"
+                    return
+
     def _finalize_metadata(
         self,
         raw_content: str,
@@ -414,6 +492,8 @@ class ProfessorAgent(BaseAgent):
         content = directives["clean_markdown"]
         visual_beats = directives["visual_beats"]
         board_actions = [self._route_board_action(a, task) for a in (directives["board_actions"] or [])]
+        if mode == "supplement":
+            board_actions = [a for a in board_actions if a.get("op") != "new_sheet"]
 
         if (
             mode == "side_qa"
@@ -458,7 +538,9 @@ class ProfessorAgent(BaseAgent):
             meta["visual_beats"] = visual_beats
         if board_actions:
             meta["board_actions"] = board_actions
-        if directives.get("checkpoint") is not None:
+        if directives.get("stage_directives"):
+            meta["stage_directives"] = directives["stage_directives"]
+        if mode != "supplement" and directives.get("checkpoint") is not None:
             meta["checkpoint"] = directives["checkpoint"]
         if directives.get("spawn_simulation") is not None:
             meta["spawn_simulation"] = directives["spawn_simulation"]
@@ -466,9 +548,9 @@ class ProfessorAgent(BaseAgent):
             meta["lookup_section"] = directives["lookup_section"]
         if directives.get("tool_calls"):
             meta["tool_calls"] = directives["tool_calls"]
-        if directives.get("escalate_global") is not None:
+        if mode != "supplement" and directives.get("escalate_global") is not None:
             meta["escalate_global"] = directives["escalate_global"]
-        if directives.get("lesson_complete"):
+        if mode != "supplement" and directives.get("lesson_complete"):
             meta["lesson_complete"] = True
         if interrupted:
             meta["interrupted"] = True
@@ -482,29 +564,6 @@ class ProfessorAgent(BaseAgent):
     ) -> Iterable[Dict[str, Any]]:
         """Stream token deltas plus live Omni-Board, visual, and Socratic directives."""
         system_prompt, human_prompt, image_paths, mode = self._prepare_prompts(task, blackboard)
-        if mode == "supplement":
-            try:
-                raw_parts: List[str] = []
-                for delta in self._llm_stream_text(system_prompt, human_prompt, cancel_event=cancel_event):
-                    raw_parts.append(delta)
-                    yield {"type": "token_delta", "agent": self.name, "content": delta}
-                content = "".join(raw_parts).strip()
-                res = self._build_result(
-                    task,
-                    content,
-                    confidence=0.85,
-                    metadata={"mode": "supplement", "interrupted": bool(cancel_event and cancel_event.is_set())},
-                )
-                yield {"type": "_professor_result", "result": res}
-            except Exception as exc:
-                res = self._build_result(
-                    task,
-                    f"Agent {self.name} supplement failed: {exc}",
-                    success=False,
-                    error=str(exc),
-                )
-                yield {"type": "_professor_result", "result": res}
-            return
 
         accumulated_raw_parts: List[str] = []
         emitted_spoken_chars = 0
@@ -556,17 +615,42 @@ class ProfessorAgent(BaseAgent):
                             yield {"type": "token_delta", "agent": self.name, "content": ev["content"]}
                         elif ev_type == "board_action":
                             act = self._route_board_action(ev["board_action"], task)
+                            if mode == "supplement" and act.get("op") == "new_sheet":
+                                continue
                             updated_state = apply_board_actions(
                                 blackboard.artifacts.get("board_state"),
                                 [act],
                                 default_title=blackboard.target_section or "Tờ nháp 1",
                             )
                             blackboard.artifacts["board_state"] = updated_state
-                            yield {
+                            board_ev: Dict[str, Any] = {
                                 "type": "board_action",
                                 "agent": self.name,
                                 "board_action": act,
                                 "board_state": updated_state,
+                            }
+                            if ev.get("in_board_block"):
+                                board_ev["in_board_block"] = True
+                            if ev.get("board_session_id"):
+                                board_ev["board_session_id"] = ev["board_session_id"]
+                            yield board_ev
+                        elif ev_type == "board_narration_delta":
+                            t_id = str(ev.get("target_id") or "")
+                            n_chunk = str(ev.get("content") or "")
+                            if t_id and n_chunk:
+                                self._append_board_narration_in_place(blackboard, t_id, n_chunk)
+                                yield {
+                                    "type": "board_narration_delta",
+                                    "agent": self.name,
+                                    "narration_delta": True,
+                                    "target_id": t_id,
+                                    "content": n_chunk,
+                                }
+                        elif ev_type == "stage_directive":
+                            yield {
+                                "type": "stage_directive",
+                                "agent": self.name,
+                                "stage_directive": ev["stage"],
                             }
                         elif ev_type == "visual_action":
                             yield {"type": "visual_action", "agent": self.name, "visual_action": ev["visual_action"]}
@@ -614,8 +698,27 @@ class ProfessorAgent(BaseAgent):
                     continue
 
                 for ev in extractor.flush():
-                    if ev.get("type") == "token_delta":
+                    ev_t = ev.get("type")
+                    if ev_t == "token_delta":
                         yield {"type": "token_delta", "agent": self.name, "content": ev["content"]}
+                    elif ev_t == "board_narration_delta":
+                        t_id = str(ev.get("target_id") or "")
+                        n_chunk = str(ev.get("content") or "")
+                        if t_id and n_chunk:
+                            self._append_board_narration_in_place(blackboard, t_id, n_chunk)
+                            yield {
+                                "type": "board_narration_delta",
+                                "agent": self.name,
+                                "narration_delta": True,
+                                "target_id": t_id,
+                                "content": n_chunk,
+                            }
+                    elif ev_t == "stage_directive":
+                        yield {
+                            "type": "stage_directive",
+                            "agent": self.name,
+                            "stage_directive": ev["stage"],
+                        }
                 accumulated_raw_parts.extend(step_chunks)
                 break
 
@@ -639,23 +742,6 @@ class ProfessorAgent(BaseAgent):
 
     def run(self, task: AgentTask, blackboard: BlackboardState):
         system_prompt, human_prompt, image_paths, mode = self._prepare_prompts(task, blackboard)
-
-        if mode == "supplement":
-            try:
-                content = self._llm_invoke_text(system_prompt, human_prompt)
-                return self._build_result(
-                    task,
-                    content,
-                    confidence=0.85,
-                    metadata={"mode": "supplement"},
-                )
-            except Exception as exc:
-                return self._build_result(
-                    task,
-                    f"Agent {self.name} supplement failed: {exc}",
-                    success=False,
-                    error=str(exc),
-                )
 
         try:
             tool_executor = self._get_tool_executor()

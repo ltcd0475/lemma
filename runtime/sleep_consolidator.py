@@ -75,6 +75,17 @@ class SleepTimeConsolidator:
                 timer.cancel()
             self._timers.clear()
 
+    def cancel_user_timers(self, user_id: str) -> None:
+        """Cancel and drop any queued sleep-time consolidation timers for a single user."""
+        clean_uid = str(user_id or "").strip()
+        if not clean_uid:
+            return
+        with self._lock:
+            for key in [k for k in list(self._timers.keys()) if k[0] == clean_uid]:
+                timer = self._timers.pop(key, None)
+                if timer is not None:
+                    timer.cancel()
+
     def _get_ordered_sections(self, target_file: str) -> List[str]:
         sections: List[str] = []
         if self.graph_db is not None and hasattr(self.graph_db, "get_table_of_contents"):

@@ -6,22 +6,22 @@ import {
   BookOpen,
   Bot,
   CheckCircle2,
-  ChevronRight,
   Compass,
   CornerDownRight,
   Globe,
   Hand,
   HelpCircle,
+  Highlighter,
   History,
   Layers,
   Lightbulb,
   Mic,
   MicOff,
   PanelLeftClose,
-  PanelLeftOpen,
   PauseCircle,
   PenTool,
   Play,
+  Presentation,
   RotateCcw,
   ScanEye,
   Send,
@@ -33,8 +33,10 @@ import {
   VolumeX,
   X,
 } from "lucide-react";
+import type { GuidedStepperState } from "../../hooks/useGuidedStepper";
 import type {
   ActiveLessonSession,
+  BoardActionItem,
   BoardSnapshotData,
   BoardStateData,
   ChatMessage,
@@ -69,6 +71,19 @@ function isLikelyEnglishQuestion(text: string): boolean {
   return ENGLISH_HYDE_PREFIXES.some((prefix) => low.startsWith(prefix));
 }
 
+function isClarifyingQuestionDuringCheckpoint(q: string): boolean {
+  const s = q.trim();
+  if (!s) return false;
+  if (/^(regarding |về ý )/i.test(s)) return true;
+  if (
+    s.endsWith("?") &&
+    /^(can |could |would |what |why |how |where |when |show |give |explain |illustrate |cho |tại sao|vì sao|làm sao|như thế nào|ví dụ|giải thích)/i.test(s)
+  ) {
+    return true;
+  }
+  return false;
+}
+
 function truncateChipText(text: string, maxLen: number = 34): string {
   const clean = text.trim();
   if (clean.length <= maxLen) return clean;
@@ -100,6 +115,9 @@ function sanitizeTutorProse(
       return "";
     }
   );
+  // Strip any leaked or truncated internal [[DIRECTIVE:...]] / raw checkpoint JSON tails
+  text = text.replace(/\[\[\s*(?:BOARD_START|BOARD_END|BOARD_OP|BOARD|STEP|STAGE|CHECKPOINT|VISUAL_ACTION|SPAWN_SIMULATION|TOOL_CALL|LESSON_COMPLETE)[\s\S]*?(?:\]\]|$)/gi, "");
+  text = text.replace(/\{[^{}]*"prompt_latex"\s*:[\s\S]*?\}\s*\]\]/g, "");
   text = text.replace(/`?sheet_side_[a-zA-Z0-9_]+`?/g, tx("tờ nháp phụ", "side scratchpad"));
   text = text.replace(
     /(?<!↗\s)`?#((?:blank|ex)_[a-zA-Z0-9_]+)`?(?!\s*\]\(board:)/g,
@@ -140,7 +158,8 @@ interface TutorCompanionProps {
   onToggleCollapse?: () => void;
   onSendMessage: (
     query: string,
-    mode?: "AUTO_QA" | "GLOBAL_QA" | "LOCAL_QA" | "LEARNING"
+    mode?: "AUTO_QA" | "GLOBAL_QA" | "LOCAL_QA" | "LEARNING",
+    opts?: { focusedElementId?: string }
   ) => void;
   onStreamLesson?: () => void;
   onInterruptLesson?: () => void;
@@ -179,7 +198,14 @@ interface TutorCompanionProps {
   onOpenQuiz?: () => void;
   onOpenSimulation?: () => void;
   onClearSectionChat?: () => Promise<void> | void;
+  onInputFocusChange?: (focused: boolean, hasDraft: boolean) => void;
+  stepperState?: GuidedStepperState;
+  onAdvanceGate?: () => void;
+  anchoredBoardItem?: BoardActionItem | null;
+  onClearBoardAnchor?: () => void;
 }
+
+const HIGHLIGHTS_STORAGE_KEY = "yl_theory_highlights";
 
 export const TutorCompanion: React.FC<TutorCompanionProps> = ({
   messages,
@@ -228,17 +254,92 @@ export const TutorCompanion: React.FC<TutorCompanionProps> = ({
   onOpenQuiz,
   onOpenSimulation,
   onClearSectionChat,
+  onInputFocusChange,
+  stepperState,
+  onAdvanceGate,
+  anchoredBoardItem = null,
+  onClearBoardAnchor,
 }) => {
   const { lang, tx } = useI18n();
+  void depthMode;
+  void onBackToCourseHub;
   const [inputQuery, setInputQuery] = useState("");
-  const [socraticReply, setSocraticReply] = useState("");
   const [dismissedChipState, setDismissedChipState] = useState<string>("");
   const [isVoiceActive, setIsVoiceActive] = useState(false);
   const [voiceNotice, setVoiceNotice] = useState<string | null>(null);
   const [confirmClearChat, setConfirmClearChat] = useState(false);
   const [isClearingChat, setIsClearingChat] = useState(false);
+  const [highlightsByMsg, setHighlightsByMsg] = useState<Record<string, string[]>>(() => {
+    try {
+      const raw = localStorage.getItem(HIGHLIGHTS_STORAGE_KEY);
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        if (parsed && typeof parsed === "object") return parsed as Record<string, string[]>;
+      }
+    } catch {
+      // ignore storage failure
+    }
+    return {};
+  });
+  const [selectionMenu, setSelectionMenu] = useState<{
+    msgId: string;
+    text: string;
+    x: number;
+    y: number;
+  } | null>(null);
   const chatStreamRef = useRef<HTMLDivElement>(null);
+  const tutorInputRef = useRef<HTMLInputElement | null>(null);
   const recognitionRef = useRef<any>(null);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(HIGHLIGHTS_STORAGE_KEY, JSON.stringify(highlightsByMsg));
+    } catch {
+      // ignore storage failure
+    }
+  }, [highlightsByMsg]);
+
+  useEffect(() => {
+    if (!selectionMenu) return;
+    const handleOutside = (ev: MouseEvent) => {
+      const target = ev.target instanceof HTMLElement ? ev.target : null;
+      if (target?.closest("#tutor-selection-popover")) return;
+      setSelectionMenu(null);
+    };
+    window.addEventListener("mousedown", handleOutside);
+    return () => window.removeEventListener("mousedown", handleOutside);
+  }, [selectionMenu]);
+
+  const handleChatSelectionMouseUp = () => {
+    const sel = window.getSelection();
+    if (!sel || sel.isCollapsed || sel.rangeCount === 0) {
+      setSelectionMenu(null);
+      return;
+    }
+    const rawText = sel.toString().replace(/\s+/g, " ").trim();
+    if (rawText.length < 3 || rawText.length > 260) {
+      setSelectionMenu(null);
+      return;
+    }
+    const anchorEl =
+      sel.anchorNode instanceof HTMLElement
+        ? sel.anchorNode
+        : sel.anchorNode?.parentElement || null;
+    const msgEl = anchorEl?.closest<HTMLElement>("[data-tutor-msg-id]");
+    const msgId = msgEl?.dataset?.tutorMsgId;
+    if (!msgId) {
+      setSelectionMenu(null);
+      return;
+    }
+    const rect = sel.getRangeAt(0).getBoundingClientRect();
+    if (rect.width < 4 || rect.height < 4) {
+      setSelectionMenu(null);
+      return;
+    }
+    const clampedX = Math.max(96, Math.min(window.innerWidth - 165, rect.left + rect.width * 0.5));
+    const clampedY = Math.max(56, rect.top - 44);
+    setSelectionMenu({ msgId, text: rawText, x: clampedX, y: clampedY });
+  };
 
   const isGlobalHub = !selectedCourse && !selectedDocument;
   const isCourseTrunk = isGlobalHub || courseViewMode === "course" || !selectedSection;
@@ -409,7 +510,7 @@ export const TutorCompanion: React.FC<TutorCompanionProps> = ({
     const el = chatStreamRef.current;
     if (!el) return;
     el.scrollTo({ top: el.scrollHeight, behavior: "smooth" });
-  }, [messages, isThinking, prerequisiteCheck, activeSession]);
+  }, [messages, isThinking, prerequisiteCheck, activeSession, stepperState?.gateKind]);
 
   const toggleVoice = () => {
     setVoiceNotice(null);
@@ -919,91 +1020,76 @@ export const TutorCompanion: React.FC<TutorCompanionProps> = ({
     }
   };
 
+  const isCheckpointReplyMode = Boolean(
+    isInActiveSectionPop &&
+      activeSession &&
+      (!activeSession.pending_blank || Boolean(activeSession.target_figure_id))
+  );
+
+  const canSubmitComposer = isCheckpointReplyMode
+    ? (Boolean(inputQuery.trim()) || Boolean(selectedSocraticBox)) && !isThinking
+    : Boolean(inputQuery.trim()) && !isThinking;
+
+  useEffect(() => {
+    if (anchoredBoardItem?.id && !isCollapsed) {
+      tutorInputRef.current?.focus();
+    }
+  }, [anchoredBoardItem?.id, isCollapsed]);
+
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
-    if (!inputQuery.trim() || isThinking) return;
-    onSendMessage(inputQuery.trim(), "AUTO_QA");
+    if (!canSubmitComposer) return;
+    if (
+      isCheckpointReplyMode &&
+      (Boolean(selectedSocraticBox) || !isClarifyingQuestionDuringCheckpoint(inputQuery))
+    ) {
+      onResumeLesson("answer", inputQuery.trim());
+    } else if (anchoredBoardItem) {
+      onSendMessage(inputQuery.trim(), "LOCAL_QA", {
+        focusedElementId: anchoredBoardItem.id,
+      });
+      onClearBoardAnchor?.();
+    } else {
+      onSendMessage(inputQuery.trim(), "AUTO_QA");
+    }
     setInputQuery("");
+    onInputFocusChange?.(false, false);
   };
 
   if (isCollapsed) {
-    return (
-      <div className="flex flex-col items-center justify-between h-full bg-white py-3.5 px-1.5">
-        <div className="flex flex-col items-center gap-3">
-          {onToggleCollapse && (
-            <button
-              type="button"
-              onClick={onToggleCollapse}
-              title={tx("Mở rộng cột Lời Thầy", "Expand Tutor Panel")}
-              className="p-2 rounded-xl bg-[#EFF6FF] hover:bg-[#1D4ED8] border border-[#BFDBFE] text-[#1D4ED8] hover:text-white transition-colors"
-            >
-              <PanelLeftOpen className="w-4 h-4" strokeWidth={1.75} />
-            </button>
-          )}
-          <div className="w-8 h-8 rounded-xl bg-[#0B0D12] text-white flex items-center justify-center">
-            <Bot className="w-4 h-4" strokeWidth={1.75} />
-          </div>
-          <span
-            className="text-[11px] font-semibold tracking-wider text-[#4B5565] uppercase"
-            style={{ writingMode: "vertical-rl" }}
-          >
-            {tx("Gia sư Socratic", "Socratic Tutor")}
-          </span>
-        </div>
-
-        <div className="flex flex-col items-center gap-2">
-          {(isLessonStreaming || isThinking) && (
-            <span className="w-2.5 h-2.5 rounded-full bg-[#1D4ED8] animate-ping" />
-          )}
-          {isLessonStreaming && onInterruptLesson && (
-            <button
-              type="button"
-              onClick={onInterruptLesson}
-              title={tx("Khoan đã Thầy!", "Hold on, Tutor!")}
-              className="p-2 rounded-xl bg-[#0B0D12] hover:bg-[#1D4ED8] text-white transition-colors"
-            >
-              <Hand className="w-4 h-4" strokeWidth={1.75} />
-            </button>
-          )}
-        </div>
-      </div>
-    );
+    return null;
   }
 
   return (
-    <div className="flex flex-col h-full bg-white">
-      {/* Header */}
-      <div className="px-4 py-3 border-b border-[#E2E7F0] bg-white flex items-center justify-between gap-2">
-        <div className="flex items-center gap-3 min-w-0">
-          <div className="relative shrink-0">
-            <span className="w-9 h-9 rounded-full bg-[#0B0D12] text-white flex items-center justify-center">
-              <Bot className="w-4.5 h-4.5" strokeWidth={1.75} />
-            </span>
-            <span className="absolute -bottom-0.5 -right-0.5 w-2.5 h-2.5 rounded-full bg-[#1D4ED8] border-2 border-white" />
-          </div>
-
-          <div className="min-w-0">
-            <h3 className="text-lg font-bold text-[#0B0D12] tracking-[-0.015em] truncate">
+    <div className="flex flex-col h-full bg-[var(--surface-primary)]">
+      {/* Slim Seminar Header (h-11) */}
+      <div className="h-11 px-4 border-b border-[var(--border-hairline)] bg-[var(--surface-primary)] flex items-center justify-between gap-2 shrink-0">
+        <div className="flex items-center gap-2.5 min-w-0">
+          <span className="w-7 h-7 rounded-full bg-[var(--ink-primary)] text-[var(--surface-primary)] flex items-center justify-center shrink-0">
+            <Bot className="w-3.5 h-3.5" strokeWidth={1.75} />
+          </span>
+          <div className="flex items-baseline gap-2 min-w-0">
+            <h3 className="text-sm font-semibold text-[var(--ink-primary)] tracking-[-0.01em] truncate">
               {tx("Gia sư", "Tutor")}
             </h3>
-            <p className="text-xs text-[#4B5565] truncate">
+            <span className="text-[11px] text-[var(--ink-muted)] truncate hidden sm:inline">
               {isVoiceActive
                 ? tx("Đang nghe...", "Listening...")
                 : isThinking
                   ? tx("Đang soạn ý...", "Thinking...")
                   : isLessonStreaming
                     ? tx("Đang giảng bài...", "Teaching...")
-                    : tx("Đồng hành cùng em", "Ready with you")}
-            </p>
+                    : tx("Sẵn sàng", "Ready")}
+            </span>
           </div>
         </div>
 
-        <div className="flex items-center gap-1.5 shrink-0">
-          <div className="flex items-center gap-1 h-6 px-2" aria-hidden="true">
-            <span className={`inline-block w-1 rounded-full bg-[#0B0D12] transition-all ${isVoiceActive || isThinking || isLessonStreaming ? "animate-wave-bar h-4" : "h-2"}`} />
-            <span className={`inline-block w-1 rounded-full bg-[#1D4ED8] transition-all ${isVoiceActive || isThinking || isLessonStreaming ? "animate-wave-bar h-4" : "h-3"}`} />
-            <span className={`inline-block w-1 rounded-full bg-[#0B0D12] transition-all ${isVoiceActive || isThinking || isLessonStreaming ? "animate-wave-bar h-5" : "h-1.5"}`} />
-            <span className={`inline-block w-1 rounded-full bg-[#3B82F6] transition-all ${isVoiceActive || isThinking || isLessonStreaming ? "animate-wave-bar h-3" : "h-2.5"}`} />
+        <div className="flex items-center gap-1 shrink-0">
+          <div className="flex items-center gap-0.5 h-5 px-1.5" aria-hidden="true">
+            <span className={`inline-block w-0.5 rounded-full bg-[var(--ink-primary)] transition-all ${isVoiceActive || isThinking || isLessonStreaming ? "animate-wave-bar h-3.5" : "h-1.5"}`} />
+            <span className={`inline-block w-0.5 rounded-full bg-[var(--accent-ink)] transition-all ${isVoiceActive || isThinking || isLessonStreaming ? "animate-wave-bar h-3.5" : "h-2.5"}`} />
+            <span className={`inline-block w-0.5 rounded-full bg-[var(--ink-primary)] transition-all ${isVoiceActive || isThinking || isLessonStreaming ? "animate-wave-bar h-4" : "h-1"}`} />
+            <span className={`inline-block w-0.5 rounded-full bg-[var(--accent-ring)] transition-all ${isVoiceActive || isThinking || isLessonStreaming ? "animate-wave-bar h-2.5" : "h-2"}`} />
           </div>
           {onToggleTts && (
             <button
@@ -1011,10 +1097,10 @@ export const TutorCompanion: React.FC<TutorCompanionProps> = ({
               onClick={onToggleTts}
               aria-label={isTtsEnabled ? tx("Tắt giọng đọc Thầy", "Mute tutor voice") : tx("Bật giọng đọc từng dòng", "Enable line-by-line voice")}
               title={isTtsEnabled ? tx("Đang bật giọng đọc theo bảng", "Board narration active") : tx("Bật giọng đọc từng dòng", "Enable line-by-line voice")}
-              className={`p-1.5 rounded-lg border transition-colors ${
+              className={`p-1.5 rounded-lg transition-colors ${
                 isTtsEnabled
-                  ? "bg-[#EFF6FF] border-[#93C5FD] text-[#1D4ED8]"
-                  : "bg-[#F5F7FA] hover:bg-[#EFF6FF] border-[#E2E7F0] text-[#4B5565] hover:text-[#1D4ED8]"
+                  ? "bg-[var(--accent-soft)] text-[var(--accent-ink)]"
+                  : "text-[var(--ink-secondary)] hover:text-[var(--accent-ink)] hover:bg-[var(--surface-subtle)]"
               }`}
             >
               {isTtsEnabled ? (
@@ -1030,10 +1116,10 @@ export const TutorCompanion: React.FC<TutorCompanionProps> = ({
               onClick={() => setConfirmClearChat((v) => !v)}
               aria-label={tx("Dọn lịch sử chat mục này", "Clear section chat history")}
               title={tx("Dọn lịch sử chat mục này (giữ nguyên tiến độ & FSRS)", "Clear section chat history (keeps progress & FSRS)")}
-              className={`p-1.5 rounded-lg border transition-colors ${
+              className={`p-1.5 rounded-lg transition-colors ${
                 confirmClearChat
-                  ? "bg-[#FFF1F2] border-[#FECDD3] text-[#BE123C]"
-                  : "bg-[#F5F7FA] hover:bg-[#FFF1F2] border-[#E2E7F0] hover:border-[#FECDD3] text-[#4B5565] hover:text-[#BE123C]"
+                  ? "bg-rose-500/15 text-rose-600"
+                  : "text-[var(--ink-secondary)] hover:text-rose-600 hover:bg-rose-500/10"
               }`}
             >
               <Trash2 className="w-3.5 h-3.5" strokeWidth={1.75} />
@@ -1044,7 +1130,7 @@ export const TutorCompanion: React.FC<TutorCompanionProps> = ({
               type="button"
               onClick={onToggleCollapse}
               title={tx("Thu gọn cột Gia sư", "Collapse Tutor Panel")}
-              className="p-1.5 rounded-lg bg-[#F5F7FA] hover:bg-[#EFF6FF] border border-[#E2E7F0] hover:border-[#93C5FD] text-[#4B5565] hover:text-[#1D4ED8] transition-colors"
+              className="p-1.5 rounded-lg text-[var(--ink-secondary)] hover:text-[var(--accent-ink)] hover:bg-[var(--surface-subtle)] transition-colors"
             >
               <PanelLeftClose className="w-3.5 h-3.5" strokeWidth={1.75} />
             </button>
@@ -1052,128 +1138,64 @@ export const TutorCompanion: React.FC<TutorCompanionProps> = ({
         </div>
       </div>
 
-      {/* Unified 4-Tier Call-Stack Bar: Level 0 Sảnh chính > Level 1 Mạch chính Môn > Level 2 Section Pop > Level 3 Nháp phụ */}
-      {(isGlobalHub || selectedCourse || selectedDocument) && (
-        <div className="px-4 py-2 border-b border-[#E2E7F0] bg-[#FAFBFD] flex items-center justify-between gap-2 text-xs">
-          {isGlobalHub ? (
-            <div className="flex items-center justify-between w-full gap-2 min-w-0">
-              <div className="flex items-center gap-1.5 min-w-0">
-                <Globe className="w-3.5 h-3.5 text-[#1D4ED8] shrink-0" strokeWidth={1.75} />
-                <span className="px-2 py-0.5 rounded-md bg-[#0B0D12] text-white font-semibold whitespace-nowrap">
-                  {tx("Sảnh chính · Cố vấn đa môn", "Level 0 · Global Study Advisor")}
-                </span>
-              </div>
-              <span className="text-[11px] text-[#4B5565] font-medium tabular-nums shrink-0">
-                {tx(`${coursesCount} môn học`, `${coursesCount} courses`)}
-              </span>
-            </div>
-          ) : (
-            <>
-              <div className="flex items-center gap-1.5 min-w-0">
-                {onBackToCourseHub && (
-                  <>
-                    <button
-                      type="button"
-                      onClick={onBackToCourseHub}
-                      title={tx("Quay lại Sảnh chính (Danh sách môn học)", "Return to Course Hub (All courses)")}
-                      className="px-2 py-0.5 rounded-md bg-white hover:bg-[#EFF6FF] border border-[#E2E7F0] text-[#4B5565] hover:text-[#1D4ED8] font-medium whitespace-nowrap transition-colors shrink-0"
-                    >
-                      {tx("Các môn", "Hub")}
-                    </button>
-                    <ChevronRight className="w-3 h-3 text-[#94A3B8] shrink-0" strokeWidth={1.75} />
-                  </>
-                )}
-                <Layers className="w-3.5 h-3.5 text-[#1D4ED8] shrink-0" strokeWidth={1.75} />
-                <button
-                  type="button"
-                  onClick={() => onSwitchCourseView?.("course")}
-                  className={`px-2 py-0.5 rounded-md transition-colors whitespace-nowrap truncate max-w-[155px] ${
-                    isCourseTrunk
-                      ? "bg-[#0B0D12] text-white font-semibold"
-                      : "text-[#4B5565] hover:text-[#0B0D12] hover:bg-[#E2E8F0]/60 font-medium"
-                  }`}
-                  title={tx(
-                    `Mạch chính toàn môn${selectedCourse?.title ? ` (${selectedCourse.title})` : ""}: Hỏi đáp xuyên file/chương`,
-                    `Course Main Trunk${selectedCourse?.title ? ` (${selectedCourse.title})` : ""}: Cross-file & cross-chapter Q&A`
-                  )}
-                >
-                  {selectedCourse?.title ? `Mạch: ${selectedCourse.title}` : tx("Mạch chính", "Main Trunk")}
-                </button>
-                {!isCourseTrunk && selectedSection && (
-                  <>
-                    <ChevronRight className="w-3 h-3 text-[#94A3B8] shrink-0" strokeWidth={1.75} />
-                    <span
-                      className="font-semibold text-[#1D4ED8] truncate max-w-[140px]"
-                      title={tx(`Pop mục đang học: ${selectedSection}`, `Active Section Pop: ${selectedSection}`)}
-                    >
-                      {selectedSection}
-                    </span>
-                    {isInActiveSectionPop && activeSession?.active_frame?.frame_type === "side" && (
-                      <>
-                        <ChevronRight className="w-3 h-3 text-[#94A3B8] shrink-0" strokeWidth={1.75} />
-                        <span className="px-1.5 py-0.5 rounded bg-[#EFF6FF] text-[#1D4ED8] font-medium whitespace-nowrap">
-                          {tx("Nhánh phụ", "Side Branch")}
-                        </span>
-                      </>
-                    )}
-                  </>
-                )}
-              </div>
-
-          {isCourseTrunk && reopenPopTarget ? (
-            <button
-              type="button"
-              onClick={() => {
-                if (onSelectSectionFromStack) {
-                  onSelectSectionFromStack(reopenPopTarget);
-                } else {
-                  onSwitchCourseView?.("section");
-                }
-              }}
-              className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-lg font-semibold whitespace-nowrap transition-colors ${
-                primaryParkedSession
-                  ? "bg-[#0B0D12] hover:bg-[#1E293B] text-white"
-                  : "bg-[#EFF6FF] hover:bg-[#1D4ED8] text-[#1D4ED8] hover:text-white"
-              }`}
-            >
-              <span>
-                {primaryParkedSession
-                  ? tx(
-                      `Tiếp tục Pop: ${truncateChipText(reopenPopTarget, 18)} (${primaryParkedSession.current_step_idx}/${primaryParkedSession.total_steps})`,
-                      `Resume Pop: ${truncateChipText(reopenPopTarget, 18)} (${primaryParkedSession.current_step_idx}/${primaryParkedSession.total_steps})`
-                    )
-                  : tx(
-                      `Mở Pop: ${truncateChipText(reopenPopTarget, 20)}`,
-                      `Open Pop: ${truncateChipText(reopenPopTarget, 20)}`
-                    )}
-              </span>
-              <ArrowRight className="w-3 h-3 shrink-0" strokeWidth={1.75} />
-            </button>
-          ) : isInActiveSectionPop &&
-            activeSession?.active_frame?.frame_type === "side" &&
-            onPopStackFrame ? (
-            <button
-              type="button"
-              onClick={onPopStackFrame}
-              className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-[#1D4ED8] hover:bg-[#1E40AF] text-white font-semibold whitespace-nowrap transition-colors"
-            >
-              <CheckCircle2 className="w-3 h-3 shrink-0" strokeWidth={1.75} />
-              <span>{tx("Quay lại bài chính", "Back to main lesson")}</span>
-            </button>
-              ) : !isCourseTrunk && selectedSection ? (
-                <span className="px-2 py-0.5 rounded-md bg-[#F1F5F9] text-[#4B5565] font-medium whitespace-nowrap">
-                  {depthMode === "express" ? tx("Cấp tốc", "Express") : tx("Chuyên sâu", "Deep Dive")}
-                </span>
-              ) : null}
-            </>
-          )}
+      {/* Conditional Slim Call-Stack Strip (only in Side Branch or Course Trunk with a resumable Pop) */}
+      {isInActiveSectionPop &&
+        activeSession?.active_frame?.frame_type === "side" &&
+        onPopStackFrame ? (
+        <div className="px-4 py-1.5 border-b border-[var(--border-hairline)] bg-[var(--surface-subtle)] flex items-center justify-between gap-2 text-xs shrink-0">
+          <span className="inline-flex items-center gap-1.5 font-medium text-[var(--accent-ink)] truncate">
+            <CornerDownRight className="w-3.5 h-3.5 shrink-0" strokeWidth={1.75} />
+            <span className="truncate">
+              {tx("Nhánh phụ", "Side Branch")}
+              {activeSession.active_frame.topic ? ` · ${activeSession.active_frame.topic}` : ""}
+            </span>
+          </span>
+          <button
+            type="button"
+            onClick={onPopStackFrame}
+            className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full bg-[var(--accent-ink)] text-white text-[11px] font-semibold whitespace-nowrap transition-opacity hover:opacity-90 shrink-0"
+          >
+            <CheckCircle2 className="w-3 h-3 shrink-0" strokeWidth={1.75} />
+            <span>{tx("Quay lại bài chính", "Back to main lesson")}</span>
+          </button>
         </div>
-      )}
+      ) : !isGlobalHub && isCourseTrunk && Boolean(reopenPopTarget) ? (
+        <div className="px-4 py-1.5 border-b border-[var(--border-hairline)] bg-[var(--surface-subtle)] flex items-center justify-between gap-2 text-xs shrink-0">
+          <span className="inline-flex items-center gap-1.5 font-medium text-[var(--ink-secondary)] truncate">
+            <Layers className="w-3.5 h-3.5 text-[var(--accent-ink)] shrink-0" strokeWidth={1.75} />
+            <span className="truncate">{tx("Mạch chính toàn môn", "Course Main Trunk")}</span>
+          </span>
+          <button
+            type="button"
+            onClick={() => {
+              if (onSelectSectionFromStack) {
+                onSelectSectionFromStack(reopenPopTarget);
+              } else {
+                onSwitchCourseView?.("section");
+              }
+            }}
+            className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full bg-[var(--ink-primary)] text-[var(--surface-primary)] text-[11px] font-semibold whitespace-nowrap transition-opacity hover:opacity-90 shrink-0"
+          >
+            <span>
+              {primaryParkedSession
+                ? tx(
+                    `Tiếp tục Pop: ${truncateChipText(reopenPopTarget, 18)}`,
+                    `Resume Pop: ${truncateChipText(reopenPopTarget, 18)}`
+                  )
+                : tx(
+                    `Mở Pop: ${truncateChipText(reopenPopTarget, 20)}`,
+                    `Open Pop: ${truncateChipText(reopenPopTarget, 20)}`
+                  )}
+            </span>
+            <ArrowRight className="w-3 h-3 shrink-0" strokeWidth={1.75} />
+          </button>
+        </div>
+      ) : null}
 
       {/* Inline Scoped Chat Cleanup Confirmation */}
       {confirmClearChat && messages.length > 0 && onClearSectionChat && (
-        <div className="px-4 py-2 bg-[#FFF1F2] border-b border-[#FECDD3] flex items-center justify-between gap-2 text-xs">
-          <span className="text-[#9F1239] font-medium">
+        <div className="px-4 py-2 bg-rose-500/10 border-b border-rose-500/30 flex items-center justify-between gap-2 text-xs shrink-0">
+          <span className="text-rose-700 font-medium">
             {tx("Xóa lịch sử chat mục này? Tiến độ & FSRS vẫn giữ nguyên.", "Clear chat history for this section? Progress & FSRS stay intact.")}
           </span>
           <div className="flex items-center gap-1.5 shrink-0">
@@ -1189,14 +1211,14 @@ export const TutorCompanion: React.FC<TutorCompanionProps> = ({
                   setIsClearingChat(false);
                 }
               }}
-              className="px-2.5 py-1 rounded-lg bg-[#BE123C] hover:bg-[#9F1239] text-white text-[11px] font-semibold whitespace-nowrap disabled:opacity-50"
+              className="px-2.5 py-1 rounded-lg bg-rose-600 hover:bg-rose-700 text-white text-[11px] font-semibold whitespace-nowrap disabled:opacity-50"
             >
               {isClearingChat ? tx("Đang dọn...", "Clearing...") : tx("Xóa chat", "Clear chat")}
             </button>
             <button
               type="button"
               onClick={() => setConfirmClearChat(false)}
-              className="px-2 py-1 rounded-lg bg-white border border-[#E2E7F0] text-[#4B5565] hover:text-[#0B0D12] text-[11px]"
+              className="px-2 py-1 rounded-lg bg-[var(--surface-elevated)] border border-[var(--border-hairline)] text-[var(--ink-secondary)] hover:text-[var(--ink-primary)] text-[11px]"
             >
               {tx("Hủy", "Cancel")}
             </button>
@@ -1205,16 +1227,18 @@ export const TutorCompanion: React.FC<TutorCompanionProps> = ({
       )}
 
       {/* Live Streaming Barge-In Bar */}
-      {isLessonStreaming && onInterruptLesson && (
-        <div className="px-4 py-2 bg-[#EFF6FF] border-b border-[#BFDBFE] flex items-center justify-between gap-2">
-          <span className="text-xs font-medium text-[#1E3A8A] flex items-center gap-2">
-            <span className="w-2 h-2 rounded-full bg-[#1D4ED8] animate-ping shrink-0" />
+      {isLessonStreaming &&
+        onInterruptLesson &&
+        (!stepperState?.gateKind || stepperState.gateKind === "none") && (
+        <div className="px-4 py-2 bg-[var(--accent-soft)] border-b border-[var(--border-hairline)] flex items-center justify-between gap-2 shrink-0">
+          <span className="text-xs font-medium text-[var(--accent-ink)] flex items-center gap-2">
+            <span className="w-2 h-2 rounded-full bg-[var(--accent-ink)] animate-ping shrink-0" />
             <span>{tx("Thầy đang giảng trực tiếp trên bảng...", "Tutor is writing & teaching live on the board...")}</span>
           </span>
           <button
             type="button"
             onClick={onInterruptLesson}
-            className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-[#0B0D12] hover:bg-[#1D4ED8] text-xs font-semibold text-white whitespace-nowrap transition-all duration-150 active:scale-[0.985]"
+            className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-[var(--ink-primary)] hover:bg-[var(--accent-ink)] text-xs font-semibold text-[var(--surface-primary)] whitespace-nowrap transition-all duration-150 active:scale-[0.985]"
           >
             <Hand className="w-3.5 h-3.5" strokeWidth={1.75} />
             <span>{tx("Khoan đã Thầy", "Hold on")}</span>
@@ -1224,16 +1248,16 @@ export const TutorCompanion: React.FC<TutorCompanionProps> = ({
 
       {/* Open-World HITL Prerequisite Check Card */}
       {prerequisiteCheck && prerequisiteCheck.unlearned_prerequisites.length > 0 && (
-        <div className="p-3.5 bg-[#F8FAFC] border-b border-[#E2E7F0] space-y-2.5">
-          <div className="flex items-start gap-2 text-xs text-[#0B0D12]">
-            <HelpCircle className="w-4 h-4 text-[#1D4ED8] shrink-0 mt-0.5" strokeWidth={1.75} />
+        <div className="p-3.5 bg-[var(--surface-subtle)] border-b border-[var(--border-hairline)] space-y-2.5 shrink-0">
+          <div className="flex items-start gap-2 text-xs text-[var(--ink-primary)]">
+            <HelpCircle className="w-4 h-4 text-[var(--accent-ink)] shrink-0 mt-0.5" strokeWidth={1.75} />
             <div>
-              <span className="font-semibold text-[#0B0D12] block mb-0.5">
+              <span className="font-semibold text-[var(--ink-primary)] block mb-0.5">
                 {tx("Kiểm tra kiến thức nền trước mục", "Prerequisite check before")} &ldquo;{prerequisiteCheck.target_section}&rdquo;
               </span>
-              <p className="text-[#4B5565]">
+              <p className="text-[var(--ink-secondary)]">
                 {tx("Hệ thống chưa ghi nhận:", "Not yet verified in your profile:")}{" "}
-                <strong className="text-[#0B0D12]">
+                <strong className="text-[var(--ink-primary)]">
                   {prerequisiteCheck.unlearned_prerequisites.join(", ")}
                 </strong>
                 {tx(". Em đã nắm các phần này chưa?", ". Are you already comfortable with these?")}
@@ -1245,7 +1269,7 @@ export const TutorCompanion: React.FC<TutorCompanionProps> = ({
             <button
               type="button"
               onClick={() => onResolvePrerequisites("skip", prerequisiteCheck)}
-              className="flex items-center gap-2 text-left px-3 py-1.5 rounded-lg bg-[#1D4ED8] hover:bg-[#1E40AF] text-[11px] font-semibold text-white transition-colors"
+              className="flex items-center gap-2 text-left px-3 py-1.5 rounded-xl bg-[var(--accent-ink)] text-[11px] font-semibold text-white transition-opacity hover:opacity-90"
             >
               <CheckCircle2 className="w-3.5 h-3.5 shrink-0" strokeWidth={1.75} />
               <span>{tx("Em đã vững rồi (Vào thẳng bài chính)", "I already know this (Start lesson)")}</span>
@@ -1253,15 +1277,15 @@ export const TutorCompanion: React.FC<TutorCompanionProps> = ({
             <button
               type="button"
               onClick={() => onResolvePrerequisites("probe", prerequisiteCheck)}
-              className="flex items-center gap-2 text-left px-3 py-1.5 rounded-lg bg-white hover:bg-[#EFF6FF] border border-[#CBD5E1] hover:border-[#93C5FD] text-[11px] font-medium text-[#0B0D12] transition-colors"
+              className="flex items-center gap-2 text-left px-3 py-1.5 rounded-xl bg-[var(--surface-elevated)] hover:bg-[var(--accent-soft)] border border-[var(--border-hairline)] text-[11px] font-medium text-[var(--ink-primary)] transition-colors"
             >
-              <HelpCircle className="w-3.5 h-3.5 text-[#1D4ED8] shrink-0" strokeWidth={1.75} />
+              <HelpCircle className="w-3.5 h-3.5 text-[var(--accent-ink)] shrink-0" strokeWidth={1.75} />
               <span>{tx("Hỏi nhanh em 1 câu kiểm tra", "Ask me 1 quick check question")}</span>
             </button>
             <button
               type="button"
               onClick={() => onResolvePrerequisites("bridge", prerequisiteCheck)}
-              className="flex items-center gap-2 text-left px-3 py-1.5 rounded-lg bg-white hover:bg-[#F1F5F9] border border-[#E2E7F0] text-[11px] font-medium text-[#4B5565] hover:text-[#0B0D12] transition-colors"
+              className="flex items-center gap-2 text-left px-3 py-1.5 rounded-xl bg-[var(--surface-elevated)] hover:bg-[var(--surface-subtle)] border border-[var(--border-hairline)] text-[11px] font-medium text-[var(--ink-secondary)] hover:text-[var(--ink-primary)] transition-colors"
             >
               <BookOpen className="w-3.5 h-3.5 shrink-0" strokeWidth={1.75} />
               <span>{tx("Giảng ôn bắc cầu giúp em", "Give me a quick bridge recap")}</span>
@@ -1270,163 +1294,19 @@ export const TutorCompanion: React.FC<TutorCompanionProps> = ({
         </div>
       )}
 
-      {/* Stateful Socratic / Interrupted / Unified Co-Solving Bar (Scoped strictly to active Section Pop) */}
-      {isInActiveSectionPop && activeSession && (
-        activeSession.pending_blank && !activeSession.target_figure_id ? (
-          <div className="px-4 py-2 bg-[#EFF6FF]/65 border-b border-[#BFDBFE] flex items-center justify-between gap-2 text-xs">
-            <div className="flex items-center gap-1.5 min-w-0">
-              <PenTool className="w-3.5 h-3.5 text-[#1D4ED8] shrink-0" strokeWidth={1.75} />
-              <span className="font-medium text-[#1E3A8A] truncate">
-                {tx(
-                  `Câu kiểm chứng đang mở trên Bảng (Chặng ${activeSession.current_step_idx}/${activeSession.total_steps})`,
-                  `Check-in question open on Board (Stage ${activeSession.current_step_idx}/${activeSession.total_steps})`
-                )}
-              </span>
-            </div>
-            <div className="flex items-center gap-1.5 shrink-0">
-              {onFocusBoardItem && (
-                <button
-                  type="button"
-                  onClick={() => onFocusBoardItem(activeSession.pending_blank!.id)}
-                  className="px-2.5 py-1 rounded-lg bg-[#1D4ED8] hover:bg-[#1E40AF] text-white text-xs font-semibold transition-colors"
-                >
-                  {tx("Tới câu hỏi", "Go to question")}
-                </button>
-              )}
-              <button
-                type="button"
-                disabled={isThinking}
-                onClick={() => {
-                  setSocraticReply("");
-                  onResumeLesson("continue", "");
-                }}
-                className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-white hover:bg-[#F5F7FA] border border-[#CBD5E1] text-xs font-medium text-[#0B0D12] disabled:opacity-40"
-              >
-                <Play className="w-3 h-3 text-[#1D4ED8]" strokeWidth={1.75} />
-                <span>{tx("Giảng tiếp", "Continue")}</span>
-              </button>
-            </div>
-          </div>
-        ) : (
-        <div className="p-3.5 bg-[#EFF6FF]/65 border-b border-[#BFDBFE] space-y-2.5">
-          <div className="flex items-center justify-between gap-2">
-            <span className="inline-flex items-center gap-1.5 text-[11px] font-mono tabular-nums font-semibold text-[#1D4ED8]">
-              {activeSession.status === "INTERRUPTED" ? (
-                <Hand className="w-3.5 h-3.5" strokeWidth={1.75} />
-              ) : (
-                <PauseCircle className="w-3.5 h-3.5" strokeWidth={1.75} />
-              )}
-              <span>
-                {activeSession.status === "INTERRUPTED"
-                  ? tx(
-                      `Đang tạm dừng · Chặng ${activeSession.current_step_idx}/${activeSession.total_steps}`,
-                      `Paused · Stage ${activeSession.current_step_idx}/${activeSession.total_steps}`
-                    )
-                  : tx(
-                      `Điểm dừng kiểm chứng · Chặng ${activeSession.current_step_idx}/${activeSession.total_steps}`,
-                      `Checkpoint · Stage ${activeSession.current_step_idx}/${activeSession.total_steps}`
-                    )}
-              </span>
-            </span>
-            <span className="px-2 py-0.5 rounded-md bg-white border border-[#BFDBFE] text-[11px] font-mono text-[#1E3A8A] truncate max-w-[160px]">
-              {resolveConceptDisplayLabel(activeSession.paused_concept || activeSession.section, graphData, lang)}
-            </span>
-          </div>
-
-          <div className="text-xs text-[#0B0D12] bg-white border border-[#E2E7F0] rounded-xl p-3">
-            <FormattedContent content={activeSession.pending_question} />
-          </div>
-
-          {activeSession.target_figure_id && (
-            <div
-              className={`flex items-center gap-2 px-2.5 py-1.5 rounded-lg text-[11px] border ${
-                selectedSocraticBox
-                  ? "bg-[#F0FDF4] border-[#BBF7D0] text-[#15803D]"
-                  : "bg-white border-[#BFDBFE] text-[#1E3A8A]"
-              }`}
-            >
-              {selectedSocraticBox ? (
-                <CheckCircle2 className="w-3.5 h-3.5 shrink-0" strokeWidth={1.75} />
-              ) : (
-                <Target className="w-3.5 h-3.5 shrink-0" strokeWidth={1.75} />
-              )}
-              <span>
-                {selectedSocraticBox
-                  ? tx("Đã chấm chọn vùng trên hình", "Region selected on figure")
-                  : tx("Bấm chọn vị trí tương ứng trên hình ở Bảng bên phải", "Click the matching region on the figure on the Board")}
-              </span>
-            </div>
-          )}
-
-          <form
-            onSubmit={(e) => {
-              e.preventDefault();
-              if ((!socraticReply.trim() && !selectedSocraticBox) || isThinking) return;
-              onResumeLesson("answer", socraticReply.trim());
-              setSocraticReply("");
-            }}
-            className="space-y-2"
-          >
-            <input
-              id="socratic-reply-input"
-              name="socratic_reply"
-              aria-label={tx("Trả lời câu hỏi kiểm chứng", "Answer checkpoint question")}
-              type="text"
-              value={socraticReply}
-              onChange={(e) => setSocraticReply(e.target.value)}
-              placeholder={
-                activeSession.target_figure_id
-                  ? tx("Chọn vùng trên hình và gõ giải thích ngắn...", "Select the region on the figure and add a brief explanation...")
-                  : tx("Nhập câu trả lời để đi tiếp...", "Type your answer to continue...")
-              }
-              className="w-full bg-white border border-[#CBD5E1] rounded-xl px-3 py-2 text-xs text-[#0B0D12] placeholder-[#525E70] focus:outline-none focus:border-[#2563EB]"
-            />
-            <div className="flex flex-wrap items-center gap-1.5">
-              <button
-                type="submit"
-                disabled={(!socraticReply.trim() && !selectedSocraticBox) || isThinking}
-                className="flex-1 inline-flex items-center justify-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-[#1D4ED8] hover:bg-[#1E40AF] text-[11px] font-semibold text-white whitespace-nowrap disabled:opacity-40 transition-colors"
-              >
-                <Send className="w-3 h-3" strokeWidth={1.75} />
-                <span>{tx("Trả lời & Học tiếp", "Answer & Continue")}</span>
-              </button>
-              <button
-                type="button"
-                disabled={isThinking}
-                onClick={() => {
-                  setSocraticReply("");
-                  onResumeLesson("continue", "");
-                }}
-                className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-white hover:bg-[#F5F7FA] border border-[#CBD5E1] text-[11px] font-medium text-[#0B0D12] whitespace-nowrap disabled:opacity-40"
-              >
-                <Play className="w-3 h-3 text-[#1D4ED8]" strokeWidth={1.75} />
-                <span>{tx("Giảng tiếp", "Continue")}</span>
-              </button>
-              <button
-                type="button"
-                disabled={isThinking}
-                onClick={() => {
-                  setSocraticReply("");
-                  onRestartLesson();
-                }}
-                className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-white hover:bg-[#F5F7FA] border border-[#E2E7F0] text-[11px] text-[#4B5565] hover:text-[#0B0D12] whitespace-nowrap disabled:opacity-40"
-              >
-                <RotateCcw className="w-3 h-3" strokeWidth={1.75} />
-                <span>{tx("Học lại", "Restart")}</span>
-              </button>
-            </div>
-          </form>
-        </div>
-        )
-      )}
-
       {/* Chat Stream */}
-      <div ref={chatStreamRef} className="flex-1 min-h-0 p-4 overflow-y-auto space-y-3.5 bg-[#FAFBFD]">
-        {streamBlocks.length === 0 ? (
+      <div
+        ref={chatStreamRef}
+        onMouseUp={handleChatSelectionMouseUp}
+        onScroll={() => setSelectionMenu(null)}
+        className="flex-1 min-h-0 px-4 py-4 overflow-y-auto bg-[var(--bg-canvas)]"
+      >
+        <div className="max-w-[640px] mx-auto w-full space-y-4 h-full">
+        {streamBlocks.length === 0 && !isInActiveSectionPop ? (
           <div className="h-full flex flex-col items-center justify-center text-center p-6">
             <div className="inline-flex items-center justify-center gap-2 mb-1.5">
-              <Compass className="w-5 h-5 text-[#1D4ED8] shrink-0" strokeWidth={1.75} />
-              <h4 className="text-base font-bold text-[#0B0D12] tracking-[-0.015em]">
+              <Compass className="w-5 h-5 text-[var(--accent-ink)] shrink-0" strokeWidth={1.75} />
+              <h4 className="font-monograph text-lg font-medium text-[var(--ink-primary)] tracking-[-0.015em]">
                 {isGlobalHub
                   ? tx("Sảnh chính · Cố vấn đa môn", "Course Hub · Study Advisor")
                   : courseViewMode === "course"
@@ -1434,7 +1314,7 @@ export const TutorCompanion: React.FC<TutorCompanionProps> = ({
                     : tx("Sẵn sàng cùng em", "Ready with you")}
               </h4>
             </div>
-            <p className="text-xs text-[#4B5565] max-w-xs leading-relaxed">
+            <p className="text-xs text-[var(--ink-secondary)] max-w-xs leading-relaxed">
               {isGlobalHub
                 ? tx(
                     "Hỏi về lộ trình giữa các môn học, so sánh khái niệm xuyên thư viện, hoặc gõ 'Mở môn ...' để vào ngay bài học.",
@@ -1448,7 +1328,7 @@ export const TutorCompanion: React.FC<TutorCompanionProps> = ({
               <button
                 type="button"
                 onClick={() => onOpenCourseUpload("add_to_course", selectedCourse.course_id)}
-                className="mt-3 px-3.5 py-1.5 rounded-lg bg-[#0B0D12] hover:bg-[#1D4ED8] text-white text-xs font-semibold transition-colors"
+                className="mt-3 px-3.5 py-1.5 rounded-full bg-[var(--ink-primary)] text-[var(--surface-primary)] text-xs font-semibold transition-opacity hover:opacity-90"
               >
                 {tx("+ Nạp tài liệu vào môn", "+ Add files to course")}
               </button>
@@ -1460,18 +1340,18 @@ export const TutorCompanion: React.FC<TutorCompanionProps> = ({
               return (
                 <div
                   key={block.key}
-                  className="rounded-xl bg-white border border-[#E2E7F0] px-3.5 py-3 space-y-1.5"
+                  className="rounded-xl bg-[var(--surface-elevated)] border border-[var(--border-hairline)] px-3.5 py-3 space-y-1.5"
                 >
                   <div className="flex items-center justify-between gap-2">
-                    <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-[#0B0D12] min-w-0">
-                      <CheckCircle2 className="w-4 h-4 text-[#15803D] shrink-0" strokeWidth={1.75} />
+                    <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-[var(--ink-primary)] min-w-0">
+                      <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" strokeWidth={1.75} />
                       <span className="truncate">{tx("Đã chốt mục:", "Completed:")} {block.section}</span>
                     </span>
                     {onSelectSectionFromStack && (
                       <button
                         type="button"
                         onClick={() => onSelectSectionFromStack(block.section)}
-                        className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-[#EFF6FF] hover:bg-[#1D4ED8] text-xs font-semibold text-[#1D4ED8] hover:text-white whitespace-nowrap transition-colors shrink-0"
+                        className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full bg-[var(--accent-soft)] hover:bg-[var(--accent-ink)] text-xs font-semibold text-[var(--accent-ink)] hover:text-white whitespace-nowrap transition-colors shrink-0"
                       >
                         <span>
                           {block.turnCount > 0 ? tx(`Xem lại Pop (${block.turnCount})`, `Review Pop (${block.turnCount})`) : tx("Mở Pop", "Open Pop")}
@@ -1481,7 +1361,7 @@ export const TutorCompanion: React.FC<TutorCompanionProps> = ({
                     )}
                   </div>
                   {block.handover.summary_text && (
-                    <div className="text-xs text-[#4B5565] leading-relaxed">
+                    <div className="text-xs text-[var(--ink-secondary)] leading-relaxed">
                       <FormattedContent content={formatHandoverSummary(block.handover.summary_text)} />
                     </div>
                   )}
@@ -1493,14 +1373,14 @@ export const TutorCompanion: React.FC<TutorCompanionProps> = ({
               return (
                 <div
                   key={block.key}
-                  className="rounded-xl bg-white border border-[#CBD5E1] px-3.5 py-3 flex items-center justify-between gap-3"
+                  className="rounded-xl bg-[var(--surface-elevated)] border border-[var(--border-hairline)] px-3.5 py-3 flex items-center justify-between gap-3"
                 >
                   <div className="min-w-0 space-y-0.5">
-                    <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-[#0B0D12] truncate">
-                      <PauseCircle className="w-4 h-4 text-[#1D4ED8] shrink-0" strokeWidth={1.75} />
+                    <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-[var(--ink-primary)] truncate">
+                      <PauseCircle className="w-4 h-4 text-[var(--accent-ink)] shrink-0" strokeWidth={1.75} />
                       <span className="truncate">{tx("Pop đang học dở:", "Paused Pop:")} {block.parked.section}</span>
                     </span>
-                    <p className="text-xs text-[#4B5565]">
+                    <p className="text-xs text-[var(--ink-secondary)]">
                       {tx(
                         `Đang dừng ở Chặng ${block.parked.current_step_idx}/${block.parked.total_steps}`,
                         `Paused at Stage ${block.parked.current_step_idx}/${block.parked.total_steps}`
@@ -1512,7 +1392,7 @@ export const TutorCompanion: React.FC<TutorCompanionProps> = ({
                     <button
                       type="button"
                       onClick={() => onSelectSectionFromStack(block.parked.section)}
-                      className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg bg-[#0B0D12] hover:bg-[#1E293B] text-xs font-semibold text-white whitespace-nowrap transition-colors shrink-0"
+                      className="inline-flex items-center gap-1 px-3 py-1.5 rounded-full bg-[var(--ink-primary)] text-[var(--surface-primary)] text-xs font-semibold whitespace-nowrap transition-opacity hover:opacity-90 shrink-0"
                     >
                       <span>{tx("Tiếp tục Pop", "Resume Pop")}</span>
                       <ArrowRight className="w-3.5 h-3.5 shrink-0" strokeWidth={1.75} />
@@ -1539,24 +1419,25 @@ export const TutorCompanion: React.FC<TutorCompanionProps> = ({
               className={`group flex items-start gap-2.5 ${msg.role === "user" ? "flex-row-reverse" : "flex-row"}`}
             >
               <div
-                className={`w-7 h-7 rounded-xl flex items-center justify-center shrink-0 ${
+                className={`w-6 h-6 rounded-full flex items-center justify-center shrink-0 mt-0.5 ${
                   msg.role === "user"
-                    ? "bg-[#1D4ED8] text-white"
-                    : "bg-[#0B0D12] text-white"
+                    ? "bg-[var(--accent-ink)] text-white"
+                    : "bg-[var(--surface-elevated)] border border-[var(--border-hairline)] text-[var(--ink-primary)]"
                 }`}
               >
                 {msg.role === "user" ? (
-                  <User className="w-3.5 h-3.5" strokeWidth={1.75} />
+                  <User className="w-3 h-3" strokeWidth={1.75} />
                 ) : (
-                  <Bot className="w-3.5 h-3.5" strokeWidth={1.75} />
+                  <Bot className="w-3 h-3" strokeWidth={1.75} />
                 )}
               </div>
 
               <div
-                className={`max-w-[88%] p-3.5 text-xs leading-relaxed ${
+                data-tutor-msg-id={msg.role !== "user" ? msg.id : undefined}
+                className={`max-w-[89%] px-3.5 py-2.5 text-xs leading-relaxed ${
                   msg.role === "user"
-                    ? "rounded-2xl rounded-tr-sm bg-[#0B0D12] text-white"
-                    : "rounded-xl rounded-tl-sm bg-[#F5F7FA] text-[#0B0D12]"
+                    ? "rounded-2xl rounded-tr-sm bg-[var(--ink-primary)] text-[var(--surface-primary)]"
+                    : "rounded-2xl rounded-tl-sm bg-[var(--surface-elevated)] border border-[var(--border-hairline)] text-[var(--ink-primary)] select-text"
                 }`}
               >
                 {msg.role !== "user" && Boolean(msg.metadata?.delegated_from_section) && (
@@ -1570,7 +1451,10 @@ export const TutorCompanion: React.FC<TutorCompanionProps> = ({
                   </div>
                 )}
 
-                {msg.metadata?.is_streaming && !msg.metadata?.is_summary_card && !msg.metadata?.is_return_digest && (
+                {msg.metadata?.is_streaming &&
+                  !msg.metadata?.is_summary_card &&
+                  !msg.metadata?.is_return_digest &&
+                  (!stepperState?.gateKind || stepperState.gateKind === "none") && (
                   <div className="mb-1 flex items-center gap-1.5 text-xs text-[#1D4ED8] font-medium">
                     <span className="inline-block w-1.5 h-1.5 rounded-full bg-[#1D4ED8] animate-ping" />
                     <span>{tx("Đang trả lời...", "Responding...")}</span>
@@ -1697,10 +1581,10 @@ export const TutorCompanion: React.FC<TutorCompanionProps> = ({
                     )}
                   </div>
                 ) : msg.role === "user" ? (
-                  <p className="whitespace-pre-wrap text-white/95 leading-relaxed">
+                  <p className="whitespace-pre-wrap leading-relaxed">
                     {msg.content.split(/(\$[^$\n]+\$)/g).map((part, pIdx) =>
                       part.startsWith("$") && part.endsWith("$") && part.length > 2 ? (
-                        <span key={pIdx} className="inline-block align-middle mx-0.5 text-white">
+                        <span key={pIdx} className="inline-block align-middle mx-0.5">
                           <KatexMath tex={part.slice(1, -1)} />
                         </span>
                       ) : (
@@ -1751,6 +1635,7 @@ export const TutorCompanion: React.FC<TutorCompanionProps> = ({
                         <FormattedContent
                           content={sanitized.cleanText}
                           stepLabels={stepLabels}
+                          highlights={highlightsByMsg[msg.id]}
                           onFocusBoardItem={
                             onFocusBoardItem ? (id) => onFocusBoardItem(id, sheetByItem[id]) : undefined
                           }
@@ -1945,18 +1830,141 @@ export const TutorCompanion: React.FC<TutorCompanionProps> = ({
           })
         )}
 
+        {/* Reader-Paced Gate 1: Open Board Walkthrough CTA */}
+        {stepperState?.gateKind === "open_board" && onAdvanceGate && (
+          <div className="rounded-2xl bg-[var(--accent-soft)]/70 border border-[var(--accent-ring)]/45 p-3.5 shadow-[var(--active-card-shadow)] flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+            <div className="min-w-0 space-y-0.5">
+              <div className="flex items-center gap-1.5 text-xs font-semibold text-[var(--accent-ink)]">
+                <Presentation className="w-4 h-4 shrink-0" strokeWidth={1.75} />
+                <span className="truncate">
+                  {stepperState.gateBoardTitle || tx("Sẵn sàng viết công thức lên Bảng", "Ready for Board Walkthrough")}
+                </span>
+              </div>
+              <p className="text-[11px] text-[var(--ink-secondary)] leading-relaxed">
+                {tx(
+                  "Đọc xong phần lý thuyết trên, bấm để mở rộng Bảng và học từng bước.",
+                  "Finished reading above? Click to expand the Board and step through."
+                )}
+              </p>
+            </div>
+            <button
+              id="gate-open-board-btn"
+              type="button"
+              onClick={onAdvanceGate}
+              className="inline-flex items-center justify-center gap-1.5 px-3.5 py-2 rounded-xl bg-[var(--accent-ink)] hover:opacity-92 text-xs font-semibold text-white whitespace-nowrap shrink-0 shadow-sm transition-all duration-150 active:scale-[0.985]"
+            >
+              <span>{tx("Mở bảng minh hoạ", "Open Board Walkthrough")}</span>
+              {stepperState.gateTotalClusterSteps > 0 && (
+                <span className="px-1.5 py-0.2 rounded-md bg-white/20 text-[10px] font-mono tabular-nums">
+                  {tx(`Bước 1/${stepperState.gateTotalClusterSteps}`, `Step 1/${stepperState.gateTotalClusterSteps}`)}
+                </span>
+              )}
+              <ArrowRight className="w-3.5 h-3.5 shrink-0" strokeWidth={2} />
+            </button>
+          </div>
+        )}
+
+        {/* Inline Monograph Socratic Checkpoint Card inside Chat Stream */}
+        {isInActiveSectionPop && activeSession && (
+          activeSession.pending_blank && !activeSession.target_figure_id ? (
+            <div className="rounded-xl bg-[var(--surface-elevated)] border border-[var(--accent-ring)]/40 px-3.5 py-2.5 flex items-center justify-between gap-2 text-xs shadow-[var(--active-card-shadow)]">
+              <div className="flex items-center gap-1.5 min-w-0">
+                <PenTool className="w-3.5 h-3.5 text-[var(--accent-ink)] shrink-0" strokeWidth={1.75} />
+                <span className="font-medium text-[var(--ink-primary)] truncate">
+                  {tx(
+                    `Câu kiểm chứng đang mở trên Bảng (Chặng ${activeSession.current_step_idx}/${activeSession.total_steps})`,
+                    `Check-in question open on Board (Stage ${activeSession.current_step_idx}/${activeSession.total_steps})`
+                  )}
+                </span>
+              </div>
+              <div className="flex items-center gap-1.5 shrink-0">
+                {onFocusBoardItem && (
+                  <button
+                    type="button"
+                    onClick={() => onFocusBoardItem(activeSession.pending_blank!.id)}
+                    className="px-2.5 py-1 rounded-full bg-[var(--accent-ink)] text-white text-[11px] font-semibold transition-opacity hover:opacity-90"
+                  >
+                    {tx("Tới câu hỏi", "Go to question")}
+                  </button>
+                )}
+                <button
+                  type="button"
+                  disabled={isThinking}
+                  onClick={() => onResumeLesson("continue", "")}
+                  className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full hover:bg-[var(--surface-subtle)] text-[11px] font-medium text-[var(--ink-secondary)] hover:text-[var(--ink-primary)] disabled:opacity-40"
+                >
+                  <Play className="w-3 h-3 text-[var(--accent-ink)]" strokeWidth={1.75} />
+                  <span>{tx("Giảng tiếp", "Continue")}</span>
+                </button>
+              </div>
+            </div>
+          ) : (
+            <div className="rounded-2xl bg-[var(--surface-elevated)] border border-[var(--accent-ring)]/40 shadow-[var(--active-card-shadow)] p-4 space-y-2.5">
+              <div className="flex items-center justify-between gap-2">
+                <span className="inline-flex items-center gap-1.5 text-[11px] font-mono tabular-nums font-semibold text-[var(--accent-ink)]">
+                  {activeSession.status === "INTERRUPTED" ? (
+                    <Hand className="w-3.5 h-3.5" strokeWidth={1.75} />
+                  ) : (
+                    <PauseCircle className="w-3.5 h-3.5" strokeWidth={1.75} />
+                  )}
+                  <span>
+                    {activeSession.status === "INTERRUPTED"
+                      ? tx(
+                          `Đang tạm dừng · Chặng ${activeSession.current_step_idx}/${activeSession.total_steps}`,
+                          `Paused · Stage ${activeSession.current_step_idx}/${activeSession.total_steps}`
+                        )
+                      : tx(
+                          `Điểm dừng kiểm chứng · Chặng ${activeSession.current_step_idx}/${activeSession.total_steps}`,
+                          `Checkpoint · Stage ${activeSession.current_step_idx}/${activeSession.total_steps}`
+                        )}
+                  </span>
+                </span>
+                <span className="px-2 py-0.5 rounded-full bg-[var(--surface-subtle)] border border-[var(--border-hairline)] text-[11px] font-mono text-[var(--ink-secondary)] truncate max-w-[160px]">
+                  {resolveConceptDisplayLabel(activeSession.paused_concept || activeSession.section, graphData, lang)}
+                </span>
+              </div>
+
+              <div className="text-xs text-[var(--ink-primary)] leading-relaxed">
+                <FormattedContent content={activeSession.pending_question} />
+              </div>
+
+              {activeSession.target_figure_id && (
+                <div
+                  className={`flex items-center gap-2 px-2.5 py-1.5 rounded-xl text-[11px] border ${
+                    selectedSocraticBox
+                      ? "bg-emerald-500/10 border-emerald-500/35 text-emerald-700"
+                      : "bg-[var(--accent-soft)] border-[var(--border-hairline)] text-[var(--accent-ink)]"
+                  }`}
+                >
+                  {selectedSocraticBox ? (
+                    <CheckCircle2 className="w-3.5 h-3.5 shrink-0" strokeWidth={1.75} />
+                  ) : (
+                    <Target className="w-3.5 h-3.5 shrink-0" strokeWidth={1.75} />
+                  )}
+                  <span>
+                    {selectedSocraticBox
+                      ? tx("Đã chấm chọn vùng trên hình — hãy gõ giải thích ở khung bên dưới", "Region selected — type your explanation in the composer below")
+                      : tx("Bấm chọn vị trí tương ứng trên hình ở Bảng bên phải", "Click the matching region on the figure on the Board")}
+                  </span>
+                </div>
+              )}
+            </div>
+          )
+        )}
+
         {isThinking && (
-          <div className="flex items-center gap-2 p-3 rounded-xl bg-white border border-[#E2E7F0] text-xs text-[#4B5565] w-fit">
-            <Sparkles className="w-4 h-4 text-[#1D4ED8] animate-spin" strokeWidth={1.75} />
+          <div className="flex items-center gap-2 p-3 rounded-xl bg-[var(--surface-elevated)] border border-[var(--border-hairline)] text-xs text-[var(--ink-secondary)] w-fit">
+            <Sparkles className="w-4 h-4 text-[var(--accent-ink)] animate-spin" strokeWidth={1.75} />
             <span>{thinkingStatusText || tx("Thầy đang đối chiếu GraphRAG và soạn câu trả lời...", "Consulting GraphRAG and composing reply...")}</span>
           </div>
         )}
+        </div>
       </div>
 
-      {/* Chat Input Dock */}
-      <div className="p-3 border-t border-[#E2E7F0] bg-white space-y-2">
+      {/* Single Magnetic Omni-Composer + Borderless Ghost Suggestion Links */}
+      <div className="px-3.5 py-3 border-t border-[var(--border-hairline)] bg-[var(--surface-primary)] space-y-2 shrink-0">
         {voiceNotice && (
-          <div className="flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-lg bg-[#FFF1F2] border border-[#FECDD3] text-[11px] text-[#BE123C]">
+          <div className="flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-lg bg-rose-500/10 border border-rose-500/30 text-[11px] text-rose-600">
             <span>{voiceNotice}</span>
             <button type="button" aria-label={tx("Đóng thông báo", "Dismiss notice")} onClick={() => setVoiceNotice(null)}>
               <X className="w-3.5 h-3.5" strokeWidth={1.75} />
@@ -1964,48 +1972,52 @@ export const TutorCompanion: React.FC<TutorCompanionProps> = ({
           </div>
         )}
 
-        {/* Single-Row Context-Matched Suggestion Chips */}
+        {/* Quiet Borderless Ghost Suggestion Links */}
         {contextualChips.chips.length > 0 && !inputQuery.trim() && !isThinking && !isLessonStreaming && (
           dismissedChipState !== contextualChips.stateKey ? (
-            <div className="flex items-center gap-1.5 px-0.5 overflow-x-auto whitespace-nowrap [scrollbar-width:none] [&::-webkit-scrollbar]:hidden">
-              <span
-                className="inline-flex items-center gap-1 text-xs font-medium text-[#4B5565] shrink-0"
-                title={tx(`Gợi ý tự động (${contextualChips.stateLabel})`, `Smart suggestions (${contextualChips.stateLabel})`)}
-              >
-                <Lightbulb className="w-3.5 h-3.5 text-[#1D4ED8]" strokeWidth={1.75} />
-              </span>
-              {contextualChips.chips.map((chip) => (
-                <button
-                  key={chip.id}
-                  type="button"
-                  onClick={() => handleChipClick(chip)}
-                  className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border text-xs font-medium whitespace-nowrap shrink-0 transition-colors ${
-                    chip.kind === "action"
-                      ? "bg-[#EFF6FF] hover:bg-[#1D4ED8] border-[#BFDBFE] text-[#1D4ED8] hover:text-white"
-                      : "bg-[#F8FAFC] hover:bg-[#F1F5F9] border-[#E2E7F0] text-[#0B0D12]"
-                  }`}
-                >
-                  {chip.kind === "action" && <Play className="w-3 h-3 shrink-0" strokeWidth={1.75} />}
-                  <span>{chip.label}</span>
-                  {chip.kind === "chat" && <ArrowRight className="w-3 h-3 text-[#4B5565] shrink-0" strokeWidth={1.75} />}
-                </button>
+            <div className="flex items-center gap-1 px-1 overflow-x-auto whitespace-nowrap [scrollbar-width:none] [&::-webkit-scrollbar]:hidden">
+              <Lightbulb
+                className="w-3 h-3 text-[var(--accent-ink)] shrink-0 mr-0.5"
+                strokeWidth={1.75}
+                aria-hidden="true"
+              />
+              {contextualChips.chips.map((chip, idx) => (
+                <React.Fragment key={chip.id}>
+                  {idx > 0 && (
+                    <span aria-hidden="true" className="text-[var(--ink-muted)] text-[10px] select-none px-0.5">
+                      ·
+                    </span>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => handleChipClick(chip)}
+                    className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md text-[11px] font-medium whitespace-nowrap shrink-0 transition-colors ${
+                      chip.kind === "action"
+                        ? "text-[var(--accent-ink)] hover:underline"
+                        : "text-[var(--ink-secondary)] hover:text-[var(--accent-ink)]"
+                    }`}
+                  >
+                    {chip.kind === "action" && <Play className="w-2.5 h-2.5 shrink-0" strokeWidth={2} />}
+                    <span>{chip.label}</span>
+                  </button>
+                </React.Fragment>
               ))}
               <button
                 type="button"
                 aria-label={tx("Ẩn gợi ý bước học", "Hide suggestions")}
                 title={tx("Ẩn dải gợi ý", "Hide suggestion strip")}
                 onClick={() => setDismissedChipState(contextualChips.stateKey)}
-                className="ml-auto p-1 rounded text-[#4B5565] hover:text-[#0B0D12] shrink-0"
+                className="ml-auto p-1 rounded text-[var(--ink-muted)] hover:text-[var(--ink-primary)] shrink-0"
               >
-                <X className="w-3.5 h-3.5" strokeWidth={1.75} />
+                <X className="w-3 h-3" strokeWidth={1.75} />
               </button>
             </div>
           ) : (
-            <div className="flex items-center justify-end px-0.5">
+            <div className="flex items-center justify-end px-1">
               <button
                 type="button"
                 onClick={() => setDismissedChipState("")}
-                className="inline-flex items-center gap-1 text-xs font-medium text-[#1D4ED8] hover:underline"
+                className="inline-flex items-center gap-1 text-[11px] font-medium text-[var(--accent-ink)] hover:underline"
               >
                 <Lightbulb className="w-3 h-3" strokeWidth={1.75} />
                 <span>{tx("Hiện gợi ý", "Show suggestions")} ({contextualChips.stateLabel})</span>
@@ -2014,46 +2026,209 @@ export const TutorCompanion: React.FC<TutorCompanionProps> = ({
           )
         )}
 
-        <form onSubmit={handleSubmit} className="flex items-center gap-2">
-          <button
-            type="button"
-            onClick={toggleVoice}
-            title={isVoiceActive ? tx("Dừng ghi âm", "Stop recording") : tx("Nói chuyện bằng giọng nói", "Speak with voice input")}
-            className={`p-2.5 rounded-xl border transition-all ${
-              isVoiceActive
-                ? "bg-[#FFF1F2] text-[#BE123C] border-[#FECDD3] ring-2 ring-[#BE123C]/20"
-                : "bg-[#F8FAFC] text-[#4B5565] border-[#CBD5E1] hover:text-[#0B0D12] hover:bg-[#F1F5F9]"
-            }`}
-          >
-            {isVoiceActive ? (
-              <Mic className="w-4 h-4 animate-pulse" strokeWidth={1.75} />
-            ) : (
-              <MicOff className="w-4 h-4" strokeWidth={1.75} />
-            )}
-          </button>
+        <form
+          onSubmit={handleSubmit}
+          className={`rounded-2xl bg-[var(--surface-elevated)] border p-1.5 transition-all ${
+            isCheckpointReplyMode || Boolean(anchoredBoardItem)
+              ? "border-[var(--accent-ring)] shadow-[var(--active-card-shadow)]"
+              : "border-[var(--border-strong)] focus-within:border-[var(--accent-ring)]"
+          }`}
+        >
+          {/* Magnetic Top Context Eyebrow (Checkpoint Reply OR Anchored Board Step) */}
+          {isCheckpointReplyMode && activeSession ? (
+            <div className="flex flex-wrap items-center justify-between gap-1.5 px-2 pb-1.5 mb-1 border-b border-[var(--border-hairline)] text-[11px]">
+              <div className="flex items-center gap-1.5 min-w-0">
+                <span className="inline-flex items-center gap-1 font-mono font-semibold text-[var(--accent-ink)] tabular-nums">
+                  <span className="w-1.5 h-1.5 rounded-full bg-[var(--accent-ink)]" />
+                  <span>Checkpoint {activeSession.current_step_idx}/{activeSession.total_steps}</span>
+                </span>
+                {activeSession.target_figure_id && selectedSocraticBox && (
+                  <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-full bg-emerald-500/15 text-emerald-700 font-medium">
+                    <CheckCircle2 className="w-2.5 h-2.5" strokeWidth={2} />
+                    <span>{tx("Đã chọn vùng", "Region selected")}</span>
+                  </span>
+                )}
+              </div>
+              <div className="flex items-center gap-1 shrink-0">
+                <button
+                  type="button"
+                  disabled={isThinking}
+                  onClick={() =>
+                    onResumeLesson(
+                      "answer",
+                      tx(
+                        "Thầy cho em một gợi ý nhỏ (hint) để em tự suy nghĩ tiếp nhé, chưa cần giải luôn ạ.",
+                        "Give me a small hint so I can keep reasoning without spoiling the final answer."
+                      )
+                    )
+                  }
+                  className="px-2 py-0.5 rounded-md hover:bg-[var(--surface-subtle)] text-[var(--ink-secondary)] hover:text-[var(--accent-ink)] font-medium transition-colors disabled:opacity-40"
+                >
+                  {tx("Gợi ý", "Hint")}
+                </button>
+                <button
+                  type="button"
+                  disabled={isThinking}
+                  onClick={() => {
+                    setInputQuery("");
+                    onResumeLesson("continue", "");
+                  }}
+                  className="inline-flex items-center gap-0.5 px-2 py-0.5 rounded-md hover:bg-[var(--surface-subtle)] text-[var(--accent-ink)] font-semibold transition-colors disabled:opacity-40"
+                >
+                  <span>{tx("Giảng tiếp", "Continue")}</span>
+                  <ArrowRight className="w-2.5 h-2.5" strokeWidth={2} />
+                </button>
+                <button
+                  type="button"
+                  disabled={isThinking}
+                  onClick={() => {
+                    setInputQuery("");
+                    onRestartLesson();
+                  }}
+                  className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md hover:bg-[var(--surface-subtle)] text-[var(--ink-muted)] hover:text-[var(--ink-primary)] transition-colors disabled:opacity-40"
+                  title={tx("Học lại mục này", "Restart section")}
+                >
+                  <RotateCcw className="w-2.5 h-2.5" strokeWidth={1.75} />
+                  <span>{tx("Học lại", "Restart")}</span>
+                </button>
+              </div>
+            </div>
+          ) : anchoredBoardItem ? (
+            <div className="flex items-center justify-between gap-2 px-2 pb-1.5 mb-1 border-b border-[var(--border-hairline)] text-[11px]">
+              <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-[var(--accent-soft)] text-[var(--accent-ink)] font-mono font-semibold tabular-nums">
+                <Target className="w-3 h-3 shrink-0" strokeWidth={1.75} />
+                <span>
+                  {anchoredBoardItem.step_no
+                    ? `↗ ${tx("Bước", "Step")} #${anchoredBoardItem.step_no}`
+                    : `↗ #${anchoredBoardItem.id}`}
+                </span>
+                {onClearBoardAnchor && (
+                  <button
+                    type="button"
+                    aria-label={tx("Bỏ neo bước này", "Clear step anchor")}
+                    onClick={onClearBoardAnchor}
+                    className="ml-0.5 p-0.5 rounded-full hover:bg-[var(--accent-ink)] hover:text-white transition-colors"
+                  >
+                    <X className="w-2.5 h-2.5" strokeWidth={2} />
+                  </button>
+                )}
+              </span>
+              <span className="text-[var(--ink-muted)] truncate">
+                {tx("Tự dừng bảng để giải đáp tại bước này", "Pauses flow to answer at this step")}
+              </span>
+            </div>
+          ) : null}
 
-          <div className="relative flex-1">
+          <div className="flex items-center gap-1.5">
+            <button
+              type="button"
+              onClick={toggleVoice}
+              title={isVoiceActive ? tx("Dừng ghi âm", "Stop recording") : tx("Nói chuyện bằng giọng nói", "Speak with voice input")}
+              className={`p-2 rounded-xl transition-all shrink-0 ${
+                isVoiceActive
+                  ? "bg-rose-500/15 text-rose-600 ring-2 ring-rose-500/20"
+                  : "text-[var(--ink-secondary)] hover:text-[var(--ink-primary)] hover:bg-[var(--surface-subtle)]"
+              }`}
+            >
+              {isVoiceActive ? (
+                <Mic className="w-4 h-4 animate-pulse" strokeWidth={1.75} />
+              ) : (
+                <MicOff className="w-4 h-4" strokeWidth={1.75} />
+              )}
+            </button>
+
             <input
+              ref={tutorInputRef}
               id="tutor-chat-input"
               name="tutor_query"
               aria-label={tx("Nhập câu hỏi cho Gia sư", "Ask the Tutor")}
               type="text"
               value={inputQuery}
-              onChange={(e) => setInputQuery(e.target.value)}
-              placeholder={tx("Hỏi Gia sư hoặc xác nhận kiến thức...", "Ask the Tutor or confirm a concept...")}
-              className="w-full bg-[#F8FAFC] border border-[#CBD5E1] rounded-xl px-3.5 py-2.5 text-xs text-[#0B0D12] placeholder-[#525E70] focus:outline-none focus:bg-white focus:border-[#2563EB] transition-colors pr-10"
+              onFocus={() => onInputFocusChange?.(true, Boolean(inputQuery.trim()))}
+              onBlur={() => onInputFocusChange?.(false, Boolean(inputQuery.trim()))}
+              onChange={(e) => {
+                setInputQuery(e.target.value);
+                onInputFocusChange?.(true, Boolean(e.target.value.trim()));
+              }}
+              placeholder={
+                isCheckpointReplyMode
+                  ? activeSession?.target_figure_id
+                    ? tx("Chọn vùng trên hình và nhập giải thích tại đây...", "Select region on figure and type explanation here...")
+                    : tx("Trả lời câu kiểm chứng hoặc gõ câu hỏi...", "Answer the checkpoint or ask a follow-up...")
+                  : anchoredBoardItem
+                    ? tx(
+                        anchoredBoardItem.step_no
+                          ? `Hỏi riêng về Bước #${anchoredBoardItem.step_no}...`
+                          : "Hỏi riêng về phần đang ghim...",
+                        anchoredBoardItem.step_no
+                          ? `Ask about Step #${anchoredBoardItem.step_no}...`
+                          : "Ask about pinned board item..."
+                      )
+                    : tx("Hỏi Gia sư hoặc xác nhận kiến thức...", "Ask the Tutor or confirm a concept...")
+              }
+              className="flex-1 min-w-0 bg-transparent px-2 py-1.5 text-xs text-[var(--ink-primary)] placeholder-[var(--ink-muted)] focus:outline-none"
             />
+
             <button
               type="submit"
-              disabled={!inputQuery.trim() || isThinking}
+              disabled={!canSubmitComposer}
               aria-label={tx("Gửi tin nhắn", "Send message")}
-              className="absolute right-1.5 top-1/2 -translate-y-1/2 p-1.5 rounded-lg bg-[#1D4ED8] hover:bg-[#1E40AF] text-white disabled:opacity-30 disabled:cursor-not-allowed transition-colors"
+              className="p-2 rounded-xl bg-[var(--accent-ink)] text-white disabled:opacity-30 disabled:cursor-not-allowed transition-opacity hover:opacity-90 shrink-0"
             >
               <Send className="w-3.5 h-3.5" strokeWidth={1.75} />
             </button>
           </div>
         </form>
       </div>
+
+      {selectionMenu && (
+        <div
+          id="tutor-selection-popover"
+          style={{ left: selectionMenu.x, top: selectionMenu.y }}
+          onMouseDown={(e) => e.preventDefault()}
+          className="fixed z-50 -translate-x-1/2 inline-flex items-center gap-1 p-1 rounded-full backdrop-blur-md bg-[var(--ink-primary)] text-[var(--surface-primary)] shadow-popover border border-[var(--border-strong)]"
+        >
+          <button
+            id="selection-highlight-btn"
+            type="button"
+            onClick={() => {
+              const { msgId, text } = selectionMenu;
+              setHighlightsByMsg((prev) => {
+                const cur = prev[msgId] || [];
+                const exists = cur.some((p) => p.toLowerCase() === text.toLowerCase());
+                const nextList = exists
+                  ? cur.filter((p) => p.toLowerCase() !== text.toLowerCase())
+                  : [...cur, text];
+                return { ...prev, [msgId]: nextList };
+              });
+              window.getSelection()?.removeAllRanges();
+              setSelectionMenu(null);
+            }}
+            className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-[11px] font-semibold hover:bg-amber-400/25 transition-colors whitespace-nowrap"
+          >
+            <Highlighter className="w-3 h-3 text-amber-300 shrink-0" strokeWidth={2} />
+            <span>Highlight</span>
+          </button>
+          <div aria-hidden="true" className="w-px h-3.5 bg-white/20" />
+          <button
+            id="selection-ask-btn"
+            type="button"
+            onClick={() => {
+              const snippet = selectionMenu.text.slice(0, 140);
+              const prefill = tx(`Về ý "${snippet}": `, `Regarding "${snippet}": `);
+              setInputQuery(prefill);
+              onInputFocusChange?.(true, true);
+              window.getSelection()?.removeAllRanges();
+              setSelectionMenu(null);
+              window.setTimeout(() => tutorInputRef.current?.focus(), 0);
+            }}
+            className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-[11px] font-semibold hover:bg-white/15 transition-colors whitespace-nowrap"
+          >
+            <Sparkles className="w-3 h-3 text-sky-300 shrink-0" strokeWidth={2} />
+            <span>{tx("Hỏi chỗ này", "Ask about this")}</span>
+          </button>
+        </div>
+      )}
     </div>
   );
 };

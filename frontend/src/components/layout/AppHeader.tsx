@@ -1,4 +1,4 @@
-import React, { useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import {
   Activity,
   AlertCircle,
@@ -6,12 +6,26 @@ import {
   Check,
   CheckCircle2,
   ChevronDown,
+  ClipboardCheck,
+  CloudSun,
+  Contrast,
   Cpu,
   Database,
+  Feather,
+  FileText,
+  FlaskConical,
+  KeyRound,
   Layers,
+  Leaf,
+  Loader2,
+  Moon,
+  Network,
+  PenTool,
+  Play,
   Plus,
   RefreshCw,
   RotateCcw,
+  Sparkles,
   Trash2,
   Upload,
   UserPlus,
@@ -20,12 +34,38 @@ import {
 } from "lucide-react";
 import type {
   CourseWorkspaceItem,
+  DepthMode,
+  DocumentProgress,
   DocumentSummary,
   HealthStatus,
+  IngestionStatusData,
+  LLMSettingsState,
+  SectionAgendaItem,
+  SectionDetail,
+  StudioTheme,
   UserProfileItem,
 } from "../../types";
-import { deleteDocument, uploadDocument } from "../../services/api";
+import type { OmniBoardTab } from "../canvas/MainCanvas";
+import { CourseOutlinePopover } from "../canvas/CourseOutlinePopover";
+import { deleteDocument, fetchLLMSettings, uploadDocument } from "../../services/api";
 import { useI18n, type AppLanguage } from "../../i18n";
+import { LLMSettingsModal } from "./LLMSettingsModal";
+
+export interface HeaderOutlineProps {
+  tableOfContents: Record<string, string[]>;
+  sections: SectionDetail[];
+  selectedSection: string;
+  activeSubsectionIdx: number;
+  completedSubKeys: string[];
+  fileName: string;
+  displayTitle?: string;
+  ingestionStatus: IngestionStatusData | null;
+  progress?: DocumentProgress;
+  onSelectSection: (section: string) => void;
+  onSelectSubsection: (section: string, subIdx: number) => void;
+  onStartSubsectionLesson: (section: string, subIdx: number) => void;
+  onPrioritizeSection?: (section: string) => void;
+}
 
 interface AppHeaderProps {
   health: HealthStatus | null;
@@ -45,6 +85,27 @@ interface AppHeaderProps {
   selectedCourseId?: string;
   onSelectCourse?: (courseId: string, preferredDocId?: string) => void;
   onOpenUploadModal?: (mode: "create_course" | "add_to_course", courseId?: string) => void;
+  studioTheme?: StudioTheme;
+  onThemeChange?: (theme: StudioTheme) => void;
+  activeCourse?: CourseWorkspaceItem | null;
+  onSelectUnifiedSyllabus?: () => void;
+  onSelectCourseDoc?: (docId: string) => void;
+  onRemoveCourseDoc?: (docId: string) => Promise<void> | void;
+  outlineProps?: HeaderOutlineProps;
+  activeOmniTab?: OmniBoardTab;
+  onOmniTabChange?: (tab: OmniBoardTab) => void;
+  dueFsrsCount?: number;
+  isTimeTravel?: boolean;
+  onExitTimeTravel?: () => void;
+  isReaderOpen?: boolean;
+  onToggleReader?: () => void;
+  depthMode?: DepthMode;
+  onDepthModeChange?: (mode: DepthMode) => void;
+  onStartLesson?: () => void;
+  teachLabel?: string;
+  onSpawnSimulation?: () => void;
+  isLoadingSimulation?: boolean;
+  sectionAgenda?: SectionAgendaItem[];
 }
 
 export const AppHeader: React.FC<AppHeaderProps> = ({
@@ -65,6 +126,27 @@ export const AppHeader: React.FC<AppHeaderProps> = ({
   selectedCourseId = "",
   onSelectCourse,
   onOpenUploadModal,
+  studioTheme = "swiss",
+  onThemeChange,
+  activeCourse = null,
+  onSelectUnifiedSyllabus,
+  onSelectCourseDoc,
+  onRemoveCourseDoc,
+  outlineProps,
+  activeOmniTab = "scratchpad",
+  onOmniTabChange,
+  dueFsrsCount = 0,
+  isTimeTravel = false,
+  onExitTimeTravel,
+  isReaderOpen = false,
+  onToggleReader,
+  depthMode = "deep",
+  onDepthModeChange,
+  onStartLesson,
+  teachLabel = "",
+  onSpawnSimulation,
+  isLoadingSimulation = false,
+  sectionAgenda = [],
 }) => {
   const { lang, setLang, tx } = useI18n();
   const [isUploadOpen, setIsUploadOpen] = useState(false);
@@ -72,9 +154,39 @@ export const AppHeader: React.FC<AppHeaderProps> = ({
   const [uploadError, setUploadError] = useState<string | null>(null);
   const [uploadSuccess, setUploadSuccess] = useState<string | null>(null);
   const [confirmDeleteDoc, setConfirmDeleteDoc] = useState<string | null>(null);
+  const [confirmRemoveDocId, setConfirmRemoveDocId] = useState<string | null>(null);
 
+  const [isCourseMenuOpen, setIsCourseMenuOpen] = useState(false);
+  const [isTeachMenuOpen, setIsTeachMenuOpen] = useState(false);
   const [isProfileMenuOpen, setIsProfileMenuOpen] = useState(false);
-  const [isSystemMenuOpen, setIsSystemMenuOpen] = useState(false);
+  const [isLLMModalOpen, setIsLLMModalOpen] = useState(false);
+  const [llmSummary, setLlmSummary] = useState<{ model: string; usableKeys: number } | null>(null);
+
+  const headerRef = useRef<HTMLElement>(null);
+
+  useEffect(() => {
+    fetchLLMSettings()
+      .then((s) => {
+        setLlmSummary({
+          model: s.active_model,
+          usableKeys: s.telemetry?.usable_keys ?? 1,
+        });
+      })
+      .catch(() => {});
+  }, []);
+
+  useEffect(() => {
+    const handleOutside = (e: MouseEvent) => {
+      if (headerRef.current && !headerRef.current.contains(e.target as Node)) {
+        setIsCourseMenuOpen(false);
+        setIsTeachMenuOpen(false);
+        setIsProfileMenuOpen(false);
+      }
+    };
+    document.addEventListener("mousedown", handleOutside);
+    return () => document.removeEventListener("mousedown", handleOutside);
+  }, []);
+
   const [newProfileName, setNewProfileName] = useState("");
   const [newProfileGoal, setNewProfileGoal] = useState("");
   const [profileBusy, setProfileBusy] = useState(false);
@@ -98,6 +210,10 @@ export const AppHeader: React.FC<AppHeaderProps> = ({
         activeUserId === "guest_01" ? tx("Học viên mặc định", "Default Learner") : activeUserId,
       due_count: 0,
     } as UserProfileItem);
+
+  const resolvedCourse =
+    activeCourse || courses.find((c) => c.course_id === selectedCourseId) || null;
+  const inWorkspace = Boolean(selectedCourseId || selectedDocument);
 
   const handleFileUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
@@ -171,31 +287,15 @@ export const AppHeader: React.FC<AppHeaderProps> = ({
 
   const getStatusClasses = (status?: string) => {
     if (status === "connected") {
-      return {
-        pill: "bg-[#F8FAFC] text-[#0B0D12] border-[#E2E7F0]",
-        dot: "bg-[#1D4ED8]",
-        tag: "",
-      };
+      return { dot: "bg-[#1D4ED8]", tag: "" };
     }
     if (status === "local_disk") {
-      return {
-        pill: "bg-[#F0FDF4] text-[#15803D] border-[#BBF7D0]",
-        dot: "bg-[#15803D]",
-        tag: "Local",
-      };
+      return { dot: "bg-[#15803D]", tag: "Local" };
     }
     if (status === "error") {
-      return {
-        pill: "bg-[#FFF1F2] text-[#BE123C] border-[#FECDD3]",
-        dot: "bg-[#BE123C]",
-        tag: "",
-      };
+      return { dot: "bg-[#BE123C]", tag: "" };
     }
-    return {
-      pill: "bg-[#FFFBEB] text-[#B45309] border-[#FDE68A]",
-      dot: "bg-[#D97706]",
-      tag: "",
-    };
+    return { dot: "bg-[#D97706]", tag: "" };
   };
 
   const neoStyle = getStatusClasses(health?.components.neo4j.status);
@@ -209,8 +309,7 @@ export const AppHeader: React.FC<AppHeaderProps> = ({
   const isLocalMode =
     health?.components.neo4j.status === "local_disk" ||
     health?.components.qdrant.status === "local_disk";
-  const allReady =
-    health?.components.llm.status === "connected" && !hasAnyError;
+  const allReady = health?.components.llm.status === "connected" && !hasAnyError;
 
   const pulseDot = hasAnyError
     ? "bg-[#BE123C]"
@@ -219,91 +318,291 @@ export const AppHeader: React.FC<AppHeaderProps> = ({
       : allReady
         ? "bg-[#1D4ED8]"
         : "bg-[#D97706]";
-  const pulseLabel = hasAnyError
-    ? tx("Kiểm tra", "Check")
-    : isLocalMode
-      ? tx("Cục bộ", "Local")
-      : allReady
-        ? tx("Sẵn sàng", "Ready")
-        : tx("Đang nối", "Syncing");
+
+  const modeTabs: Array<{ id: OmniBoardTab; label: string; icon: React.ReactNode }> = [
+    {
+      id: "scratchpad",
+      label: tx("Bảng", "Board"),
+      icon: <PenTool className="w-3 h-3" strokeWidth={1.75} />,
+    },
+    {
+      id: "graph",
+      label: tx("Bản đồ", "Graph"),
+      icon: <Network className="w-3 h-3" strokeWidth={1.75} />,
+    },
+    {
+      id: "quiz",
+      label: tx("Ôn tập", "Review"),
+      icon: <ClipboardCheck className="w-3 h-3" strokeWidth={1.75} />,
+    },
+  ];
+
+  const themeOptions: Array<{ id: StudioTheme; label: string; icon: React.ReactNode }> = [
+    {
+      id: "swiss",
+      label: tx("Xám sương dịu (Mặc định)", "Soft Mist Grey (Default)"),
+      icon: <CloudSun className="w-3 h-3" strokeWidth={1.85} />,
+    },
+    {
+      id: "sage",
+      label: tx("Xanh lá dịu (Sage)", "Soft Sage Green"),
+      icon: <Leaf className="w-3 h-3" strokeWidth={1.85} />,
+    },
+    {
+      id: "ivory",
+      label: tx("Giấy ngà ấm (Ivory)", "Warm Ivory Paper"),
+      icon: <Feather className="w-3 h-3" strokeWidth={1.85} />,
+    },
+    {
+      id: "slate",
+      label: tx("Xám đen (Slate)", "Slate Charcoal"),
+      icon: <Contrast className="w-3 h-3" strokeWidth={1.85} />,
+    },
+    {
+      id: "dark",
+      label: tx("Đêm sâu (Obsidian)", "Deep Graphite Dark"),
+      icon: <Moon className="w-3 h-3" strokeWidth={1.85} />,
+    },
+  ];
+
+  const coveredAgendaCount = sectionAgenda.filter((it) => it.covered).length;
 
   return (
     <>
-      <header className="sticky top-0 z-40 h-14 bg-white px-4">
-        <div className="mx-auto max-w-[1640px] h-full flex items-center justify-between gap-3">
-          {/* Quiet Luxury Brand Signature */}
-          <div className="flex items-center gap-2.5 min-w-0 shrink-0">
-            <div className="w-8 h-8 rounded-xl bg-[#0B0D12] text-white flex items-center justify-center font-mono text-xs font-bold tracking-tight">
+      <header
+        ref={headerRef}
+        className="sticky top-0 z-40 h-12 bg-[var(--surface-primary)]/95 backdrop-blur-md border-b border-[var(--border-hairline)] px-3.5 shrink-0"
+      >
+        <div className="mx-auto max-w-[1680px] h-full flex items-center justify-between gap-2">
+          {/* LEFT ZONE: Brand / Course & Files Popover / 3-Tier Outline */}
+          <div className="flex items-center gap-1.5 min-w-0">
+            <button
+              type="button"
+              onClick={() => {
+                if (selectedCourseId && onSelectCourse) {
+                  onSelectCourse("");
+                }
+              }}
+              title={
+                selectedCourseId
+                  ? tx("Quay về Sảnh các môn học", "Back to Course Hub")
+                  : "Your Learning Studio"
+              }
+              className="w-7 h-7 rounded-lg bg-[var(--ink-primary)] text-[var(--surface-primary)] flex items-center justify-center font-mono text-[11px] font-bold tracking-tight shrink-0 hover:opacity-85 transition-opacity"
+            >
               YL
-            </div>
-            <span className="font-bold text-[15px] tracking-[-0.02em] text-[#0B0D12] whitespace-nowrap">
-              Your Learning
-            </span>
-          </div>
+            </button>
 
-          {/* Course / Document Selector & Upload Controls */}
-          <div className="flex items-center gap-2 min-w-0">
             {onSelectCourse ? (
-              <>
-                {selectedCourseId && (
-                  <button
-                    type="button"
-                    onClick={() => onSelectCourse("")}
-                    title={tx("Quay lại Sảnh chính", "Back to Course Hub")}
-                    className="hidden sm:inline-flex items-center gap-1 px-2 py-1 rounded-lg bg-[#F8FAFC] hover:bg-[#EFF6FF] border border-[#E2E7F0] text-[11px] font-medium text-[#0B0D12] hover:text-[#1D4ED8] whitespace-nowrap transition-colors"
-                  >
-                    <Layers className="w-3.5 h-3.5 text-[#1D4ED8]" strokeWidth={1.75} />
-                    <span>{tx("Sảnh chính", "Hub")}</span>
-                  </button>
-                )}
-                <div className="flex items-center gap-1.5 min-w-0 bg-[#F8FAFC] px-2.5 py-1.5 rounded-lg border border-[#E2E7F0]">
-                  <BookOpen className="w-3.5 h-3.5 text-[#4B5565] shrink-0" strokeWidth={1.75} />
-                  <select
-                    id="course-selector"
-                    name="course_selector"
-                    value={selectedCourseId}
-                    onChange={(e) => {
-                      setConfirmDeleteDoc(null);
-                      onSelectCourse(e.target.value);
-                    }}
-                    aria-label={tx("Chọn môn học", "Select course workspace")}
-                    className="bg-transparent text-xs font-medium text-[#0B0D12] focus:outline-none cursor-pointer pr-1 min-w-0 max-w-[160px] sm:max-w-[220px]"
-                  >
-                    <option value="" className="bg-white text-[#4B5565]">
-                      {tx("Sảnh chính · Tất cả môn học", "Course Hub · All courses")}
-                    </option>
-                    {courses.map((course) => (
-                      <option key={course.course_id} value={course.course_id} className="bg-white text-[#0B0D12]">
-                        {course.title} ({course.doc_count})
-                      </option>
-                    ))}
-                  </select>
-                </div>
-
+              <div className="relative min-w-0">
                 <button
                   type="button"
-                  onClick={() =>
-                    onOpenUploadModal
-                      ? onOpenUploadModal(selectedCourseId ? "add_to_course" : "create_course", selectedCourseId)
-                      : setIsUploadOpen(true)
-                  }
+                  onClick={() => {
+                    setIsTeachMenuOpen(false);
+                    setIsProfileMenuOpen(false);
+                    setConfirmRemoveDocId(null);
+                    setIsCourseMenuOpen((v) => !v);
+                  }}
+                  aria-expanded={isCourseMenuOpen}
+                  className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg hover:bg-[var(--surface-subtle)] text-xs font-medium text-[var(--ink-primary)] min-w-0 max-w-[180px] sm:max-w-[240px] transition-colors"
                   title={
-                    selectedCourseId
-                      ? tx("Thêm tài liệu vào môn đang học", "Add files to active course")
-                      : tx("Tạo môn học mới & Nạp tài liệu", "Create course & upload files")
+                    resolvedCourse?.title || tx("Không gian các môn học", "Learning Space · Courses")
                   }
-                  className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-[#0B0D12] hover:bg-[#1D4ED8] text-white text-[11px] font-medium whitespace-nowrap transition-all duration-150 active:scale-[0.985]"
                 >
-                  <Plus className="w-3.5 h-3.5" strokeWidth={2} />
-                  <span className="hidden sm:inline">
-                    {selectedCourseId ? tx("Thêm file", "Add file") : tx("Tạo môn", "New course")}
+                  <span className="truncate font-semibold">
+                    {resolvedCourse?.title || tx("Tất cả môn học", "Courses")}
                   </span>
+                  {resolvedCourse && (
+                    <span className="hidden sm:inline text-[10px] font-mono tabular-nums text-[var(--ink-muted)] shrink-0">
+                      ({resolvedCourse.doc_count})
+                    </span>
+                  )}
+                  <ChevronDown className="w-3 h-3 text-[var(--ink-muted)] shrink-0" strokeWidth={1.75} />
                 </button>
-              </>
+
+                {isCourseMenuOpen && (
+                  <div
+                    role="dialog"
+                    aria-label={tx("Môn học và Tài liệu", "Courses & Files")}
+                    className="absolute left-0 mt-2 w-80 max-w-[calc(100vw-2rem)] rounded-2xl bg-[var(--surface-elevated)] border border-[var(--border-strong)] shadow-popover z-50 p-3 space-y-3"
+                  >
+                    <div className="flex items-center justify-between gap-2 pb-2 border-b border-[var(--border-hairline)]">
+                      <span className="text-[11px] font-semibold uppercase tracking-wider text-[var(--ink-muted)]">
+                        {tx("Môn học", "Workspaces")}
+                      </span>
+                      <div className="flex items-center gap-1.5">
+                        {selectedCourseId && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setIsCourseMenuOpen(false);
+                              onSelectCourse("");
+                            }}
+                            className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-[var(--surface-subtle)] hover:bg-[var(--accent-soft)] text-[11px] font-medium text-[var(--ink-primary)] hover:text-[var(--accent-ink)] transition-colors"
+                          >
+                            <Layers className="w-3 h-3" strokeWidth={1.75} />
+                            <span>{tx("Sảnh chính", "Hub")}</span>
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setIsCourseMenuOpen(false);
+                            if (onOpenUploadModal) {
+                              onOpenUploadModal("create_course");
+                            } else {
+                              setIsUploadOpen(true);
+                            }
+                          }}
+                          className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-[var(--accent-primary)] text-white text-[11px] font-semibold"
+                        >
+                          <Plus className="w-3 h-3" strokeWidth={2} />
+                          <span>{tx("Tạo môn", "New")}</span>
+                        </button>
+                      </div>
+                    </div>
+
+                    <ul className="max-h-40 overflow-y-auto space-y-0.5">
+                      {courses.map((c) => {
+                        const isCurr = c.course_id === selectedCourseId;
+                        return (
+                          <li key={c.course_id}>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setIsCourseMenuOpen(false);
+                                onSelectCourse(c.course_id);
+                              }}
+                              className={`w-full text-left px-2.5 py-1.5 rounded-lg text-xs flex items-center justify-between gap-2 transition-colors ${
+                                isCurr
+                                  ? "bg-[var(--accent-soft)] text-[var(--accent-ink)] font-semibold"
+                                  : "text-[var(--ink-primary)] hover:bg-[var(--surface-subtle)]"
+                              }`}
+                            >
+                              <span className="truncate">{c.title}</span>
+                              <span className="text-[10px] font-mono tabular-nums text-[var(--ink-muted)] shrink-0">
+                                {c.doc_count}
+                              </span>
+                            </button>
+                          </li>
+                        );
+                      })}
+                    </ul>
+
+                    {resolvedCourse && (
+                      <div className="pt-2 border-t border-[var(--border-hairline)] space-y-1.5">
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="text-[11px] font-semibold uppercase tracking-wider text-[var(--ink-muted)]">
+                            {tx("Học liệu trong môn", "Course Files")}
+                          </span>
+                          {onOpenUploadModal && (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setIsCourseMenuOpen(false);
+                                onOpenUploadModal("add_to_course", resolvedCourse.course_id);
+                              }}
+                              className="inline-flex items-center gap-1 text-[11px] font-semibold text-[var(--accent-ink)] hover:underline"
+                            >
+                              <Plus className="w-3 h-3" strokeWidth={2} />
+                              <span>{tx("Thêm file", "Add file")}</span>
+                            </button>
+                          )}
+                        </div>
+
+                        {onSelectUnifiedSyllabus && resolvedCourse.documents.length > 0 && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setIsCourseMenuOpen(false);
+                              onSelectUnifiedSyllabus();
+                            }}
+                            className={`w-full flex items-center gap-2 px-2.5 py-1.5 rounded-lg text-xs transition-colors ${
+                              selectedDocument.startsWith("course::")
+                                ? "bg-[var(--accent-soft)] text-[var(--accent-ink)] font-semibold"
+                                : "text-[var(--ink-primary)] hover:bg-[var(--surface-subtle)]"
+                            }`}
+                          >
+                            <Sparkles className="w-3.5 h-3.5 shrink-0 text-[var(--accent-ink)]" strokeWidth={1.75} />
+                            <span>{tx("Giáo án hợp nhất toàn môn", "Unified Course Syllabus")}</span>
+                          </button>
+                        )}
+
+                        <div className="max-h-36 overflow-y-auto space-y-1">
+                          {resolvedCourse.documents.map((doc) => {
+                            const isActiveDoc =
+                              !selectedDocument.startsWith("course::") && doc.doc_id === selectedDocument;
+                            const isBusyDoc =
+                              doc.ingestion_status === "processing" || doc.ingestion_status === "queued";
+                            const isConfirmRem = confirmRemoveDocId === doc.doc_id;
+                            return (
+                              <div
+                                key={doc.doc_id}
+                                className={`flex items-center justify-between gap-1.5 px-2.5 py-1.5 rounded-lg text-xs ${
+                                  isActiveDoc
+                                    ? "bg-[var(--accent-soft)] text-[var(--accent-ink)] font-semibold"
+                                    : "text-[var(--ink-primary)] hover:bg-[var(--surface-subtle)]"
+                                }`}
+                              >
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    setIsCourseMenuOpen(false);
+                                    onSelectCourseDoc?.(doc.doc_id);
+                                  }}
+                                  className="flex items-center gap-1.5 min-w-0 flex-1 text-left"
+                                >
+                                  {isBusyDoc ? (
+                                    <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" />
+                                  ) : (
+                                    <FileText className="w-3.5 h-3.5 shrink-0 text-[var(--ink-muted)]" strokeWidth={1.75} />
+                                  )}
+                                  <span className="truncate">{doc.display_name}</span>
+                                </button>
+                                {onRemoveCourseDoc && !isConfirmRem && (
+                                  <button
+                                    type="button"
+                                    onClick={() => setConfirmRemoveDocId(doc.doc_id)}
+                                    title={tx("Xóa file khỏi môn này", "Remove file from course")}
+                                    className="p-0.5 text-[var(--ink-muted)] hover:text-[#BE123C]"
+                                  >
+                                    <X className="w-3 h-3" strokeWidth={1.9} />
+                                  </button>
+                                )}
+                                {onRemoveCourseDoc && isConfirmRem && (
+                                  <span className="inline-flex items-center gap-1 shrink-0">
+                                    <button
+                                      type="button"
+                                      onClick={() => {
+                                        setConfirmRemoveDocId(null);
+                                        void onRemoveCourseDoc(doc.doc_id);
+                                      }}
+                                      className="px-1.5 py-0.5 rounded bg-[#BE123C] text-white text-[10px] font-semibold"
+                                    >
+                                      {tx("Xóa", "Del")}
+                                    </button>
+                                    <button
+                                      type="button"
+                                      onClick={() => setConfirmRemoveDocId(null)}
+                                      className="px-1 py-0.5 rounded bg-[var(--surface-primary)] text-[var(--ink-muted)] text-[10px]"
+                                    >
+                                      {tx("Hủy", "No")}
+                                    </button>
+                                  </span>
+                                )}
+                              </div>
+                            );
+                          })}
+                        </div>
+                      </div>
+                    )}
+                  </div>
+                )}
+              </div>
             ) : (
-              <>
-                <div className="flex items-center gap-1.5 min-w-0 bg-[#F8FAFC] px-2.5 py-1.5 rounded-lg border border-[#E2E7F0]">
-                  <BookOpen className="w-3.5 h-3.5 text-[#4B5565] shrink-0" strokeWidth={1.75} />
+              <div className="flex items-center gap-1.5 min-w-0">
+                <div className="flex items-center gap-1.5 min-w-0 bg-[var(--surface-subtle)] px-2 py-1 rounded-lg border border-[var(--border-hairline)]">
+                  <BookOpen className="w-3.5 h-3.5 text-[var(--ink-muted)] shrink-0" strokeWidth={1.75} />
                   <select
                     id="document-selector"
                     name="document_selector"
@@ -313,170 +612,467 @@ export const AppHeader: React.FC<AppHeaderProps> = ({
                       onSelectDocument(e.target.value);
                     }}
                     aria-label={tx("Chọn tài liệu học tập", "Select study document")}
-                    className="bg-transparent text-xs font-medium text-[#0B0D12] focus:outline-none cursor-pointer pr-1 min-w-0 max-w-[140px] sm:max-w-[190px] lg:max-w-[240px]"
+                    className="bg-transparent text-xs font-medium text-[var(--ink-primary)] focus:outline-none cursor-pointer pr-1 min-w-0 max-w-[140px] sm:max-w-[200px]"
                   >
                     {documents.length === 0 ? (
-                      <option value="" className="bg-white text-[#697586]">
-                        {tx("Chưa có tài liệu nào", "No documents uploaded")}
-                      </option>
+                      <option value="">{tx("Chưa có tài liệu nào", "No documents uploaded")}</option>
                     ) : (
                       documents.map((doc) => (
-                        <option key={doc.file_name} value={doc.file_name} className="bg-white text-[#0B0D12]">
+                        <option key={doc.file_name} value={doc.file_name}>
                           {doc.file_name}
                         </option>
                       ))
                     )}
                   </select>
                 </div>
-
                 <button
                   type="button"
                   onClick={() => setIsUploadOpen(true)}
-                  title={tx(
-                    "Tải tài liệu mới (.md, .txt, .pdf, .pptx, .ppt, .docx)",
-                    "Upload new document (.md, .txt, .pdf, .pptx, .ppt, .docx)"
-                  )}
-                  className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-[#0B0D12] hover:bg-[#1D4ED8] text-white text-[11px] font-medium whitespace-nowrap transition-all duration-150 ease-[cubic-bezier(0.16,1,0.3,1)] active:scale-[0.985]"
+                  className="inline-flex items-center gap-1 px-2 py-1 rounded-lg bg-[var(--ink-primary)] text-[var(--surface-primary)] text-[11px] font-medium"
                 >
                   <Plus className="w-3.5 h-3.5" strokeWidth={2} />
                   <span className="hidden sm:inline">{tx("Tài liệu", "Upload")}</span>
                 </button>
-              </>
-            )}
-
-            {!onSelectCourse && selectedDocument && !isConfirmingDelete && (
-              <button
-                type="button"
-                onClick={() => setConfirmDeleteDoc(selectedDocument)}
-                aria-label={tx("Xóa tài liệu đang chọn", "Delete selected document")}
-                title={tx("Xóa tài liệu đang chọn", "Delete selected document")}
-                className="p-1.5 rounded-lg text-[#697586] hover:text-[#BE123C] hover:bg-[#FFF1F2] transition-colors"
-              >
-                <Trash2 className="w-3.5 h-3.5" strokeWidth={1.75} />
-              </button>
-            )}
-
-            {!onSelectCourse && isConfirmingDelete && (
-              <div className="flex items-center gap-1 pl-1 border-l border-[#E2E7F0]">
-                <button
-                  type="button"
-                  onClick={handleConfirmDelete}
-                  className="px-2 py-0.5 rounded-md bg-[#BE123C] hover:bg-[#9F1239] text-white text-[11px] font-semibold whitespace-nowrap"
-                >
-                  {tx("Xóa", "Delete")}
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setConfirmDeleteDoc(null)}
-                  className="px-1.5 py-0.5 rounded-md bg-white border border-[#E2E7F0] text-[#4B5565] hover:text-[#0B0D12] text-[11px] whitespace-nowrap"
-                >
-                  {tx("Hủy", "Cancel")}
-                </button>
+                {selectedDocument && !isConfirmingDelete && (
+                  <button
+                    type="button"
+                    onClick={() => setConfirmDeleteDoc(selectedDocument)}
+                    aria-label={tx("Xóa tài liệu đang chọn", "Delete selected document")}
+                    className="p-1 rounded-lg text-[var(--ink-muted)] hover:text-[#BE123C]"
+                  >
+                    <Trash2 className="w-3.5 h-3.5" strokeWidth={1.75} />
+                  </button>
+                )}
+                {isConfirmingDelete && (
+                  <div className="flex items-center gap-1 pl-1">
+                    <button
+                      type="button"
+                      onClick={handleConfirmDelete}
+                      className="px-2 py-0.5 rounded bg-[#BE123C] text-white text-[11px] font-semibold"
+                    >
+                      {tx("Xóa", "Delete")}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setConfirmDeleteDoc(null)}
+                      className="px-1.5 py-0.5 rounded border border-[var(--border-hairline)] text-[11px]"
+                    >
+                      {tx("Hủy", "Cancel")}
+                    </button>
+                  </div>
+                )}
               </div>
+            )}
+
+            {inWorkspace && outlineProps && outlineProps.sections.length > 0 && (
+              <>
+                <span aria-hidden="true" className="text-[var(--border-strong)] text-xs select-none hidden sm:inline">
+                  /
+                </span>
+                <CourseOutlinePopover
+                  tableOfContents={outlineProps.tableOfContents}
+                  sections={outlineProps.sections}
+                  selectedSection={outlineProps.selectedSection}
+                  activeSubsectionIdx={outlineProps.activeSubsectionIdx}
+                  completedSubKeys={outlineProps.completedSubKeys}
+                  fileName={outlineProps.fileName}
+                  displayTitle={outlineProps.displayTitle}
+                  ingestionStatus={outlineProps.ingestionStatus}
+                  progress={outlineProps.progress}
+                  onSelectSection={outlineProps.onSelectSection}
+                  onSelectSubsection={outlineProps.onSelectSubsection}
+                  onStartSubsectionLesson={outlineProps.onStartSubsectionLesson}
+                  onPrioritizeSection={outlineProps.onPrioritizeSection}
+                />
+              </>
             )}
           </div>
 
-          {/* Right Controls: Language Segmented Toggle + Profile Switcher + Compact System Pulse */}
-          <div className="flex items-center gap-1.5 shrink-0">
-            {/* Compact VI | EN Switcher */}
-            <div
-              role="group"
-              aria-label={tx("Ngôn ngữ giao diện và Gia sư", "UI and AI Tutor Language")}
-              className="inline-flex items-center p-0.5 rounded-lg border border-[#E2E7F0] bg-[#F8FAFC]"
-            >
-              <button
-                type="button"
-                id="lang-toggle-vi"
-                onClick={() => handleLanguagePick("vi")}
-                aria-pressed={lang === "vi"}
-                title="Tiếng Việt"
-                className={`px-2 py-1 rounded-md text-[11px] font-semibold tracking-wide transition-colors ${
-                  lang === "vi"
-                    ? "bg-[#0B0D12] text-white"
-                    : "text-[#4B5565] hover:text-[#0B0D12]"
-                }`}
+          {/* CENTER ZONE: Whisper Board · Graph · Review Segmented Control + Text Reader */}
+          {inWorkspace && onOmniTabChange && (
+            <div className="hidden md:flex items-center gap-1.5 shrink-0">
+              <nav
+                aria-label={tx("Chế độ bảng", "Workspace Mode")}
+                className="inline-flex items-center p-0.5 rounded-full bg-[var(--surface-subtle)] border border-[var(--border-hairline)]"
               >
-                VI
-              </button>
-              <button
-                type="button"
-                id="lang-toggle-en"
-                onClick={() => handleLanguagePick("en")}
-                aria-pressed={lang === "en"}
-                title="English"
-                className={`px-2 py-1 rounded-md text-[11px] font-semibold tracking-wide transition-colors ${
-                  lang === "en"
-                    ? "bg-[#0B0D12] text-white"
-                    : "text-[#4B5565] hover:text-[#0B0D12]"
-                }`}
-              >
-                EN
-              </button>
-            </div>
+                {modeTabs.map((t) => {
+                  const isActive = activeOmniTab === t.id;
+                  return (
+                    <button
+                      key={t.id}
+                      type="button"
+                      onClick={() => {
+                        if (isTimeTravel && onExitTimeTravel) onExitTimeTravel();
+                        onOmniTabChange(t.id);
+                      }}
+                      className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-[11px] whitespace-nowrap transition-all duration-150 ${
+                        isActive
+                          ? "bg-[var(--surface-elevated)] text-[var(--ink-primary)] font-semibold shadow-sm"
+                          : "text-[var(--ink-muted)] hover:text-[var(--ink-primary)] font-medium"
+                      }`}
+                    >
+                      {t.icon}
+                      <span>{t.label}</span>
+                      {t.id === "quiz" && dueFsrsCount > 0 && (
+                        <span
+                          className={`px-1.5 rounded-full text-[10px] font-mono tabular-nums ${
+                            isActive
+                              ? "bg-[var(--accent-primary)] text-white"
+                              : "bg-[var(--accent-soft)] text-[var(--accent-ink)]"
+                          }`}
+                        >
+                          {dueFsrsCount}
+                        </span>
+                      )}
+                    </button>
+                  );
+                })}
+              </nav>
 
-            {/* Multi-Learner Profile Switcher */}
+              {onToggleReader && outlineProps?.selectedSection && outlineProps.sections.length > 0 && (
+                <button
+                  type="button"
+                  onClick={onToggleReader}
+                  className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-full border text-[11px] font-medium whitespace-nowrap transition-colors ${
+                    isReaderOpen
+                      ? "bg-[var(--accent-soft)] border-[var(--accent-border)] text-[var(--accent-ink)] font-semibold"
+                      : "bg-transparent border-[var(--border-hairline)] text-[var(--ink-muted)] hover:text-[var(--ink-primary)] hover:bg-[var(--surface-subtle)]"
+                  }`}
+                  title={tx("Mở Sách giáo trình song song", "Toggle Reference Textbook Reader")}
+                >
+                  <BookOpen className="w-3 h-3" strokeWidth={1.75} />
+                  <span>{isReaderOpen ? tx("Đóng Sách", "Close Text") : tx("Sách", "Text")}</span>
+                </button>
+              )}
+            </div>
+          )}
+
+          {/* RIGHT ZONE: [▶ Teach | ▾] Split CTA + 3-Theme Switcher + Unified Learner & System Popover */}
+          <div className="flex items-center gap-1.5 shrink-0">
+            {inWorkspace && outlineProps?.selectedSection && onStartLesson && (
+              <div className="relative flex items-center">
+                <div className="inline-flex items-center rounded-full bg-[var(--accent-primary)] text-white overflow-hidden shadow-sm">
+                  <button
+                    type="button"
+                    onClick={onStartLesson}
+                    className="inline-flex items-center gap-1.5 pl-3 pr-2 py-1.5 text-[11px] font-semibold whitespace-nowrap hover:bg-[var(--accent-hover)] transition-colors"
+                  >
+                    <Play className="w-3 h-3" strokeWidth={2.2} />
+                    <span>{teachLabel || tx("Giảng bài", "Teach")}</span>
+                  </button>
+                  <button
+                    type="button"
+                    aria-label={tx("Tùy chọn nhịp giảng & Mô phỏng", "Lesson pacing & simulation options")}
+                    onClick={() => {
+                      setIsCourseMenuOpen(false);
+                      setIsProfileMenuOpen(false);
+                      setIsTeachMenuOpen((v) => !v);
+                    }}
+                    className="pl-1 pr-2 py-1.5 border-l border-white/20 hover:bg-[var(--accent-hover)] transition-colors"
+                  >
+                    <ChevronDown className="w-3 h-3" strokeWidth={2} />
+                  </button>
+                </div>
+
+                {isTeachMenuOpen && (
+                  <div
+                    role="dialog"
+                    aria-label={tx("Chế độ giảng bài", "Teaching options")}
+                    className="absolute right-0 top-full mt-2 w-64 rounded-2xl bg-[var(--surface-elevated)] border border-[var(--border-strong)] shadow-popover z-50 p-3 space-y-3"
+                  >
+                    {onDepthModeChange && (
+                      <div className="space-y-1.5">
+                        <span className="text-[11px] font-semibold uppercase tracking-wider text-[var(--ink-muted)] block">
+                          {tx("Độ sâu bài giảng", "Lesson Depth")}
+                        </span>
+                        <div className="grid grid-cols-2 gap-1 p-0.5 rounded-lg bg-[var(--surface-subtle)] border border-[var(--border-hairline)]">
+                          <button
+                            type="button"
+                            onClick={() => onDepthModeChange("deep")}
+                            className={`px-2 py-1.5 rounded-md text-[11px] font-medium transition-colors ${
+                              depthMode === "deep"
+                                ? "bg-[var(--surface-elevated)] text-[var(--ink-primary)] font-semibold shadow-sm"
+                                : "text-[var(--ink-muted)] hover:text-[var(--ink-primary)]"
+                            }`}
+                          >
+                            {tx("Chuyên sâu", "Deep")}
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => onDepthModeChange("express")}
+                            className={`px-2 py-1.5 rounded-md text-[11px] font-medium transition-colors ${
+                              depthMode === "express"
+                                ? "bg-[var(--surface-elevated)] text-[var(--accent-ink)] font-semibold shadow-sm"
+                                : "text-[var(--ink-muted)] hover:text-[var(--ink-primary)]"
+                            }`}
+                          >
+                            {tx("Cấp tốc", "Express")}
+                          </button>
+                        </div>
+                      </div>
+                    )}
+
+                    {onSpawnSimulation && (
+                      <button
+                        type="button"
+                        disabled={isLoadingSimulation}
+                        onClick={() => {
+                          setIsTeachMenuOpen(false);
+                          onSpawnSimulation();
+                        }}
+                        className="w-full flex items-center justify-between gap-2 px-3 py-2 rounded-xl bg-[var(--surface-subtle)] hover:bg-[var(--accent-soft)] border border-[var(--border-hairline)] text-xs font-semibold text-[var(--ink-primary)] hover:text-[var(--accent-ink)] transition-colors disabled:opacity-45"
+                      >
+                        <span className="inline-flex items-center gap-1.5">
+                          <FlaskConical className="w-3.5 h-3.5 text-[var(--accent-ink)]" strokeWidth={1.75} />
+                          <span>{isLoadingSimulation ? tx("Đang dựng...", "Building...") : tx("Mở Mô phỏng tương tác", "Explore Simulation")}</span>
+                        </span>
+                      </button>
+                    )}
+
+                    {sectionAgenda.length > 0 && (
+                      <div className="pt-2 border-t border-[var(--border-hairline)] space-y-1.5">
+                        <div className="flex items-center justify-between text-[11px] text-[var(--ink-muted)]">
+                          <span className="font-semibold">{tx("Tiến độ mục học", "Section Agenda")}</span>
+                          <span className="font-mono tabular-nums font-semibold text-[var(--ink-primary)]">
+                            {coveredAgendaCount}/{sectionAgenda.length}
+                          </span>
+                        </div>
+                        <ul className="max-h-32 overflow-y-auto space-y-1">
+                          {sectionAgenda.map((it, idx) => (
+                            <li key={it.id || idx} className="flex items-start gap-1.5 text-[11px] text-[var(--ink-muted)]">
+                              <span
+                                className={`mt-1 w-1.5 h-1.5 rounded-full shrink-0 ${
+                                  it.covered ? "bg-[#15803D]" : "bg-[var(--border-strong)]"
+                                }`}
+                              />
+                              <span className={it.covered ? "text-[var(--ink-primary)] font-medium" : ""}>
+                                {it.topic}
+                              </span>
+                            </li>
+                          ))}
+                        </ul>
+                      </div>
+                    )}
+                  </div>
+                )}
+              </div>
+            )}
+
+            {/* 3-Theme Switcher Pill: Swiss · Ivory · Dark */}
+            {onThemeChange && (
+              <div
+                role="group"
+                aria-label={tx("Chọn giao diện màu sắc", "Studio Theme")}
+                className="inline-flex items-center p-0.5 rounded-full bg-[var(--surface-subtle)] border border-[var(--border-hairline)]"
+              >
+                {themeOptions.map((opt) => {
+                  const active = studioTheme === opt.id;
+                  return (
+                    <button
+                      key={opt.id}
+                      type="button"
+                      onClick={() => onThemeChange(opt.id)}
+                      aria-pressed={active}
+                      title={opt.label}
+                      aria-label={opt.label}
+                      className={`p-1.5 rounded-full transition-colors ${
+                        active
+                          ? "bg-[var(--surface-elevated)] text-[var(--ink-primary)] shadow-sm"
+                          : "text-[var(--ink-muted)] hover:text-[var(--ink-primary)]"
+                      }`}
+                    >
+                      {opt.icon}
+                    </button>
+                  );
+                })}
+              </div>
+            )}
+
+            {/* Unified Learner Profile + Language + Model & System Health Popover */}
             <div className="relative">
               <button
                 type="button"
                 id="profile-switcher-trigger"
                 aria-expanded={isProfileMenuOpen}
-                aria-label={tx("Chuyển đổi hồ sơ học viên", "Switch learner profile")}
+                aria-label={tx("Hồ sơ học viên & Cài đặt hệ thống", "Learner profile & studio settings")}
                 onClick={() => {
-                  setIsSystemMenuOpen(false);
+                  setIsCourseMenuOpen(false);
+                  setIsTeachMenuOpen(false);
                   setIsProfileMenuOpen((prev) => !prev);
                   setConfirmProfileAction(null);
                   setProfileError(null);
                 }}
-                className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border border-[#E2E7F0] bg-[#F8FAFC] hover:bg-[#EFF6FF] hover:border-[#93C5FD] text-xs font-medium text-[#0B0D12] transition-colors"
+                className="inline-flex items-center gap-1.5 pl-2 pr-2.5 py-1 rounded-full border border-[var(--border-hairline)] bg-[var(--surface-subtle)] hover:bg-[var(--surface-muted)] text-[11px] font-medium text-[var(--ink-primary)] transition-colors"
               >
-                <Users className="w-3.5 h-3.5 text-[#1D4ED8] shrink-0" strokeWidth={1.75} />
-                <span className="max-w-[105px] truncate hidden sm:inline">
+                <Users className="w-3.5 h-3.5 text-[var(--accent-ink)] shrink-0" strokeWidth={1.75} />
+                <span className="max-w-[82px] truncate hidden sm:inline font-semibold">
                   {activeUser.display_name}
                 </span>
-                {(activeUser.due_count || 0) > 0 && (
-                  <span className="px-1.5 py-0.2 rounded-full bg-[#1D4ED8] text-white text-[11px] font-mono tabular-nums">
-                    {activeUser.due_count}
-                  </span>
-                )}
-                <ChevronDown className="w-3 h-3 text-[#697586]" strokeWidth={1.75} />
+                <span className={`w-1.5 h-1.5 rounded-full shrink-0 ${pulseDot}`} />
+                <ChevronDown className="w-3 h-3 text-[var(--ink-muted)]" strokeWidth={1.75} />
               </button>
 
               {isProfileMenuOpen && (
                 <div
                   role="dialog"
-                  aria-label={tx("Quản lý hồ sơ học viên", "Manage learner profiles")}
-                  className="absolute right-0 mt-2 w-80 rounded-2xl bg-white border border-[#CBD5E1] shadow-popover z-50 p-3.5 space-y-3"
+                  aria-label={tx("Cài đặt Studio & Hồ sơ học viên", "Studio Settings & Learner Profiles")}
+                  className="absolute right-0 mt-2 w-80 max-w-[calc(100vw-2rem)] rounded-2xl bg-[var(--surface-elevated)] border border-[var(--border-strong)] shadow-popover z-50 p-3.5 space-y-3"
                 >
-                  <div className="flex items-center justify-between gap-2 pb-2 border-b border-[#E2E7F0]">
+                  {/* Top System Bar: VI | EN, LLM & Keys, Health Dots */}
+                  <div className="space-y-2 pb-2.5 border-b border-[var(--border-hairline)]">
+                    <div className="flex items-center justify-between gap-2">
+                      <div
+                        role="group"
+                        aria-label={tx("Ngôn ngữ giao diện và Gia sư", "UI and AI Tutor Language")}
+                        className="inline-flex items-center p-0.5 rounded-full border border-[var(--border-hairline)] bg-[var(--surface-subtle)]"
+                      >
+                        <button
+                          type="button"
+                          id="lang-toggle-vi"
+                          onClick={() => handleLanguagePick("vi")}
+                          aria-pressed={lang === "vi"}
+                          className={`px-2 py-0.5 rounded-full text-[11px] font-semibold transition-colors ${
+                            lang === "vi"
+                              ? "bg-[var(--ink-primary)] text-[var(--surface-primary)]"
+                              : "text-[var(--ink-muted)] hover:text-[var(--ink-primary)]"
+                          }`}
+                        >
+                          VI
+                        </button>
+                        <button
+                          type="button"
+                          id="lang-toggle-en"
+                          onClick={() => handleLanguagePick("en")}
+                          aria-pressed={lang === "en"}
+                          className={`px-2 py-0.5 rounded-full text-[11px] font-semibold transition-colors ${
+                            lang === "en"
+                              ? "bg-[var(--ink-primary)] text-[var(--surface-primary)]"
+                              : "text-[var(--ink-muted)] hover:text-[var(--ink-primary)]"
+                          }`}
+                        >
+                          EN
+                        </button>
+                      </div>
+
+                      <button
+                        type="button"
+                        id="llm-settings-trigger"
+                        onClick={() => {
+                          setIsProfileMenuOpen(false);
+                          setIsLLMModalOpen(true);
+                        }}
+                        className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg border border-[var(--border-hairline)] bg-[var(--surface-subtle)] hover:bg-[var(--accent-soft)] text-[11px] font-medium text-[var(--ink-primary)] transition-colors min-w-0"
+                      >
+                        <KeyRound className="w-3 h-3 text-[var(--accent-ink)] shrink-0" strokeWidth={1.75} />
+                        <span className="truncate max-w-[115px] font-mono">
+                          {llmSummary?.model || "AI & Keys"}
+                        </span>
+                        {llmSummary && llmSummary.usableKeys > 0 && (
+                          <span className="px-1 rounded bg-[var(--accent-soft)] text-[var(--accent-ink)] font-mono tabular-nums text-[10px]">
+                            {llmSummary.usableKeys}k
+                          </span>
+                        )}
+                      </button>
+
+                      <button
+                        type="button"
+                        aria-label={tx("Đóng bảng cài đặt", "Close settings menu")}
+                        onClick={() => setIsProfileMenuOpen(false)}
+                        className="p-1 rounded-lg text-[var(--ink-muted)] hover:text-[var(--ink-primary)]"
+                      >
+                        <X className="w-3.5 h-3.5" strokeWidth={1.75} />
+                      </button>
+                    </div>
+
+                    {/* System Pulse Row */}
+                    <div className="flex items-center justify-between gap-2 px-2 py-1.5 rounded-lg bg-[var(--surface-subtle)] text-[11px] text-[var(--ink-muted)]">
+                      <div className="flex items-center gap-2.5 flex-wrap">
+                        <span className="inline-flex items-center gap-1" title="Neo4j">
+                          <Database className="w-3 h-3" strokeWidth={1.75} />
+                          <span className={`w-1.5 h-1.5 rounded-full ${neoStyle.dot}`} />
+                        </span>
+                        <span className="inline-flex items-center gap-1" title="Qdrant">
+                          <Layers className="w-3 h-3" strokeWidth={1.75} />
+                          <span className={`w-1.5 h-1.5 rounded-full ${qdrantStyle.dot}`} />
+                        </span>
+                        <span className="inline-flex items-center gap-1" title="LLM">
+                          <Cpu className="w-3 h-3" strokeWidth={1.75} />
+                          <span className={`w-1.5 h-1.5 rounded-full ${llmStyle.dot}`} />
+                        </span>
+                        <span className="inline-flex items-center gap-1 font-medium text-[var(--ink-primary)]">
+                          <Activity className="w-3 h-3 text-[var(--accent-ink)]" strokeWidth={1.75} />
+                          {hasAnyError ? tx("Kiểm tra", "Check") : isLocalMode ? "Local" : tx("Sẵn sàng", "Ready")}
+                        </span>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          onRefreshHealth();
+                          onRefreshDocuments();
+                        }}
+                        title={tx("Làm mới kết nối", "Refresh Connections")}
+                        className="p-1 rounded hover:bg-[var(--surface-elevated)] text-[var(--ink-muted)] hover:text-[var(--accent-ink)]"
+                      >
+                        <RefreshCw className="w-3 h-3" strokeWidth={1.75} />
+                      </button>
+                    </div>
+                  </div>
+
+                  {/* Mobile Workspace Switcher fallback (< md screens) */}
+                  {inWorkspace && onOmniTabChange && (
+                    <div className="md:hidden pb-2.5 border-b border-[var(--border-hairline)] flex flex-wrap gap-1.5">
+                      {modeTabs.map((t) => (
+                        <button
+                          key={t.id}
+                          type="button"
+                          onClick={() => {
+                            setIsProfileMenuOpen(false);
+                            onOmniTabChange(t.id);
+                          }}
+                          className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-[11px] font-medium ${
+                            activeOmniTab === t.id
+                              ? "bg-[var(--accent-soft)] text-[var(--accent-ink)] font-semibold"
+                              : "bg-[var(--surface-subtle)] text-[var(--ink-muted)]"
+                          }`}
+                        >
+                          {t.icon}
+                          <span>{t.label}</span>
+                        </button>
+                      ))}
+                      {onToggleReader && outlineProps?.selectedSection && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setIsProfileMenuOpen(false);
+                            onToggleReader();
+                          }}
+                          className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-[var(--surface-subtle)] text-[11px] font-medium text-[var(--ink-primary)]"
+                        >
+                          <BookOpen className="w-3 h-3" strokeWidth={1.75} />
+                          <span>{isReaderOpen ? tx("Đóng Sách", "Close Text") : tx("Sách", "Text")}</span>
+                        </button>
+                      )}
+                    </div>
+                  )}
+
+                  {/* Learner Profile Header */}
+                  <div className="flex items-center justify-between gap-2">
                     <div>
-                      <h4 className="text-xs font-bold text-[#0B0D12]">
+                      <h4 className="text-xs font-bold text-[var(--ink-primary)]">
                         {tx("Hồ sơ Học viên", "Learner Profiles")}
                       </h4>
-                      <p className="text-[11px] text-[#697586]">
+                      <p className="text-[11px] text-[var(--ink-muted)]">
                         {tx(
-                          "Dùng chung sách · Tách riêng tiến độ & ôn tập",
-                          "Shared library · Isolated progress & reviews"
+                          "Dùng chung sách · Tách riêng tiến độ",
+                          "Shared library · Isolated progress"
                         )}
                       </p>
                     </div>
-                    <button
-                      type="button"
-                      aria-label={tx("Đóng bảng hồ sơ", "Close profile menu")}
-                      onClick={() => setIsProfileMenuOpen(false)}
-                      className="p-1 rounded-lg text-[#697586] hover:text-[#0B0D12] hover:bg-[#F5F7FA]"
-                    >
-                      <X className="w-3.5 h-3.5" strokeWidth={1.75} />
-                    </button>
                   </div>
 
-                  {/* Profile List */}
-                  <ul className="max-h-44 overflow-y-auto divide-y divide-[#E2E7F0]">
+                  <ul className="max-h-40 overflow-y-auto divide-y divide-[var(--border-hairline)]">
                     {(users.length > 0 ? users : [activeUser]).map((u) => {
                       const isCurrent = u.user_id === activeUserId;
-                      const styleText =
-                        typeof u.cognitive_profile?.learning_style === "string"
-                          ? u.cognitive_profile.learning_style
-                          : "";
                       return (
                         <li key={u.user_id}>
                           <button
@@ -487,31 +1083,24 @@ export const AppHeader: React.FC<AppHeaderProps> = ({
                             }}
                             className={`w-full text-left py-2 px-2 rounded-lg flex items-center justify-between gap-2 transition-colors ${
                               isCurrent
-                                ? "bg-[#EFF6FF] text-[#1D4ED8]"
-                                : "hover:bg-[#F8FAFC] text-[#0B0D12]"
+                                ? "bg-[var(--accent-soft)] text-[var(--accent-ink)]"
+                                : "hover:bg-[var(--surface-subtle)] text-[var(--ink-primary)]"
                             }`}
                           >
                             <div className="min-w-0">
                               <div className="flex items-center gap-1.5">
-                                <span className="text-xs font-semibold truncate">
-                                  {u.display_name}
-                                </span>
-                                {isCurrent && (
-                                  <Check className="w-3.5 h-3.5 text-[#1D4ED8] shrink-0" strokeWidth={2} />
-                                )}
+                                <span className="text-xs font-semibold truncate">{u.display_name}</span>
+                                {isCurrent && <Check className="w-3.5 h-3.5 shrink-0" strokeWidth={2} />}
                               </div>
-                              <p className="text-[11px] text-[#697586] truncate tabular-nums">
-                                {u.goal ||
-                                  (styleText
-                                    ? tx(`Phong cách: ${styleText}`, `Style: ${styleText}`)
-                                    : tx("Sẵn sàng học tập", "Ready to learn"))}
+                              <p className="text-[11px] text-[var(--ink-muted)] truncate tabular-nums">
+                                {u.goal || tx("Sẵn sàng học tập", "Ready to learn")}
                                 {typeof u.learned_count === "number"
                                   ? ` · ${u.learned_count} ${tx("kn", "mastered")}`
                                   : ""}
                               </p>
                             </div>
                             {(u.due_count || 0) > 0 && (
-                              <span className="shrink-0 px-1.5 py-0.5 rounded bg-white border border-[#BFDBFE] text-[#1D4ED8] text-[11px] font-mono tabular-nums">
+                              <span className="shrink-0 px-1.5 py-0.5 rounded bg-[var(--surface-elevated)] border border-[var(--accent-border)] text-[var(--accent-ink)] text-[11px] font-mono tabular-nums">
                                 {u.due_count} {tx("ôn", "due")}
                               </span>
                             )}
@@ -521,9 +1110,8 @@ export const AppHeader: React.FC<AppHeaderProps> = ({
                     })}
                   </ul>
 
-                  {/* Create Profile Form */}
-                  <form onSubmit={handleCreateProfileSubmit} className="pt-2.5 border-t border-[#E2E7F0] space-y-2">
-                    <span className="text-[11px] font-semibold text-[#0B0D12] block">
+                  <form onSubmit={handleCreateProfileSubmit} className="pt-2 border-t border-[var(--border-hairline)] space-y-2">
+                    <span className="text-[11px] font-semibold text-[var(--ink-primary)] block">
                       {tx("Thêm hồ sơ mới", "Add new profile")}
                     </span>
                     <input
@@ -534,7 +1122,7 @@ export const AppHeader: React.FC<AppHeaderProps> = ({
                       value={newProfileName}
                       onChange={(e) => setNewProfileName(e.target.value)}
                       placeholder={tx("VD: Minh Anh (Ôn thi)", "e.g., Alex (Exam Prep)")}
-                      className="w-full px-2.5 py-1.5 rounded-lg bg-[#F8FAFC] border border-[#CBD5E1] text-xs text-[#0B0D12] placeholder-[#525E70] focus:outline-none focus:bg-white focus:border-[#2563EB]"
+                      className="w-full px-2.5 py-1.5 rounded-lg bg-[var(--surface-subtle)] border border-[var(--border-strong)] text-xs text-[var(--ink-primary)] placeholder-[var(--ink-muted)] focus:outline-none focus:border-[#2563EB]"
                     />
                     <div className="flex items-center gap-1.5">
                       <input
@@ -545,12 +1133,12 @@ export const AppHeader: React.FC<AppHeaderProps> = ({
                         value={newProfileGoal}
                         onChange={(e) => setNewProfileGoal(e.target.value)}
                         placeholder={tx("Mục tiêu (tùy chọn)", "Goal (optional)")}
-                        className="flex-1 min-w-0 px-2.5 py-1.5 rounded-lg bg-[#F8FAFC] border border-[#CBD5E1] text-xs text-[#0B0D12] placeholder-[#525E70] focus:outline-none focus:bg-white focus:border-[#2563EB]"
+                        className="flex-1 min-w-0 px-2.5 py-1.5 rounded-lg bg-[var(--surface-subtle)] border border-[var(--border-strong)] text-xs text-[var(--ink-primary)] placeholder-[var(--ink-muted)] focus:outline-none focus:border-[#2563EB]"
                       />
                       <button
                         type="submit"
                         disabled={!newProfileName.trim() || profileBusy}
-                        className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-[#0B0D12] hover:bg-[#1D4ED8] text-white text-[11px] font-semibold whitespace-nowrap disabled:opacity-40 transition-colors"
+                        className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-[var(--ink-primary)] text-[var(--surface-primary)] text-[11px] font-semibold whitespace-nowrap disabled:opacity-40"
                       >
                         <UserPlus className="w-3.5 h-3.5" strokeWidth={1.75} />
                         <span>{tx("Tạo", "Create")}</span>
@@ -558,18 +1146,15 @@ export const AppHeader: React.FC<AppHeaderProps> = ({
                     </div>
                   </form>
 
-                  {profileError && (
-                    <p className="text-[11px] text-[#BE123C]">{profileError}</p>
-                  )}
+                  {profileError && <p className="text-[11px] text-[#BE123C]">{profileError}</p>}
 
-                  {/* Active Profile Actions */}
-                  <div className="pt-2.5 border-t border-[#E2E7F0] flex flex-wrap items-center justify-between gap-2">
+                  <div className="pt-2 border-t border-[var(--border-hairline)] flex flex-wrap items-center justify-between gap-2">
                     {!confirmProfileAction ? (
                       <>
                         <button
                           type="button"
                           onClick={() => setConfirmProfileAction("reset")}
-                          className="inline-flex items-center gap-1 px-2 py-1 rounded-lg bg-[#F8FAFC] hover:bg-[#FFFBEB] border border-[#E2E7F0] text-[11px] text-[#4B5565] hover:text-[#B45309] transition-colors"
+                          className="inline-flex items-center gap-1 px-2 py-1 rounded-lg bg-[var(--surface-subtle)] border border-[var(--border-hairline)] text-[11px] text-[var(--ink-muted)] hover:text-[#B45309]"
                         >
                           <RotateCcw className="w-3 h-3" strokeWidth={1.75} />
                           <span>{tx("Đặt lại tiến độ", "Reset progress")}</span>
@@ -578,7 +1163,7 @@ export const AppHeader: React.FC<AppHeaderProps> = ({
                           <button
                             type="button"
                             onClick={() => setConfirmProfileAction("delete")}
-                            className="inline-flex items-center gap-1 px-2 py-1 rounded-lg bg-[#FFF1F2] hover:bg-[#FFE4E6] border border-[#FECDD3] text-[11px] text-[#BE123C] transition-colors"
+                            className="inline-flex items-center gap-1 px-2 py-1 rounded-lg bg-[#FFF1F2] border border-[#FECDD3] text-[11px] text-[#BE123C]"
                           >
                             <Trash2 className="w-3 h-3" strokeWidth={1.75} />
                             <span>{tx("Xóa hồ sơ", "Delete profile")}</span>
@@ -629,7 +1214,7 @@ export const AppHeader: React.FC<AppHeaderProps> = ({
                           <button
                             type="button"
                             onClick={() => setConfirmProfileAction(null)}
-                            className="px-2 py-0.5 rounded border border-[#E2E7F0] text-[#4B5565]"
+                            className="px-2 py-0.5 rounded border border-[var(--border-hairline)] text-[var(--ink-muted)]"
                           >
                             {tx("Hủy", "Cancel")}
                           </button>
@@ -640,97 +1225,6 @@ export const AppHeader: React.FC<AppHeaderProps> = ({
                 </div>
               )}
             </div>
-
-            {/* Unified System Pulse Popover */}
-            <div className="relative">
-              <button
-                type="button"
-                id="system-pulse-btn"
-                aria-expanded={isSystemMenuOpen}
-                aria-label={tx("Trạng thái hệ thống", "System status")}
-                onClick={() => {
-                  setIsProfileMenuOpen(false);
-                  setIsSystemMenuOpen((prev) => !prev);
-                }}
-                className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border border-[#E2E7F0] bg-white hover:bg-[#F8FAFC] text-[11px] font-medium text-[#0B0D12] transition-colors"
-                title={tx("Kiểm tra kết nối & đồng bộ", "Check connectivity & sync")}
-              >
-                <span className={`w-2 h-2 rounded-full ${pulseDot}`} />
-                <span className="hidden md:inline">{pulseLabel}</span>
-              </button>
-
-              {isSystemMenuOpen && (
-                <div
-                  role="dialog"
-                  aria-label={tx("Trạng thái kết nối hệ thống", "System connectivity status")}
-                  className="absolute right-0 mt-2 w-64 rounded-2xl bg-white border border-[#CBD5E1] shadow-popover z-50 p-3 space-y-2.5"
-                >
-                  <div className="flex items-center justify-between pb-2 border-b border-[#E2E7F0]">
-                    <span className="inline-flex items-center gap-1.5 text-xs font-bold text-[#0B0D12]">
-                      <Activity className="w-3.5 h-3.5 text-[#1D4ED8]" strokeWidth={1.75} />
-                      <span>{tx("Trạng thái hệ thống", "System Status")}</span>
-                    </span>
-                    <button
-                      type="button"
-                      aria-label={tx("Đóng trạng thái hệ thống", "Close system status")}
-                      onClick={() => setIsSystemMenuOpen(false)}
-                      className="p-1 rounded-lg text-[#697586] hover:text-[#0B0D12]"
-                    >
-                      <X className="w-3.5 h-3.5" strokeWidth={1.75} />
-                    </button>
-                  </div>
-
-                  <div className="space-y-1.5 text-[11px]">
-                    <div className="flex items-center justify-between py-1">
-                      <span className="inline-flex items-center gap-1.5 text-[#4B5565]">
-                        <Database className="w-3.5 h-3.5" strokeWidth={1.75} />
-                        <span>{tx("Đồ thị tri thức", "Knowledge Graph")}</span>
-                      </span>
-                      <span className="inline-flex items-center gap-1.5 font-medium text-[#0B0D12]">
-                        <span>{neoStyle.tag || tx("Đồng bộ", "Synced")}</span>
-                        <span className={`w-1.5 h-1.5 rounded-full ${neoStyle.dot}`} />
-                      </span>
-                    </div>
-                    <div className="flex items-center justify-between py-1">
-                      <span className="inline-flex items-center gap-1.5 text-[#4B5565]">
-                        <Layers className="w-3.5 h-3.5" strokeWidth={1.75} />
-                        <span>{tx("Bộ nhớ ngữ nghĩa", "Semantic Memory")}</span>
-                      </span>
-                      <span className="inline-flex items-center gap-1.5 font-medium text-[#0B0D12]">
-                        <span>{qdrantStyle.tag || tx("Đồng bộ", "Synced")}</span>
-                        <span className={`w-1.5 h-1.5 rounded-full ${qdrantStyle.dot}`} />
-                      </span>
-                    </div>
-                    <div className="flex items-center justify-between py-1">
-                      <span className="inline-flex items-center gap-1.5 text-[#4B5565]">
-                        <Cpu className="w-3.5 h-3.5" strokeWidth={1.75} />
-                        <span>{tx("Trí tuệ AI", "AI Engine")}</span>
-                      </span>
-                      <span className="inline-flex items-center gap-1.5 font-medium text-[#0B0D12]">
-                        <span>
-                          {health?.components.llm.status === "connected"
-                            ? tx("Sẵn sàng", "Ready")
-                            : tx("Chờ", "Standby")}
-                        </span>
-                        <span className={`w-1.5 h-1.5 rounded-full ${llmStyle.dot}`} />
-                      </span>
-                    </div>
-                  </div>
-
-                  <button
-                    type="button"
-                    onClick={() => {
-                      onRefreshHealth();
-                      onRefreshDocuments();
-                    }}
-                    className="w-full inline-flex items-center justify-center gap-1.5 px-3 py-1.5 rounded-xl bg-[#F8FAFC] hover:bg-[#EFF6FF] border border-[#E2E7F0] text-[11px] font-semibold text-[#0B0D12] hover:text-[#1D4ED8] transition-colors"
-                  >
-                    <RefreshCw className="w-3 h-3" strokeWidth={1.75} />
-                    <span>{tx("Làm mới kết nối", "Refresh Connections")}</span>
-                  </button>
-                </div>
-              )}
-            </div>
           </div>
         </div>
       </header>
@@ -738,34 +1232,34 @@ export const AppHeader: React.FC<AppHeaderProps> = ({
       {/* Multi-Format Upload Modal */}
       {isUploadOpen && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-[#0B0D12]/45 backdrop-blur-sm p-4">
-          <div className="w-full max-w-md rounded-2xl bg-white border border-[#CBD5E1] p-6 shadow-popover relative">
+          <div className="w-full max-w-md rounded-2xl bg-[var(--surface-elevated)] border border-[var(--border-strong)] p-6 shadow-popover relative">
             <button
               type="button"
               onClick={() => setIsUploadOpen(false)}
               aria-label={tx("Đóng hộp thoại nạp tài liệu", "Close upload dialog")}
-              className="absolute top-4 right-4 text-[#697586] hover:text-[#0B0D12] p-1.5 rounded-lg hover:bg-[#F5F7FA] transition-colors"
+              className="absolute top-4 right-4 text-[var(--ink-muted)] hover:text-[var(--ink-primary)] p-1.5 rounded-lg"
             >
               <X className="w-4 h-4" strokeWidth={1.75} />
             </button>
 
             <div className="flex items-center gap-3 mb-5">
-              <div className="w-10 h-10 rounded-xl bg-[#0B0D12] text-white flex items-center justify-center">
+              <div className="w-10 h-10 rounded-xl bg-[var(--ink-primary)] text-[var(--surface-primary)] flex items-center justify-center">
                 <Upload className="w-5 h-5" strokeWidth={1.75} />
               </div>
               <div>
-                <h3 className="text-base font-bold text-[#0B0D12] tracking-[-0.015em]">
+                <h3 className="text-base font-bold text-[var(--ink-primary)] tracking-[-0.015em]">
                   {tx("Nạp học liệu mới", "Upload Study Material")}
                 </h3>
-                <p className="text-xs text-[#4B5565]">
+                <p className="text-xs text-[var(--ink-muted)]">
                   {tx(
-                    "Hỗ trợ .md, .txt, .pdf, .pptx, .ppt, .docx (tối đa 50MB, mở khóa tức thì)",
-                    "Supports .md, .txt, .pdf, .pptx, .ppt, .docx (max 50MB, instant outline unlock)"
+                    "Hỗ trợ .md, .txt, .pdf, .pptx, .ppt, .docx (tối đa 50MB)",
+                    "Supports .md, .txt, .pdf, .pptx, .ppt, .docx (max 50MB)"
                   )}
                 </p>
               </div>
             </div>
 
-            <div className="border-2 border-dashed border-[#CBD5E1] rounded-xl p-8 text-center hover:border-[#2563EB] hover:bg-[#EFF6FF]/40 transition-all duration-150 ease-[cubic-bezier(0.16,1,0.3,1)] bg-[#F8FAFC] cursor-pointer relative group">
+            <div className="border-2 border-dashed border-[var(--border-strong)] rounded-xl p-8 text-center hover:border-[#2563EB] bg-[var(--surface-subtle)] cursor-pointer relative group">
               <input
                 id="document-upload-input"
                 name="document_upload"
@@ -776,21 +1270,15 @@ export const AppHeader: React.FC<AppHeaderProps> = ({
                 disabled={uploading}
                 className="absolute inset-0 opacity-0 cursor-pointer"
               />
-              <div className="w-11 h-11 rounded-xl bg-white border border-[#E2E7F0] mx-auto mb-3 flex items-center justify-center text-[#1D4ED8] group-hover:-translate-y-0.5 transition-transform duration-150">
+              <div className="w-11 h-11 rounded-xl bg-[var(--surface-elevated)] border border-[var(--border-hairline)] mx-auto mb-3 flex items-center justify-center text-[var(--accent-ink)]">
                 <Upload className="w-5 h-5" strokeWidth={1.75} />
               </div>
-              <p className="text-sm font-semibold text-[#0B0D12] mb-1">
+              <p className="text-sm font-semibold text-[var(--ink-primary)] mb-1">
                 {uploading
-                  ? tx(
-                      "Đang phân tích cấu trúc & khởi tạo cây mục lục...",
-                      "Parsing document structure & building outline..."
-                    )
-                  : tx(
-                      "Chọn hoặc kéo thả tài liệu vào đây",
-                      "Choose or drag a document here"
-                    )}
+                  ? tx("Đang phân tích cấu trúc & khởi tạo cây mục lục...", "Parsing document structure...")
+                  : tx("Chọn hoặc kéo thả tài liệu vào đây", "Choose or drag a document here")}
               </p>
-              <p className="text-xs text-[#697586]">
+              <p className="text-xs text-[var(--ink-muted)]">
                 {tx(
                   "Hệ thống tách cây 3 cấp và xây dựng Knowledge Graph tự động",
                   "Automatically extracts the 3-tier outline & Knowledge Graph"
@@ -814,6 +1302,17 @@ export const AppHeader: React.FC<AppHeaderProps> = ({
           </div>
         </div>
       )}
+
+      <LLMSettingsModal
+        isOpen={isLLMModalOpen}
+        onClose={() => setIsLLMModalOpen(false)}
+        onConfigChanged={(s: LLMSettingsState) => {
+          setLlmSummary({
+            model: s.active_model,
+            usableKeys: s.telemetry?.usable_keys ?? 1,
+          });
+        }}
+      />
     </>
   );
 };

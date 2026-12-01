@@ -1,3 +1,4 @@
+import base64
 import json
 import os
 from pathlib import Path
@@ -92,10 +93,11 @@ class SectionExtraction(BaseModel):
 # LOCAL LLM SERVICE ORCHESTRATOR
 # ==========================================
 class LLMService(ILLMService):
-    def __init__(self, llm: Any, chat_llm: Any):
-        """Initialize the service using injected LLM instances."""
+    def __init__(self, llm: Any, chat_llm: Any, key_pool: Optional[Any] = None):
+        """Initialize the service using injected LLM instances and optional rotating key pool."""
         self.llm = llm
         self.chat_llm = chat_llm
+        self.key_pool = key_pool
 
     def _extract_json_from_text(self, text: str) -> str:
         """Delegate JSON object extraction to runtime.protocols with array fallback."""
@@ -389,7 +391,8 @@ class LLMService(ILLMService):
             return None
 
         client = getattr(self, "_vision_client", None)
-        if client is None:
+        use_key_pool = client is None and getattr(self, "key_pool", None) is not None
+        if client is None and not use_key_pool:
             api_key = str(
                 getattr(settings, "google_api_key", "")
                 or os.environ.get("GOOGLE_API_KEY", "")
@@ -467,21 +470,87 @@ rich_markdown, figures, main_entities, teaching_beats, knowledge_graph, qa_pairs
 
             provider = str(getattr(settings, "llm_provider", "gemini") or "gemini").lower()
             configured_model = str(getattr(settings, "llm_model_name", "") or "").strip()
-            model_name = configured_model if (provider == "gemini" and configured_model) else "gemini-2.5-flash"
+            model_name = configured_model if (provider == "gemini" and configured_model) else "gemini-4-hydrogen"
 
-            config = types.GenerateContentConfig(
-                response_mime_type="application/json",
-                temperature=0.0,
-            )
-            response = execute_with_rate_limit_and_retry(
-                lambda: client.models.generate_content(
-                    model=model_name,
-                    contents=parts,
-                    config=config,
-                ),
-                op_name=f"gemini_vision:{model_name}",
-            )
-            raw_text = str(getattr(response, "text", "") or "")
+            raw_text = ""
+            if use_key_pool:
+                ing_prov, ing_mod = self.key_pool.resolve_role_target("ingestion")
+                # Direct PyMuPDF pdf_slice_bytes dispatch for OpenAI (GPT-6) & Claude (5.5) when selected
+                if ing_prov in {"openai", "claude"} and self.key_pool.count_usable_keys(ing_prov) > 0:
+                    mm_blocks: List[Dict[str, Any]] = []
+                    if pdf_slice_bytes:
+                        mm_blocks.append({
+                            "type": "file",
+                            "source_type": "base64",
+                            "mime_type": "application/pdf",
+                            "data": base64.b64encode(pdf_slice_bytes).decode("ascii"),
+                            "filename": f"slice_p{start_page}.pdf",
+                        })
+                    for img_path in (image_paths or [])[:4]:
+                        p_obj = Path(img_path)
+                        if p_obj.exists() and p_obj.is_file():
+                            suf = p_obj.suffix.lower().lstrip(".") or "png"
+                            m_type = "image/jpeg" if suf in {"jpg", "jpeg"} else f"image/{suf}"
+                            b64_img = base64.b64encode(p_obj.read_bytes()).decode("ascii")
+                            mm_blocks.append({"type": "image_url", "image_url": {"url": f"data:{m_type};base64,{b64_img}"}})
+                    mm_blocks.append({"type": "text", "text": prompt})
+                    lc_res = self.llm.invoke([("human", mm_blocks)])
+                    raw_text = coerce_text_content(lc_res)
+                else:
+                    config = types.GenerateContentConfig(
+                        response_mime_type="application/json",
+                        temperature=0.0,
+                    )
+                    response = self.key_pool.execute_gemini_genai(
+                        lambda pooled_client, pooled_model: pooled_client.models.generate_content(
+                            model=ing_mod if ing_prov == "gemini" else pooled_model,
+                            contents=parts,
+                            config=config,
+                        ),
+                        op_name="gemini_vision_pool",
+                    )
+                    if response is not None:
+                        raw_text = str(getattr(response, "text", "") or "")
+                    elif self.key_pool.vision_fallback_enabled:
+                        # Borrow OpenAI / Claude for PDF slice extraction when no Gemini key is configured
+                        for fb_prov in ("openai", "claude"):
+                            if self.key_pool.count_usable_keys(fb_prov) > 0:
+                                from orchestrator.key_pool import PROVIDER_CATALOG, build_raw_langchain_model
+
+                                fb_mod = PROVIDER_CATALOG[fb_prov]["default_model"]
+                                mm_blocks_fb: List[Dict[str, Any]] = []
+                                if pdf_slice_bytes:
+                                    mm_blocks_fb.append({
+                                        "type": "file",
+                                        "source_type": "base64",
+                                        "mime_type": "application/pdf",
+                                        "data": base64.b64encode(pdf_slice_bytes).decode("ascii"),
+                                        "filename": f"slice_p{start_page}.pdf",
+                                    })
+                                mm_blocks_fb.append({"type": "text", "text": prompt})
+                                fb_res = self.key_pool.execute_with_pool(
+                                    fb_prov,
+                                    lambda slot, p=fb_prov, m=fb_mod: build_raw_langchain_model(
+                                        provider=p, model_name=m, api_key=slot.api_key, temperature=0.0, max_tokens=4096, json_mode=True
+                                    ).invoke([("human", mm_blocks_fb)]),
+                                    op_name=f"{fb_prov}_pdf_slice_fallback",
+                                )
+                                raw_text = coerce_text_content(fb_res)
+                                break
+            else:
+                config = types.GenerateContentConfig(
+                    response_mime_type="application/json",
+                    temperature=0.0,
+                )
+                response = execute_with_rate_limit_and_retry(
+                    lambda: client.models.generate_content(
+                        model=model_name,
+                        contents=parts,
+                        config=config,
+                    ),
+                    op_name=f"gemini_vision:{model_name}",
+                )
+                raw_text = str(getattr(response, "text", "") or "")
             if not raw_text:
                 return None
 

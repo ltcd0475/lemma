@@ -1,41 +1,47 @@
-# Your-Learning — Gia Sư AI Tương Tác & Không Gian Môn Học Hợp Nhất
+# Your-Learning — Không Gian Học Tương Tác & Gia Sư AI
 
 [English](../README.md) | **Tiếng Việt**
 
-**Your-Learning** biến các tài liệu rời rạc (`.pdf`, `.pptx`, `.ppt`, `.docx`, `.md`) thành một lớp học tương tác, nơi gia sư riêng giảng bài trên bảng sống, chấm nháp từng bước và theo dõi sát những gì bạn thực sự hiểu.
+**Your-Learning** hợp nhất giáo trình, slide và bài tập (`.pdf`, `.pptx`, `.ppt`, `.docx`, `.md`, `.txt`) thành một studio học tập nơi gia sư AI giảng theo đúng nhịp đọc của bạn, dựng mô phỏng toán học trực quan, chấm nháp mực đỏ bằng SymPy và lên lịch ôn tập theo đồ thị kiến thức.
+
+![Your-Learning — Không Gian Học Tương Tác Toàn Màn Hình](../promo/your-learning-promo.gif)
 
 ---
 
 ## Điểm Nổi Bật
 
-- Tải chung slide, giáo trình và bài tập để học trên một giáo án hợp nhất không lặp lại kiến thức.
-- Gia sư giảng từng bước trên bảng phấn sống cùng công thức, hình vẽ từ sách và mô phỏng tương tác.
-- Ngắt lời bất cứ lúc nào để khoanh trang sách hay hỏi rẽ nhánh rồi quay lại đúng dòng đang học.
-- Tự viết công thức và vẽ tay trên giấy nháp riêng để được chấm sửa từng bước bằng toán học chính xác.
-- Gia sư tự nhận ra lúc bạn đang bí, nhớ lỗi sai qua nhiều ngày và ưu tiên ôn lại phần gốc bị hổng.
-- Chuyển đổi tức thì giữa tiếng Anh và tiếng Việt mà vẫn giữ nguyên mục lục cùng thuật ngữ gốc của sách.
+- **Giáo Án Hợp Nhất:** Gộp nhiều tài liệu thành một mục lục 3 cấp duy nhất không trùng lặp, kèm hình trích xuất `250 DPI`.
+- **Trải Nghiệm Trái ↔ Phải Theo Nhịp Đọc:** Giảng lý thuyết gọn bên trái; công thức KaTeX, hình sách, đồ thị và bảng vết chỉ mở trên bảng khi bạn bấm bước tiếp.
+- **Magic Lens 250 DPI & Hỏi Rẽ Nhánh:** Khoanh bất kỳ vùng nào trên trang PDF để hỏi rẽ nhánh hoặc ghim lên bảng, sau đó quay lại đúng bước đang học.
+- **Sandbox Mô Phỏng Trực Tiếp:** Nhúng phòng thí nghiệm HTML5 tương tác ngay trên bảng chứng minh để kéo thanh trượt và quan sát công thức đổi tức thì.
+- **Chấm Nháp Mực Đỏ & SymPy:** Kiểm tra từng dòng lời giải gõ KaTeX và nét khoanh mực đỏ bằng toán học ký hiệu (`SymPy`).
+- **Graph-FSRS & Hồ Sơ Độc Lập:** Theo dõi điểm vững / hổng trên Đồ thị Khái niệm, lên lịch ôn tập ưu tiên nền tảng gốc và tách riêng tiến độ từng học viên.
+- **Pool Đa Key, 5 Theme Dịu Mắt & Song Ngữ:** Luân chuyển nhiều API key qua Gemini, OpenAI, Claude, DeepSeek, Groq và Ollama local; đổi `EN` / `VI` tức thì; hỗ trợ 5 theme giảm chói (Soft Mist, Sage Green, Warm Ivory, Slate Charcoal, Deep Dark).
 
 ---
 
-## Chạy Nhanh Trong 3 Bước
+## Chạy Nhanh
 
-**Yêu cầu:** `Python 3.11+`, `Node.js 20+` *(Docker là tùy chọn — có thể chạy hoàn toàn bằng lưu trữ local)*.
+**Yêu cầu:** `Python 3.11+`, `Node.js 20+` *(Docker là tùy chọn — hệ thống tự lưu trữ local)*.
 
-### 1. Tạo file `.env` ở thư mục gốc
+### 1. Cấu hình `.env`
 
-Khuyên dùng **Google Gemini** để dùng trọn vẹn phân tích PDF đa phương thức (hình vẽ, công thức, bố cục nhiều cột):
+Tạo file `.env` ở thư mục gốc. Khuyên dùng **Google Gemini** để phân tích PDF đa phương thức đầy đủ:
 
 ```env
 LLM_PROVIDER=gemini
-LLM_MODEL_NAME=gemini-2.5-flash
-GOOGLE_API_KEY=your_google_api_key_here
+LLM_MODEL_NAME=gemini-3.5-flash
+GOOGLE_API_KEY=your_api_key_1,your_api_key_2
 
-# Tự động giới hạn 12 RPM cho Gemini Free Tier (đặt 0 nếu dùng Paid Tier)
+# Giới hạn chủ động trên mỗi key cho Gemini Free Tier (đặt 0 nếu dùng Paid Tier)
 LLM_MAX_RPM=12
 LLM_MAX_RETRIES=3
 ```
 
-Hoặc chạy local hoàn toàn bằng **Ollama** (cũng hỗ trợ **Groq** / **OpenAI**):
+> [!TIP]
+> **Thêm Nhiều API Keys & Pool Xoay Vòng Trực Tiếp:** Ngăn cách nhiều key bằng dấu phẩy trong `.env` (VD: `GOOGLE_API_KEY=key_1,key_2,key_3`) hoặc dán trực tiếp danh sách key ngay trong ứng dụng (**Menu Hồ sơ → `AI & Keys`**). Hệ thống tự cân bằng tải giữa các key đang khỏe, tự cách ly key chạm ngưỡng `429` mà không làm gián đoạn bài học, phân tán xử lý tài liệu song song qua nhiều key, và cho phép đổi hoặc tách riêng model giữa **Gemini**, **OpenAI**, **Claude**, **DeepSeek**, **Groq** và **Ollama**.
+
+Hoặc chạy hoàn toàn local với **Ollama**:
 
 ```env
 LLM_PROVIDER=ollama
@@ -69,21 +75,21 @@ npm install
 npm run dev
 ```
 
-Mở **`http://localhost:5173`** trên trình duyệt để bắt đầu học.
+Mở **`http://localhost:5173`** trên trình duyệt.
 
-*(Tùy chọn)* Khởi chạy Qdrant (`:6333`) và Neo4j (`:7474` / `:7687`) bằng Docker nếu muốn đồng bộ với DB container:
+*(Tùy chọn)* Khởi chạy **Qdrant** (`:6333`) và **Neo4j** (`:7474` / `:7687`) bằng Docker nếu muốn dùng DB container:
 ```bash
 docker compose up -d
 ```
 
 ---
 
-## Cách Sử Dụng Thực Tế
+## Quy Trình Học
 
-1. **Tạo Môn học & Nạp tài liệu:** Từ Sảnh chính, tạo Course Workspace rồi tải lên 1 hoặc nhiều file (`.pdf`, `.pptx`, `.docx`, `.md`). Hệ thống tự hợp nhất thành **Giáo án Hợp nhất** kèm hình cắt `250 DPI`.
-2. **Học tương tác trên Bảng sống:** Chọn nhịp **Chuyên sâu** hoặc **Cấp tốc**, theo dõi từng bước trên **Bảng**, mở panel **Giáo trình** để đối chiếu trang hoặc khoanh vùng hỏi (**Magic Lens**); bấm **`✋ Khoan đã Thầy!`** khi cần hỏi rẽ nhánh.
-3. **Thực hành & Chấm nháp:** Trả lời câu hỏi điền khuyết trên bảng, kéo thanh trượt **Mô phỏng**, hoặc mở **`+ Nháp của em`** để gõ KaTeX/vẽ tay rồi bấm **Nhờ Thầy chấm nháp**.
-4. **Theo dõi Bản đồ & Ôn tập:** Mở tab **Bản đồ** để kiểm tra khái niệm đã vững / đang hổng và ôn thẻ đến hạn ở tab **Ôn tập** (Graph-FSRS).
+1. **Tạo Khóa Học:** Tạo workspace mới từ Hub và tải lên một hoặc nhiều học liệu (`.pdf`, `.pptx`, `.ppt`, `.docx`, `.md`, `.txt`) để hợp nhất giáo án.
+2. **Đọc & Mở Bảng Theo Nhịp:** Bấm **`Teach Deep Dive`** (`Deep` hoặc `Express`), đọc lý thuyết bên trái rồi bấm **`Open Board Walkthrough`** để đi qua từng bước chứng minh và checkpoint.
+3. **Khoanh Sách, Mô Phỏng & Viết Nháp:** Dùng **`Text → Crop PDF`** để khoanh vùng công thức/hình vẽ qua Magic Lens, mở **`Explore Simulation`** để thử tham số trực tiếp, hoặc bấm **`+ My Pad → Pen → Grade Scratchpad`** để được chấm nháp từng bước bằng SymPy.
+4. **Theo Dõi & Ôn Tập:** Xem mức nắm vững trên tab **`Graph`** và hoàn thành thẻ đến hạn trong **`Review → FSRS Review`**.
 
 ---
 
@@ -94,45 +100,46 @@ flowchart LR
     UI["Frontend (React 19 + Vite 8 :5173)"] <-->|"REST & WebSocket"| API["FastAPI Backend (:8000)"]
     API --> Facade["LearningApplication Facade"]
     Facade --> Ingest["DocumentRouter & SyllabusMerger"]
-    Facade --> Runtime["Multi-Agent Runtime + SymPy Sandbox"]
-    Ingest --> Limiter["Global RPM Limiter & Smart Retry"]
-    Runtime --> Limiter
+    Facade --> Runtime["Professor / Simulation / Critic Agents + SymPy"]
+    Ingest --> Pool["Multi-Provider Key Pool & RPM Limiter"]
+    Runtime --> Pool
     Facade --> Store["Dual-Mode Qdrant + Neo4j / Local Disk"]
 ```
 
 ```text
 your-learning/
 ├── main.py                        # Entrypoint khởi chạy FastAPI (:8000)
-├── api/                           # REST endpoints & WebSocket streaming
-├── application/                   # Facade điều phối, Progressive Ingestion & CourseSyllabusBuilder
-├── agents/                        # ProfessorAgent (bài giảng Socratic & Bảng sống DSL)
+├── api/                           # REST endpoints, WebSocket streaming & API cấu hình key LLM
+├── application/                   # Facade điều phối, Progressive Ingestion & SyllabusMerger
+├── agents/                        # Professor, Simulation & Critic agents + Living Board DSL
 ├── runtime/                       # Multi-agent engine, Call-Stack, SymPy Sandbox & Sleep Consolidator
-├── orchestrator/                  # LLMFactory, Multimodal Vision Service & Global RPM RateLimiter
+├── orchestrator/                  # KeyPoolManager đa nhà cung cấp, Rate Limiter & Vision Service
 ├── database/                      # DocumentRouter, PageValidator, AssetStore, EntityResolver, Qdrant & Neo4j
 ├── core/                          # Settings container, schemas, i18n & Graph-FSRS scheduler
 ├── config/                        # Cấu hình Pydantic Settings (.env)
 ├── frontend/                      # Giao diện React 19 + TypeScript + Tailwind + KaTeX (:5173)
-├── docs/                          # Toàn bộ tài liệu kỹ thuật, UI spec, World Model & Base Limits A-Z
+├── docs/                          # Kiến trúc kỹ thuật, UI spec, World Model & Base Limits A-Z
+├── promo/                         # GIF minh họa cho GitHub
 └── tests/                         # Bộ kiểm thử unit & integration
 ```
 
 ---
 
-## Kiểm Thử & Tài Liệu Liên Quan
+## Kiểm Thử & Tài Liệu
 
 - **Kiểm thử Backend (chạy độc lập không cần Docker hay API key):**
   ```bash
   pytest tests/unit -q
   ```
-- **Kiểm tra Frontend:**
+- **Kiểm tra & build Frontend:**
   ```bash
   cd frontend
   npm run lint && npm run build
   ```
-- **Kiểm tra trạng thái hệ thống & Rate Limiter:** `GET http://localhost:8000/api/health`
-- **Tài liệu mở rộng:**
+- **Trạng thái hệ thống & Rate Limiter:** `GET http://localhost:8000/api/health`
+- **Tài liệu liên quan:**
+  - [English README](../README.md)
   - [Giới hạn hệ thống Base & Cách giải quyết (A–Z)](./base_limitations_and_solutions.md)
-  - [Bản tiếng Anh (English README)](../README.md)
   - [Kiến trúc chi tiết & Handover dự án](./HANDOVER.md)
   - [Đặc tả giao diện UI (DESIGN.md)](./DESIGN.md)
   - [Lộ trình nghiên cứu Learner World Model](./world-model/01_roadmap_v1_and_v2_pro_notes.md)

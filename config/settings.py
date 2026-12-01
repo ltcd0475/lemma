@@ -28,10 +28,12 @@ class Settings(BaseSettings):
     qa_top_p: float = Field(default=0.7)
     qa_max_token: int = Field(default=2048)
 
-    # API Keys for Cloud Deployment
+    # API Keys for Cloud Deployment (single key or comma-separated keys)
     groq_api_key: str = Field(default="")
     google_api_key: str = Field(default="")
     openai_api_key: str = Field(default="")
+    anthropic_api_key: str = Field(default="")
+    deepseek_api_key: str = Field(default="")
 
     # Qdrant Vector DB Configuration
     qdrant_host: str = Field(default="localhost")
@@ -45,7 +47,7 @@ class Settings(BaseSettings):
     neo4j_password: str = Field(default="ExpertMentor2026")
 
     # Multi-Agent Runtime Configuration
-    critic_enabled: bool = Field(default=False)
+    critic_enabled: bool = Field(default=True)
     stream_agent_outputs: bool = Field(default=True)
     local_data_dir: str = Field(default="data")
 

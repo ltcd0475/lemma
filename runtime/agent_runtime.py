@@ -171,6 +171,17 @@ class MultiAgentRuntime:
             except Exception as exc:
                 print(f"[!] Failed to clear lesson session from graph_db: {exc}")
 
+    def clear_user_sessions(self, user_id: str) -> None:
+        """Evict all in-memory sessions and pending sleep timers for a user."""
+        clean_uid = str(user_id or "").strip()
+        if not clean_uid:
+            return
+        prefix = f"{clean_uid}::"
+        for key in [k for k in list(self._local_sessions.keys()) if k.startswith(prefix)]:
+            self._local_sessions.pop(key, None)
+        if self.sleep_consolidator is not None and hasattr(self.sleep_consolidator, "cancel_user_timers"):
+            self.sleep_consolidator.cancel_user_timers(clean_uid)
+
     def _save_session(
         self,
         *,
@@ -378,6 +389,7 @@ class MultiAgentRuntime:
         out["board_state"] = blackboard.artifacts.get("board_state")
         out["call_stack"] = call_stack_public
         out["active_frame"] = active_frame
+        out["section_agenda"] = list(blackboard.artifacts.get("section_agenda") or [])
         return out
 
     def pop_side_frame(
@@ -479,6 +491,420 @@ class MultiAgentRuntime:
             "return to main lesson",
         )
         return any(p in low for p in phrases)
+
+    def _apply_playhead_truncation(
+        self,
+        blackboard: BlackboardState,
+        playhead_commit: Optional[Dict[str, Any]],
+    ) -> bool:
+        """Truncate Frame 0 assistant history & board_state strictly to the learner's playhead A."""
+        if not isinstance(playhead_commit, dict) or not playhead_commit.get("truncated"):
+            return False
+
+        main_frame = self._ensure_main_frame(blackboard)
+        committed_text = str(playhead_commit.get("committed_text") or "").strip()
+        committed_ids = {
+            str(x).strip()
+            for x in (playhead_commit.get("committed_board_ids") or [])
+            if str(x).strip()
+        }
+        visible_bs = playhead_commit.get("visible_board_state")
+        incoming_tail = [
+            dict(item) if isinstance(item, dict) else {"summary": str(item)}
+            for item in (playhead_commit.get("unspoken_tail") or [])
+            if item
+        ]
+
+        if main_frame.messages and main_frame.messages[-1].get("role") == "assistant":
+            if committed_text:
+                main_frame.messages[-1]["content"] = committed_text
+            else:
+                main_frame.messages.pop()
+
+        if blackboard.agent_messages and getattr(blackboard.agent_messages[-1], "agent_name", "") == "professor":
+            if committed_text:
+                blackboard.agent_messages[-1].content = committed_text
+            else:
+                blackboard.agent_messages.pop()
+
+        cur_board = blackboard.artifacts.get("board_state")
+        server_tail_items: List[Dict[str, Any]] = []
+        keep_ids = set(committed_ids)
+        if not keep_ids and isinstance(visible_bs, dict):
+            vis_active = str(visible_bs.get("active_sheet_id") or "")
+            for vsh in visible_bs.get("sheets") or []:
+                if vis_active and str(vsh.get("sheet_id") or "") != vis_active:
+                    continue
+                for vit in vsh.get("items") or []:
+                    if vit.get("id"):
+                        keep_ids.add(str(vit["id"]).strip())
+        if isinstance(cur_board, dict) and isinstance(cur_board.get("sheets"), list):
+            active_cur_sid = str(cur_board.get("active_sheet_id") or "")
+            for csh in cur_board.get("sheets") or []:
+                if active_cur_sid and str(csh.get("sheet_id") or "") != active_cur_sid:
+                    continue
+                for cit in csh.get("items") or []:
+                    if cit.get("source_kind") == "student":
+                        continue
+                    cid = str(cit.get("id") or "").strip()
+                    if cid and cid not in keep_ids and not cid.startswith("blank_step_"):
+                        c_title = str(cit.get("title") or cit.get("latex") or cit.get("op") or "").strip()[:70]
+                        c_narr = str(cit.get("narration") or "").strip()[:80]
+                        server_tail_items.append(
+                            {
+                                "id": cid,
+                                "op": str(cit.get("op") or ""),
+                                "title": c_title,
+                                "summary": f"[{cit.get('op')}] {c_title}" + (f" — {c_narr}" if c_narr else ""),
+                            }
+                        )
+
+        if isinstance(visible_bs, dict) and isinstance(visible_bs.get("sheets"), list) and visible_bs["sheets"]:
+            student_items_by_sheet: Dict[str, List[Dict[str, Any]]] = {}
+            if isinstance(cur_board, dict):
+                for sh in cur_board.get("sheets") or []:
+                    sid = str(sh.get("sheet_id") or "")
+                    st_items = [it for it in (sh.get("items") or []) if it.get("source_kind") == "student"]
+                    if sid and st_items:
+                        student_items_by_sheet[sid] = st_items
+            adopted = json.loads(json.dumps(visible_bs, ensure_ascii=False))
+            for sh in adopted.get("sheets") or []:
+                sid = str(sh.get("sheet_id") or "")
+                existing_ids = {str(it.get("id") or "") for it in (sh.get("items") or [])}
+                for st_it in student_items_by_sheet.get(sid, []):
+                    if str(st_it.get("id") or "") not in existing_ids:
+                        sh.setdefault("items", []).append(st_it)
+            blackboard.artifacts["board_state"] = adopted
+        elif isinstance(cur_board, dict) and isinstance(cur_board.get("sheets"), list):
+            active_sid = str(cur_board.get("active_sheet_id") or "")
+            for sh in cur_board.get("sheets") or []:
+                if active_sid and str(sh.get("sheet_id") or "") != active_sid:
+                    continue
+                sh["items"] = [
+                    it for it in (sh.get("items") or [])
+                    if it.get("source_kind") == "student" or str(it.get("id") or "") in committed_ids
+                ]
+            blackboard.artifacts["board_state"] = cur_board
+
+        if incoming_tail or server_tail_items:
+            existing_tail = [
+                dict(t) if isinstance(t, dict) else {"summary": str(t)}
+                for t in (blackboard.artifacts.get("unspoken_tail") or [])
+            ]
+            merged: List[Dict[str, Any]] = []
+            seen_keys: set[str] = set()
+            for item in incoming_tail + server_tail_items + existing_tail:
+                key = str(item.get("id") or item.get("summary") or item.get("title") or "").strip()
+                if not key or key in seen_keys:
+                    continue
+                seen_keys.add(key)
+                merged.append(item)
+                if len(merged) >= 8:
+                    break
+            blackboard.artifacts["unspoken_tail"] = merged
+
+        last_meta = blackboard.artifacts.get("_last_beat_meta")
+        if isinstance(last_meta, dict) and last_meta.get("lesson_complete") and (incoming_tail or server_tail_items):
+            last_meta["lesson_complete"] = False
+            blackboard.artifacts["_last_beat_meta"] = last_meta
+        return True
+
+    @staticmethod
+    def _classify_barge_in_route(
+        query: str,
+        blackboard: BlackboardState,
+    ) -> Literal["inline_main", "side_pad"]:
+        if len(blackboard.call_stack) > 1 and blackboard.call_stack[-1].frame_type == "side":
+            return "side_pad"
+        if has_cross_doc_intent(query) or has_cross_course_intent(query):
+            return "side_pad"
+        low = str(query or "").strip().lower()
+        side_cues = (
+            "nháp phụ",
+            "nhánh phụ",
+            "side pad",
+            "side branch",
+            "ôn lại kiến thức nền",
+            "review prerequisites",
+            "chương trước",
+            "mục trước",
+            "previous chapter",
+            "earlier section",
+        )
+        if any(cue in low for cue in side_cues):
+            return "side_pad"
+        return "inline_main"
+
+    def _seed_section_agenda(
+        self,
+        blackboard: BlackboardState,
+        raw_beats: List[Dict[str, Any]],
+        anchor_nodes: List[str],
+        lang: str,
+    ) -> None:
+        if blackboard.artifacts.get("section_agenda"):
+            return
+        agenda: List[Dict[str, Any]] = []
+        if raw_beats:
+            for idx, b in enumerate(raw_beats):
+                title = self._resolve_beat_title(b, lang, idx + 1)
+                if title:
+                    agenda.append({"id": f"beat_{idx + 1}", "topic": title, "covered": idx == 0})
+        else:
+            for idx, node in enumerate(anchor_nodes[:8]):
+                clean_n = str(node or "").strip()
+                if clean_n:
+                    agenda.append({"id": f"node_{idx + 1}", "topic": clean_n, "covered": False})
+        if agenda:
+            blackboard.artifacts["section_agenda"] = agenda
+
+    @staticmethod
+    def _format_unspoken_tail_hint(blackboard: BlackboardState, lang: str) -> str:
+        tail = list(blackboard.artifacts.get("unspoken_tail") or [])
+        if not tail:
+            return ""
+        items_desc = "; ".join(
+            str(t.get("summary") or t.get("title") or t.get("id") or "").strip()
+            for t in tail[:5]
+            if isinstance(t, dict)
+        ).strip("; ")
+        if not items_desc:
+            return ""
+        return tr(
+            lang,
+            f" Hãy nối tiếp mượt mà ngay từ phần kế hoạch chưa giảng ({items_desc}) mà không lặp lại bước đã chiếu.",
+            f" Seamlessly continue directly from the unshown planned steps ({items_desc}) without repeating already shown lines.",
+        )
+
+    @staticmethod
+    def _is_continue_confirmation(query: str) -> bool:
+        low = str(query or "").strip().lower()
+        cues = (
+            "hiểu rồi",
+            "rõ rồi",
+            "tiếp đi",
+            "đi tiếp",
+            "tiếp tục",
+            "ok thầy",
+            "got it",
+            "makes sense",
+            "continue",
+            "go on",
+            "keep going",
+            "next step",
+            "ready",
+        )
+        return len(low) <= 90 and any(c in low for c in cues)
+
+    @staticmethod
+    def _is_confusion_question(query: str) -> bool:
+        low = str(query or "").strip().lower()
+        if "?" in low:
+            return True
+        cues = (
+            "tại sao",
+            "vì sao",
+            "chưa hiểu",
+            "không hiểu",
+            "làm sao",
+            "nghĩa là gì",
+            "why ",
+            "how come",
+            "what does",
+            "confused",
+            "don't get",
+            "dont get",
+            "wait",
+        )
+        return any(c in low for c in cues)
+
+    def _reconcile_unspoken_tail_after_turn(
+        self,
+        blackboard: BlackboardState,
+        query: str,
+        result_meta: Dict[str, Any],
+        content: str,
+    ) -> None:
+        tail = list(blackboard.artifacts.get("unspoken_tail") or [])
+        board_actions = list(result_meta.get("board_actions") or [])
+        primary_ops = {
+            "write_eq",
+            "transform_eq",
+            "plot_math",
+            "vector_space",
+            "diagram_flow",
+            "matrix_op",
+            "trace_step",
+            "fill_blank",
+        }
+        has_new_steps = any(
+            isinstance(act, dict)
+            and act.get("op") in primary_ops
+            and not str(act.get("insert_after") or "").strip()
+            for act in board_actions
+        )
+        emitted_ids = {
+            str(act.get("id") or "").strip()
+            for act in board_actions
+            if isinstance(act, dict) and act.get("id")
+        }
+
+        if result_meta.get("lesson_complete"):
+            blackboard.artifacts["unspoken_tail"] = []
+        elif tail:
+            if self._is_continue_confirmation(query) and not self._is_confusion_question(query):
+                blackboard.artifacts["unspoken_tail"] = []
+            elif has_new_steps:
+                remaining: List[Dict[str, Any]] = []
+                low_all = f"{content} " + " ".join(
+                    str(a.get("title") or a.get("latex") or a.get("narration") or "")
+                    for a in board_actions if isinstance(a, dict)
+                )
+                low_all = low_all.lower()
+                for t in tail:
+                    if not isinstance(t, dict):
+                        continue
+                    tid = str(t.get("id") or "").strip()
+                    t_sum = str(t.get("summary") or t.get("title") or "").strip().lower()
+                    if tid and tid in emitted_ids:
+                        continue
+                    tokens = [w for w in t_sum.replace("$", "").split() if len(w) >= 4]
+                    overlap = sum(1 for w in tokens if w in low_all)
+                    if tokens and overlap >= max(1, len(tokens) // 2):
+                        continue
+                    remaining.append(t)
+                blackboard.artifacts["unspoken_tail"] = remaining if len(board_actions) < 2 else []
+
+        agenda = list(blackboard.artifacts.get("section_agenda") or [])
+        if agenda:
+            if result_meta.get("lesson_complete"):
+                for item in agenda:
+                    if isinstance(item, dict):
+                        item["covered"] = True
+            else:
+                low_txt = content.lower()
+                for item in agenda:
+                    if isinstance(item, dict) and not item.get("covered"):
+                        topic_words = [w for w in str(item.get("topic") or "").lower().split() if len(w) >= 4]
+                        if topic_words and sum(1 for w in topic_words if w in low_txt) >= max(1, len(topic_words) // 2):
+                            item["covered"] = True
+            blackboard.artifacts["section_agenda"] = agenda
+
+    def _prepare_inline_barge_in_task(
+        self,
+        *,
+        session: Dict[str, Any],
+        blackboard: BlackboardState,
+        query: str,
+        annotated_image_b64: str = "",
+        figure_id: str = "",
+        focused_element_id: str = "",
+        widget_state: Optional[Dict[str, Any]] = None,
+    ) -> Tuple[PedagogicalStackFrame, AgentTask]:
+        main_frame = self._ensure_main_frame(blackboard)
+        main_frame.messages.append({"role": "user", "content": query})
+        extra_inst = ""
+        if widget_state:
+            extra_inst += f"\n[LIVE SIMULATION STATE]: {json.dumps(widget_state, ensure_ascii=False)[:600]}"
+        if figure_id:
+            extra_inst += f"\n[ACTIVE FIGURE]: {figure_id}"
+        task = AgentTask(
+            task_id=f"inline_barge_{uuid.uuid4().hex[:6]}",
+            agent_name="professor",
+            instruction=f"{query}{extra_inst}",
+            requires_critic=False,
+            metadata={
+                "mode": "inline_barge_in",
+                "focused_element_id": focused_element_id,
+                "annotated_image_b64": annotated_image_b64,
+                "figure_id": figure_id,
+                "interactive": True,
+                "language": blackboard.language,
+            },
+        )
+        return main_frame, task
+
+    def _finalize_inline_barge_in_turn(
+        self,
+        *,
+        user_id: str,
+        target_file: str,
+        target_section: str,
+        session: Dict[str, Any],
+        blackboard: BlackboardState,
+        main_frame: PedagogicalStackFrame,
+        query: str,
+        result: Any,
+    ) -> Dict[str, Any]:
+        meta = dict(result.message.metadata or {})
+        meta["frame_type"] = "main"
+        content = str(result.message.content or "")
+        if content.strip():
+            main_frame.messages.append({"role": "assistant", "content": content})
+            self.compact_frame_if_needed(main_frame, blackboard)
+
+        self._reconcile_unspoken_tail_after_turn(blackboard, query, meta, content)
+        board_actions = list(meta.get("board_actions") or [])
+        pending_blank = session.get("pending_blank")
+        if isinstance(pending_blank, dict) and pending_blank.get("id"):
+            pb_id = str(pending_blank["id"])
+            cur_bs = blackboard.artifacts.get("board_state") or {}
+            still_visible = any(
+                str(it.get("id") or "") == pb_id
+                for sh in (cur_bs.get("sheets") or [])
+                for it in (sh.get("items") or [])
+            )
+            if not still_visible:
+                pending_blank = None
+        for act in reversed(board_actions):
+            if isinstance(act, dict) and act.get("op") == "fill_blank":
+                pending_blank = act
+                break
+        ckpt_dir = meta.get("checkpoint")
+        if isinstance(ckpt_dir, dict) and isinstance(ckpt_dir.get("blank"), dict):
+            pending_blank = normalize_board_action({"op": "fill_blank", **ckpt_dir["blank"]}, idx=95) or pending_blank
+
+        updated_session = dict(session)
+        updated_session["status"] = "WAITING_SOCRATIC"
+        updated_session["board_state"] = blackboard.artifacts.get("board_state")
+        updated_session["pending_blank"] = pending_blank
+        if isinstance(ckpt_dir, dict) and ckpt_dir.get("question"):
+            updated_session["pending_question"] = str(ckpt_dir["question"])
+        updated_session["blackboard_json"] = blackboard.model_dump_json()
+        self._save_session(
+            user_id=user_id,
+            target_file=target_file,
+            target_section=target_section,
+            session_data=updated_session,
+            paused_concept=str(updated_session.get("paused_concept") or ""),
+        )
+        public_session = self._build_public_session(updated_session, blackboard)
+        visual_actions = [
+            b["visual_action"]
+            for b in (meta.get("visual_beats") or [])
+            if isinstance(b, dict) and b.get("visual_action")
+        ]
+        return {
+            "answer": content,
+            "sources": [target_file] if target_file else [],
+            "board_actions": board_actions,
+            "board_state": blackboard.artifacts.get("board_state"),
+            "visual_actions": visual_actions,
+            "stage_directives": list(meta.get("stage_directives") or []),
+            "section_agenda": list(blackboard.artifacts.get("section_agenda") or []),
+            "unspoken_tail_count": len(blackboard.artifacts.get("unspoken_tail") or []),
+            "call_stack": public_session.get("call_stack", []),
+            "active_frame": public_session.get("active_frame"),
+            "session": public_session,
+            "frame_type": "main",
+            "frame_tier": "section",
+            "scope_tier": "section",
+            "scope_label": tr(
+                blackboard.language,
+                f"Bài giảng 1-1 · {target_section or 'Mục hiện tại'}",
+                f"1-on-1 Lesson · {target_section or 'Current Section'}",
+            ),
+        }
 
     def _prepare_side_frame_task(
         self,
@@ -808,6 +1234,48 @@ class MultiAgentRuntime:
             except Exception:
                 pass
 
+    def _load_session_and_truncate(
+        self,
+        *,
+        user_id: str,
+        target_file: str,
+        target_section: str,
+        language: str,
+        board_context: Optional[Dict[str, Any]],
+        playhead_commit: Optional[Dict[str, Any]],
+    ) -> Tuple[Optional[Dict[str, Any]], Optional[BlackboardState], bool]:
+        """Load active LessonSession + BlackboardState and apply playhead prefix truncation if requested."""
+        session = self.get_active_session(
+            user_id=user_id,
+            target_file=target_file,
+            target_section=target_section,
+        )
+        if not isinstance(session, dict) or not session.get("blackboard_json"):
+            return None, None, False
+        blackboard = BlackboardState.model_validate_json(session["blackboard_json"])
+        lang = self._resolve_lang(
+            user_id,
+            language or session.get("language") or getattr(blackboard, "language", "") or "",
+        )
+        blackboard.language = lang
+        blackboard.artifacts["language"] = lang
+        if isinstance(board_context, dict) and board_context.get("sheets") and not isinstance(blackboard.artifacts.get("board_state"), dict):
+            blackboard.artifacts["board_state"] = board_context
+
+        truncated = self._apply_playhead_truncation(blackboard, playhead_commit)
+        if truncated:
+            session = dict(session)
+            session["board_state"] = blackboard.artifacts.get("board_state")
+            session["blackboard_json"] = blackboard.model_dump_json()
+            self._save_session(
+                user_id=user_id,
+                target_file=target_file,
+                target_section=target_section,
+                session_data=session,
+                paused_concept=str(session.get("paused_concept") or ""),
+            )
+        return session, blackboard, truncated
+
     def ask_in_side_frame(
         self,
         *,
@@ -821,14 +1289,47 @@ class MultiAgentRuntime:
         widget_state: Optional[Dict[str, Any]] = None,
         board_context: Optional[Dict[str, Any]] = None,
         language: str = "",
+        playhead_commit: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
-        """Handle mid-lesson side questions, board clicks, ink draws & PDF crops inside Call-Stack Frame 1."""
-        raw_prev = self.get_active_session(user_id=user_id, target_file=target_file, target_section=target_section)
-        pre_blackboard = (
-            BlackboardState.model_validate_json(raw_prev["blackboard_json"])
-            if isinstance(raw_prev, dict) and raw_prev.get("blackboard_json")
-            else None
+        """Handle mid-lesson questions: adaptive inline Frame 0 barge-in OR Call-Stack Frame 1 side pad."""
+        session_0, bb_0, _ = self._load_session_and_truncate(
+            user_id=user_id,
+            target_file=target_file,
+            target_section=target_section,
+            language=language,
+            board_context=board_context,
+            playhead_commit=playhead_commit,
         )
+        if session_0 is None or bb_0 is None:
+            return {"error": "No active lesson session."}
+
+        wants_inline = bool(
+            (playhead_commit and (playhead_commit.get("truncated") or playhead_commit.get("inline_barge_in")))
+            or bb_0.artifacts.get("unspoken_tail")
+        )
+        if wants_inline and self._classify_barge_in_route(query, bb_0) == "inline_main":
+            main_frame, inline_task = self._prepare_inline_barge_in_task(
+                session=session_0,
+                blackboard=bb_0,
+                query=query,
+                annotated_image_b64=annotated_image_b64,
+                figure_id=figure_id,
+                focused_element_id=focused_element_id,
+                widget_state=widget_state,
+            )
+            inline_res = self.agents["professor"].run(inline_task, bb_0)
+            return self._finalize_inline_barge_in_turn(
+                user_id=user_id,
+                target_file=target_file,
+                target_section=target_section,
+                session=session_0,
+                blackboard=bb_0,
+                main_frame=main_frame,
+                query=query,
+                result=inline_res,
+            )
+
+        pre_blackboard = BlackboardState.model_validate_json(session_0["blackboard_json"]) if session_0.get("blackboard_json") else None
         session, blackboard, side_frame, task = self._prepare_side_frame_task(
             user_id=user_id,
             target_file=target_file,
@@ -916,14 +1417,83 @@ class MultiAgentRuntime:
         board_context: Optional[Dict[str, Any]] = None,
         language: str = "",
         cancel_event: Any = None,
+        playhead_commit: Optional[Dict[str, Any]] = None,
     ) -> Iterable[Dict[str, Any]]:
-        """Stream Call-Stack side Q&A or upward-delegate cross-section/global Q&A to Course Trunk (Frame 0)."""
-        raw_prev = self.get_active_session(user_id=user_id, target_file=target_file, target_section=target_section)
-        pre_blackboard = (
-            BlackboardState.model_validate_json(raw_prev["blackboard_json"])
-            if isinstance(raw_prev, dict) and raw_prev.get("blackboard_json")
-            else None
+        """Stream inline Frame 0 1-on-1 barge-in OR Call-Stack side Q&A / Course Trunk delegation."""
+        session_0, bb_0, _ = self._load_session_and_truncate(
+            user_id=user_id,
+            target_file=target_file,
+            target_section=target_section,
+            language=language,
+            board_context=board_context,
+            playhead_commit=playhead_commit,
         )
+        if session_0 is None or bb_0 is None:
+            yield {"type": "error", "message": "No active lesson session."}
+            return
+
+        wants_inline = bool(
+            (playhead_commit and (playhead_commit.get("truncated") or playhead_commit.get("inline_barge_in")))
+            or bb_0.artifacts.get("unspoken_tail")
+        )
+        if wants_inline and self._classify_barge_in_route(query, bb_0) == "inline_main":
+            main_frame, inline_task = self._prepare_inline_barge_in_task(
+                session=session_0,
+                blackboard=bb_0,
+                query=query,
+                annotated_image_b64=annotated_image_b64,
+                figure_id=figure_id,
+                focused_element_id=focused_element_id,
+                widget_state=widget_state,
+            )
+            yield {
+                "type": "status",
+                "agent": "professor",
+                "message": tr(
+                    bb_0.language,
+                    "Thầy đang phản hồi trực tiếp trên mạch bài chính...",
+                    "Adapting lesson response right on the main track...",
+                ),
+            }
+            agent = self.agents["professor"]
+            can_stream = (
+                isinstance(agent, ProfessorAgent)
+                and type(agent).run is ProfessorAgent.run
+                and hasattr(agent, "stream_run")
+            )
+            inline_res = None
+            if can_stream:
+                for sev in agent.stream_run(inline_task, bb_0, cancel_event=cancel_event):
+                    ev_type = sev.get("type")
+                    if ev_type in {"_professor_result", "_specialist_result"}:
+                        inline_res = sev.get("result")
+                    elif ev_type in {"token_delta", "board_action", "visual_action", "stage_directive", "board_narration_delta"}:
+                        yield sev
+            if inline_res is None:
+                inline_res = agent.run(inline_task, bb_0)
+                if inline_res.message.content:
+                    yield {"type": "token_delta", "agent": "professor", "content": inline_res.message.content}
+
+            payload = self._finalize_inline_barge_in_turn(
+                user_id=user_id,
+                target_file=target_file,
+                target_section=target_section,
+                session=session_0,
+                blackboard=bb_0,
+                main_frame=main_frame,
+                query=query,
+                result=inline_res,
+            )
+            answer_text = str(payload.pop("answer", inline_res.message.content))
+            yield {
+                "type": "final",
+                "agent": "professor",
+                "content": answer_text,
+                **payload,
+            }
+            return
+
+        pre_blackboard = BlackboardState.model_validate_json(session_0["blackboard_json"]) if session_0.get("blackboard_json") else None
         session, blackboard, side_frame, task = self._prepare_side_frame_task(
             user_id=user_id,
             target_file=target_file,
@@ -1008,7 +1578,7 @@ class MultiAgentRuntime:
                     break
                 if ev_type in {"_professor_result", "_specialist_result"}:
                     result = sev.get("result")
-                elif ev_type in {"token_delta", "board_action", "visual_action"}:
+                elif ev_type in {"token_delta", "board_action", "visual_action", "stage_directive", "board_narration_delta"}:
                     yield sev
             if esc_req and result is None:
                 if esc_kind == "escalate_global":
@@ -1019,9 +1589,17 @@ class MultiAgentRuntime:
                     "type": "status",
                     "agent": "professor",
                     "message": (
-                        "🌐 Ủy quyền câu hỏi lên Mạch chính toàn môn..."
+                        tr(
+                            lang,
+                            "🌐 Ủy quyền câu hỏi lên Mạch chính toàn môn...",
+                            "🌐 Delegating question to Course Trunk...",
+                        )
                         if delegated_to_course
-                        else "Đang mở rộng tra cứu cho nhánh phụ..."
+                        else tr(
+                            lang,
+                            "Đang mở rộng tra cứu cho nhánh phụ...",
+                            "Expanding lookup for clarification branch...",
+                        )
                     ),
                 }
                 extra_txt = ""
@@ -1060,7 +1638,7 @@ class MultiAgentRuntime:
                     ev_type = sev.get("type")
                     if ev_type in {"_professor_result", "_specialist_result"}:
                         result = sev.get("result")
-                    elif ev_type in {"token_delta", "board_action", "visual_action"}:
+                    elif ev_type in {"token_delta", "board_action", "visual_action", "stage_directive", "board_narration_delta"}:
                         yield sev
         if result is None:
             result = agent.run(task, blackboard)
@@ -1350,12 +1928,22 @@ class MultiAgentRuntime:
         cancel_event: Any = None,
         metadata_extra: Optional[Dict[str, Any]] = None,
     ) -> Iterable[Dict[str, Any]]:
-        yield {"type": "status", "message": f"ProfessorAgent đang giảng nhịp {beat_idx + 1}..."}
+        b_lang = normalize_lang(getattr(blackboard, "language", None) or blackboard.artifacts.get("language") or "vi")
+        yield {
+            "type": "status",
+            "message": tr(
+                b_lang,
+                f"ProfessorAgent đang giảng nhịp {beat_idx + 1}...",
+                f"ProfessorAgent teaching beat {beat_idx + 1}...",
+            ),
+        }
         yield {"type": "agent_start", "agent": "professor"}
 
         if not isinstance(blackboard.artifacts.get("board_state"), dict):
             blackboard.artifacts["board_state"] = apply_board_actions(
-                None, [], default_title=blackboard.target_section or "Tờ nháp 1"
+                None,
+                [],
+                default_title=blackboard.target_section or tr(b_lang, "Tờ nháp 1", "Sheet 1"),
             )
 
         meta_in = {"interactive": interactive, "beat_idx": beat_idx, **(metadata_extra or {})}
@@ -1381,7 +1969,7 @@ class MultiAgentRuntime:
                     result = sev.get("result")
                 elif ev_type == "token_delta" and self.stream_agent_outputs:
                     yield sev
-                elif ev_type in {"board_action", "visual_action"}:
+                elif ev_type in {"board_action", "visual_action", "stage_directive", "board_narration_delta"}:
                     yield sev
         if result is None:
             result = agent.run(task, blackboard)
@@ -1405,7 +1993,14 @@ class MultiAgentRuntime:
             and not (cancel_event and cancel_event.is_set())
         ):
             lookup_query = str(lookup_dir.get("query") or blackboard.lesson_goal or blackboard.target_section)
-            yield {"type": "status", "message": f"Đang tra cứu nguyên văn phần liên quan ({lookup_query[:40]})..."}
+            yield {
+                "type": "status",
+                "message": tr(
+                    b_lang,
+                    f"Đang tra cứu nguyên văn phần liên quan ({lookup_query[:40]})...",
+                    f"Looking up verbatim source section ({lookup_query[:40]})...",
+                ),
+            }
             lookup_ctx = self.lookup_past_section(
                 query=lookup_query,
                 target_file=blackboard.target_file,
@@ -1426,7 +2021,7 @@ class MultiAgentRuntime:
             updated_board = apply_board_actions(
                 blackboard.artifacts.get("board_state"),
                 board_actions,
-                default_title=blackboard.target_section or "Tờ nháp 1",
+                default_title=blackboard.target_section or tr(b_lang, "Tờ nháp 1", "Sheet 1"),
             )
             blackboard.artifacts["board_state"] = updated_board
             for act in board_actions:
@@ -1455,7 +2050,7 @@ class MultiAgentRuntime:
                         "op": "pin_simulation",
                         "id": sim_card_id,
                         "simulation_id": str(sim.get("simulation_id") or ""),
-                        "title": str(sim.get("title") or "Phòng thí nghiệm tương tác"),
+                        "title": str(sim.get("title") or tr(b_lang, "Phòng thí nghiệm tương tác", "Interactive Lab")),
                         "narration": str(sim.get("description") or ""),
                         "simulation": sim,
                         "preset_params": sim.get("teacher_preset") if isinstance(sim.get("teacher_preset"), dict) else None,
@@ -1466,7 +2061,7 @@ class MultiAgentRuntime:
                     updated_board = apply_board_actions(
                         blackboard.artifacts.get("board_state"),
                         [pin_sim_act],
-                        default_title=blackboard.target_section or "Tờ nháp 1",
+                        default_title=blackboard.target_section or tr(b_lang, "Tờ nháp 1", "Sheet 1"),
                     )
                     blackboard.artifacts["board_state"] = updated_board
                     board_actions.append(pin_sim_act)
@@ -1525,6 +2120,8 @@ class MultiAgentRuntime:
 
         if self.critic_enabled and task.requires_critic:
             yield from self._run_critic("professor", blackboard)
+            if cancel_event is not None and cancel_event.is_set():
+                return
             if blackboard.critic_reports:
                 step_proxy = PlanStep(
                     step_id=task.task_id,
@@ -1537,6 +2134,7 @@ class MultiAgentRuntime:
                     original_message_idx=len(blackboard.agent_messages) - 2,
                     report=blackboard.critic_reports[-1],
                     blackboard=blackboard,
+                    cancel_event=cancel_event,
                 )
 
     def _finalize_learning(
@@ -2152,13 +2750,34 @@ class MultiAgentRuntime:
         total_steps: int,
         blackboard: BlackboardState,
         session_id: Optional[str] = None,
+        cancel_event: Any = None,
     ) -> Iterable[Dict[str, Any]]:
-        lang = normalize_lang(getattr(blackboard, "language", None) or blackboard.artifacts.get("language") or "vi")
         paused_concept = (
             anchor_nodes[min(resume_step_idx, max(0, len(anchor_nodes) - 1))]
             if anchor_nodes
             else target_section
         )
+        if getattr(cancel_event, "reason", "") == "barge_in":
+            self._ensure_main_frame(blackboard)
+            self._persist_checkpoint(
+                user_id=user_id,
+                target_file=target_file,
+                target_section=target_section,
+                step_data=step_data,
+                anchor_nodes=anchor_nodes,
+                status="WAITING_SOCRATIC",
+                paused_agent="professor",
+                next_agent="professor",
+                paused_concept=paused_concept,
+                question="",
+                next_step_idx=resume_step_idx,
+                total_steps=total_steps,
+                blackboard=blackboard,
+                session_id=session_id,
+            )
+            return
+
+        lang = normalize_lang(getattr(blackboard, "language", None) or blackboard.artifacts.get("language") or "vi")
         side_frame = self.push_side_frame(
             blackboard,
             topic=tr(lang, f"Tạm dừng tại {paused_concept[:36]}", f"Paused at {paused_concept[:36]}"),
@@ -2319,6 +2938,7 @@ class MultiAgentRuntime:
             blackboard.artifacts["board_state"] = apply_board_actions(None, [], default_title=sheet_title)
 
         anchor_nodes = anchor_nodes or step_data.get("main_entities", []) or []
+        self._seed_section_agenda(blackboard, raw_beats, anchor_nodes, lang)
         interactive = (
             interactive_checkpoints
             if interactive_checkpoints is not None
@@ -2406,6 +3026,7 @@ class MultiAgentRuntime:
                     resume_step_idx=1,
                     total_steps=2,
                     blackboard=blackboard,
+                    cancel_event=cancel_event,
                 )
                 return
             last_meta = blackboard.artifacts.get("_last_beat_meta") or {}
@@ -2462,6 +3083,7 @@ class MultiAgentRuntime:
                         resume_step_idx=0,
                         total_steps=total_beats,
                         blackboard=blackboard,
+                        cancel_event=cancel_event,
                     )
                     return
                 last_meta = blackboard.artifacts.get("_last_beat_meta") or {}
@@ -2526,6 +3148,7 @@ class MultiAgentRuntime:
                         resume_step_idx=b_idx,
                         total_steps=total_beats,
                         blackboard=blackboard,
+                        cancel_event=cancel_event,
                     )
                     return
             yield from self._finalize_learning(
@@ -2564,6 +3187,7 @@ class MultiAgentRuntime:
                 resume_step_idx=1,
                 total_steps=2,
                 blackboard=blackboard,
+                cancel_event=cancel_event,
             )
             return
 
@@ -2620,6 +3244,7 @@ class MultiAgentRuntime:
         interactive_checkpoints: bool = True,
         cancel_event: Optional[Any] = None,
         language: str = "",
+        playhead_commit: Optional[Dict[str, Any]] = None,
     ) -> Iterable[Dict[str, Any]]:
         """Restore Neo4j LessonSession + Call-Stack, evaluate reply/click/blank, and advance ProfessorAgent."""
         session = self.get_active_session(
@@ -2643,6 +3268,7 @@ class MultiAgentRuntime:
         lang = normalize_lang(explicit_lang)
         blackboard.language = lang
         blackboard.artifacts["language"] = lang
+        self._apply_playhead_truncation(blackboard, playhead_commit)
 
         if not isinstance(blackboard.artifacts.get("board_state"), dict):
             raw_board = session.get("board_state")
@@ -3094,6 +3720,10 @@ class MultiAgentRuntime:
                     yield {"type": "chunk", "agent": "remediation", "content": remediation_md}
                 follow_up_hint = f" Address learner misconception on '{paused_concept}': {misconception} (provide a clearer concrete example if helpful)."
 
+        tail_hint = self._format_unspoken_tail_hint(blackboard, lang)
+        if tail_hint:
+            follow_up_hint = f"{follow_up_hint}{tail_hint}"
+
         depth_mode = str(
             blackboard.artifacts.get("depth_mode")
             or step_data.get("depth_mode")
@@ -3169,9 +3799,11 @@ class MultiAgentRuntime:
                     total_steps=total_beats,
                     blackboard=blackboard,
                     session_id=str(session.get("session_id") or "") or None,
+                    cancel_event=cancel_event,
                 )
                 return
 
+            blackboard.artifacts["unspoken_tail"] = []
             if interactive_checkpoints and not is_last_beat:
                 last_meta = blackboard.artifacts.get("_last_beat_meta") or {}
                 yield from self._emit_socratic_checkpoint(
@@ -3223,10 +3855,12 @@ class MultiAgentRuntime:
                 total_steps=max(total_steps, current_idx + 2),
                 blackboard=blackboard,
                 session_id=str(session.get("session_id") or "") or None,
+                cancel_event=cancel_event,
             )
             return
 
         last_meta = blackboard.artifacts.get("_last_beat_meta") or {}
+        blackboard.artifacts["unspoken_tail"] = []
         ckpt_dir = last_meta.get("checkpoint")
         if interactive_checkpoints and ckpt_dir is not None and not last_meta.get("lesson_complete") and current_idx < 4:
             yield from self._emit_socratic_checkpoint(
@@ -3662,6 +4296,7 @@ class MultiAgentRuntime:
         original_message_idx: int,
         report: Any,
         blackboard: BlackboardState,
+        cancel_event: Any = None,
     ):
         """Execute 1-step Critic follow-up: supplement bridge, replace hallucination, or retry failure."""
         if report.status == "pass" or report.action == "none":
@@ -3694,9 +4329,67 @@ class MultiAgentRuntime:
                     "issues": report.issues,
                 },
             )
-            supp_result = agent.run(supp_task, blackboard)
+            can_live_stream = (
+                isinstance(agent, ProfessorAgent)
+                and type(agent).run is ProfessorAgent.run
+                and hasattr(agent, "stream_run")
+            )
+            supp_result = None
+            emitted_first_prose = False
+            if can_live_stream:
+                for sev in agent.stream_run(supp_task, blackboard, cancel_event=cancel_event):
+                    ev_type = sev.get("type")
+                    if ev_type in {"_professor_result", "_specialist_result"}:
+                        supp_result = sev.get("result")
+                    elif ev_type == "token_delta":
+                        if self.stream_agent_outputs:
+                            delta_txt = str(sev.get("content") or "")
+                            if delta_txt:
+                                if not emitted_first_prose:
+                                    emitted_first_prose = True
+                                    if not delta_txt.startswith("\n"):
+                                        sev = {**sev, "content": f"\n\n{delta_txt}"}
+                                yield sev
+                    elif ev_type == "board_action":
+                        b_act = sev.get("board_action") or {}
+                        if isinstance(b_act, dict) and b_act.get("op") == "new_sheet":
+                            continue
+                        yield sev
+                    elif ev_type in {"board_narration_delta", "stage_directive", "visual_action"}:
+                        yield sev
+
+            if supp_result is None:
+                supp_result = agent.run(supp_task, blackboard)
+                if not can_live_stream and supp_result.success:
+                    non_stream_actions = list((supp_result.message.metadata or {}).get("board_actions") or [])
+                    if non_stream_actions:
+                        cur_board_state = blackboard.artifacts.get("board_state")
+                        for act in non_stream_actions:
+                            if isinstance(act, dict) and act.get("op") == "new_sheet":
+                                continue
+                            yield {
+                                "type": "board_action",
+                                "agent": step.agent_name,
+                                "board_action": act,
+                                "board_state": cur_board_state,
+                            }
+
+            CriticAgent._repair_board_state_in_place(blackboard)
             supp_result.message.metadata.setdefault("mode", "supplement")
             blackboard.agent_messages.append(supp_result.message)
+            supp_text = str(supp_result.message.content or "").strip()
+            if supp_result.success and supp_text:
+                main_frame = self._ensure_main_frame(blackboard)
+                if main_frame.messages and main_frame.messages[-1].get("role") == "assistant":
+                    prev_content = str(main_frame.messages[-1].get("content") or "").rstrip()
+                    main_frame.messages[-1] = {
+                        **main_frame.messages[-1],
+                        "content": f"{prev_content}\n\n{supp_text}" if prev_content else supp_text,
+                    }
+                else:
+                    main_frame.messages.append({"role": "assistant", "content": supp_text})
+                self.compact_frame_if_needed(main_frame, blackboard)
+
             self.tracer.record(
                 "critic_supplement",
                 agent_name=step.agent_name,
@@ -3704,16 +4397,38 @@ class MultiAgentRuntime:
                 message=supp_result.message.content[:200],
                 success=supp_result.success,
             )
+            supp_meta = supp_result.message.metadata or {}
+            supp_board_actions = [
+                a for a in (supp_meta.get("board_actions") or [])
+                if isinstance(a, dict) and a.get("op") != "new_sheet"
+            ]
             if self.stream_agent_outputs and supp_result.success:
-                yield {"type": "chunk", "content": supp_result.message.content}
-            if supp_result.success and supp_result.message.content.strip():
+                raw_supp_content = str(supp_result.message.content or "")
+                chunk_content = (
+                    raw_supp_content
+                    if can_live_stream or not raw_supp_content or raw_supp_content.startswith("\n")
+                    else f"\n\n{raw_supp_content}"
+                )
+                chunk_ev: Dict[str, Any] = {
+                    "type": "chunk",
+                    "agent": step.agent_name,
+                    "content": chunk_content,
+                }
+                if can_live_stream:
+                    chunk_ev["already_streamed"] = True
+                if supp_board_actions:
+                    chunk_ev["board_actions"] = supp_board_actions
+                if blackboard.artifacts.get("board_state"):
+                    chunk_ev["board_state"] = blackboard.artifacts["board_state"]
+                yield chunk_ev
+            if not supp_board_actions and supp_result.success and supp_text:
                 bridge_act = normalize_board_action(
                     {
                         "op": "note",
                         "id": f"bridge_{step.step_id}",
                         "tone": "bridge",
                         "title": tr(lang, "Bổ trợ & Bắc cầu (Critic)", "Bridge Supplement (Critic)"),
-                        "text": supp_result.message.content.strip()[:320],
+                        "text": supp_text[:320],
                     },
                     idx=88,
                 )
@@ -3737,24 +4452,6 @@ class MultiAgentRuntime:
                     "ProfessorAgent issuing accuracy correction...",
                 ),
             }
-            fix_sheet_act = normalize_board_action(
-                {
-                    "op": "new_sheet",
-                    "id": f"sheet_fix_{step.step_id}",
-                    "sheet_id": f"sheet_fix_{step.step_id}",
-                    "title": tr(lang, "Đính chính nội dung", "Correction Sheet"),
-                },
-                idx=89,
-            )
-            if fix_sheet_act:
-                updated_board = apply_board_actions(blackboard.artifacts.get("board_state"), [fix_sheet_act])
-                blackboard.artifacts["board_state"] = updated_board
-                yield {
-                    "type": "board_action",
-                    "agent": "critic",
-                    "board_action": fix_sheet_act,
-                    "board_state": updated_board,
-                }
             rep_task = AgentTask(
                 task_id=f"{step.step_id}_replace",
                 agent_name=step.agent_name,
@@ -3782,6 +4479,26 @@ class MultiAgentRuntime:
             )
             if self.stream_agent_outputs and rep_result.success:
                 yield {"type": "chunk", "content": rep_result.message.content}
+            if rep_result.success and rep_result.message.content.strip():
+                fix_note_act = normalize_board_action(
+                    {
+                        "op": "note",
+                        "id": f"fix_{step.step_id}",
+                        "tone": "warning",
+                        "title": tr(lang, "Đính chính chuẩn xác", "Accuracy Note"),
+                        "text": rep_result.message.content.strip()[:360],
+                    },
+                    idx=89,
+                )
+                if fix_note_act:
+                    updated_board = apply_board_actions(blackboard.artifacts.get("board_state"), [fix_note_act])
+                    blackboard.artifacts["board_state"] = updated_board
+                    yield {
+                        "type": "board_action",
+                        "agent": "critic",
+                        "board_action": fix_note_act,
+                        "board_state": updated_board,
+                    }
             yield agent_result_to_event(rep_result)
 
         elif report.status == "fail" and report.action == "retry":

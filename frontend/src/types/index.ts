@@ -11,6 +11,8 @@ export interface DocumentProgress {
 
 export type DepthMode = "deep" | "express";
 
+export type StudioTheme = "swiss" | "sage" | "ivory" | "slate" | "dark";
+
 export type BeatArchetype =
   | "intuition"
   | "definition_formula"
@@ -133,10 +135,46 @@ export interface PedagogicalBeatItem {
   board_action?: BoardActionItem | null;
 }
 
+export type StageMode = "dialogue" | "split" | "board";
+export type StageLockMode = "auto" | StageMode;
+
+export interface StageDirectivePayload {
+  mode: StageMode | "board_end";
+  board_event?: "start" | "end";
+  session_id?: string;
+  title?: string;
+  steps?: Array<{ id: string; op: string; label?: string }>;
+  pin_takeaway?: string;
+}
+
+export interface SectionAgendaItem {
+  id: string;
+  topic: string;
+  covered: boolean;
+}
+
+export interface PlayheadCommitPayload {
+  truncated?: boolean;
+  inline_barge_in?: boolean;
+  committed_text?: string;
+  committed_board_ids?: string[];
+  visible_board_state?: BoardStateData;
+  unspoken_tail?: Array<{
+    id?: string;
+    op?: string;
+    title?: string;
+    summary?: string;
+  }>;
+}
+
 export type BoardOpType =
   | "new_sheet"
   | "write_eq"
   | "transform_eq"
+  | "plot_math"
+  | "vector_space"
+  | "diagram_flow"
+  | "matrix_op"
   | "add_node"
   | "connect"
   | "trace_step"
@@ -147,6 +185,57 @@ export type BoardOpType =
   | "pin_excerpt"
   | "pin_figure"
   | "pin_simulation";
+
+export interface PlotFunctionSpec {
+  expr: string;
+  label?: string;
+  color?: string;
+  dashed?: boolean;
+}
+
+export interface PlotPointSpec {
+  x: number;
+  y: number;
+  label?: string;
+  color?: string;
+}
+
+export interface PlotSliderSpec {
+  param: string;
+  label?: string;
+  min: number;
+  max: number;
+  step?: number;
+  default: number;
+}
+
+export interface VectorSpec {
+  ox?: number;
+  oy?: number;
+  dx: number;
+  dy: number;
+  label?: string;
+  color?: string;
+}
+
+export interface DiagramNodeSpec {
+  id: string;
+  label: string;
+  sublabel?: string;
+  tone?: "default" | "cobalt" | "emerald" | "amber";
+}
+
+export interface DiagramEdgeSpec {
+  from: string;
+  to: string;
+  label?: string;
+  curved?: boolean;
+}
+
+export interface MatrixSpec {
+  label?: string;
+  rows: Array<Array<number | string>>;
+}
 
 export interface BoardActionItem {
   op: BoardOpType | "trace_table";
@@ -201,6 +290,25 @@ export interface BoardActionItem {
   simulation?: InteractiveSimulationData | null;
   preset_params?: Record<string, number> | null;
   challenge?: Record<string, unknown> | null;
+  x_domain?: number[] | null;
+  y_domain?: number[] | null;
+  functions?: PlotFunctionSpec[];
+  points?: PlotPointSpec[];
+  shaded_region?: { from_x?: number; to_x?: number; expr?: string; label?: string; color?: string } | null;
+  slider?: PlotSliderSpec | null;
+  vectors?: VectorSpec[];
+  angle_arc?: { label?: string; radius?: number } | null;
+  nodes?: DiagramNodeSpec[];
+  edges?: DiagramEdgeSpec[];
+  layout?: "lr" | "tb" | string;
+  matrices?: MatrixSpec[];
+  operator?: string;
+  result_matrix?: MatrixSpec | null;
+  highlight_row?: number | null;
+  highlight_col?: number | null;
+  highlight_cell?: number[] | null;
+  pointer_label?: string;
+  pinned_takeaway?: string;
 }
 
 export interface BoardSheetItem {
@@ -384,6 +492,7 @@ export interface ActiveLessonSession {
   pending_blank?: BoardActionItem | null;
   call_stack?: PedagogicalStackFrameInfo[];
   active_frame?: PedagogicalStackFrameInfo | null;
+  section_agenda?: SectionAgendaItem[];
   restored_messages?: RestoredAgentMessage[];
 }
 
@@ -565,6 +674,8 @@ export interface ChatMessage {
     board_actions?: BoardActionItem[];
     board_snapshot?: BoardSnapshotData | null;
     is_streaming?: boolean;
+    is_chat_streaming?: boolean;
+    is_stepper_bubble?: boolean;
     is_summary_card?: boolean;
     summary_card?: LessonSummaryCardData;
     full_notes?: string;
@@ -606,4 +717,75 @@ export interface ProactiveNudge {
   message: string;
   suggestions?: string[];
   timestamp: number;
+}
+
+export interface LLMKeyItem {
+  key_id: string;
+  provider: string;
+  masked_key: string;
+  label: string;
+  source: "env" | "ui" | string;
+  enabled: boolean;
+  status: "healthy" | "cooldown" | "daily_exhausted" | "invalid" | "disabled" | string;
+  cooldown_remaining_s: number;
+  in_flight: number;
+  recent_requests_60s: number;
+  max_rpm: number;
+  total_calls: number;
+  total_errors: number;
+  last_error: string;
+}
+
+export interface LLMProviderMeta {
+  id: string;
+  label: string;
+  supports_vision: boolean;
+  supports_pdf_vision: boolean;
+  requires_key: boolean;
+  default_per_key_rpm: number;
+  effective_per_key_rpm: number;
+  custom_per_key_rpm?: number | null;
+  default_model: string;
+  models: string[];
+  total_keys: number;
+  usable_keys: number;
+}
+
+export interface LLMSettingsState {
+  active_provider: string;
+  active_model: string;
+  split_roles_enabled: boolean;
+  ingestion_provider: string;
+  ingestion_model: string;
+  vision_fallback_enabled: boolean;
+  max_parallel_workers: number | null;
+  effective_parallel_workers: number;
+  telemetry: {
+    provider: string;
+    model: string;
+    total_keys: number;
+    usable_keys: number;
+    in_flight: number;
+    per_key_rpm: number;
+    max_rpm: number;
+    recent_requests_60s: number;
+    cooldown_remaining_s: number;
+    total_acquired: number;
+    total_retries: number;
+    total_rate_limit_waits: number;
+  };
+  providers: LLMProviderMeta[];
+  keys: Record<string, LLMKeyItem[]>;
+}
+
+export interface LLMTestResult {
+  ok: boolean;
+  provider: string;
+  model: string;
+  masked_key?: string;
+  key_id?: string;
+  latency_ms?: number;
+  reply?: string;
+  error?: string;
+  state?: LLMSettingsState;
 }

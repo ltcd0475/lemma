@@ -10,8 +10,11 @@ from application.contracts import IngestDocumentRequest
 from application.events import ApplicationEvent, EventKind
 from database.asset_store import AssetStore
 from database.entity_resolver import AnchorEntityResolver
+from orchestrator.key_pool import get_global_key_pool
 from orchestrator.rate_limiter import get_global_rate_limiter
 from runtime.protocols import slice_section_into_beats
+
+_ORIG_GET_GLOBAL_LIMITER = get_global_rate_limiter
 
 
 class IngestionService:
@@ -582,14 +585,22 @@ class IngestionService:
 
     @staticmethod
     def _resolve_window_max_workers(window_count: int) -> int:
-        """Scale concurrent extraction workers according to the active global RPM budget."""
+        """Scale concurrent extraction workers according to key pool capacity or active RPM budget."""
         if window_count <= 1:
             return 1
+        if get_global_rate_limiter is _ORIG_GET_GLOBAL_LIMITER:
+            pooled_workers = get_global_key_pool().resolve_parallel_workers(window_count)
+            if pooled_workers is not None:
+                return pooled_workers
         effective_rpm = get_global_rate_limiter().max_rpm
         if 0 < effective_rpm <= 15:
             return 1
         if 15 < effective_rpm <= 30:
             return min(2, window_count)
+        if 30 < effective_rpm <= 48:
+            return min(4, window_count)
+        if effective_rpm > 48:
+            return min(8, window_count)
         return min(4, window_count)
 
     def _prepare_section_windows_with_bytes(
