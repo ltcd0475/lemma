@@ -2,53 +2,53 @@
 
 **English** | [Tiếng Việt](./docs/README.vi.md)
 
-**Lemma** is an interruptible, evidence-grounded AI tutor runtime that turns textbooks, research papers, lecture slides, and problem sets into stateful lessons backed by `SymPy` verification and graph-coupled memory.
+**Lemma** is an AI tutor platform that turns textbooks, research papers, and lecture slides into interactive, memory-tracked lessons.
 
-Standard AI chats dump walls of text, lose lesson state whenever you ask a side question, guess algebra instead of checking it, and forget what you missed five minutes later. **Lemma** replaces stateless chat with a persistent pedagogical call stack, a live execution board synced to your reading playhead, deterministic evidence guards against hallucinated learner models, and a multi-provider key pool built to survive real study workloads.
+Unlike standard AI chatbots that generate unverified walls of text, **Lemma** verifies math symbolically, prevents hallucinated learner profiles, and remembers what you actually understand across sessions.
 
 ![Lemma Interactive Classroom Demo](./promo/your-learning-promo.gif)
 
 ---
 
-## What Makes Lemma Different Under the Hood
+## Highlights
 
-- Your interruptions rewrite what the AI believes it taught. When you cut in mid-lesson, **Lemma** snapshots the exact prose and board steps visible at your playhead, truncates unspoken tokens from context, isolates tangents on a side frame, and pops back to the paused step with a synthesized digest.
-- Equations are verified before they are presented. Instead of next-token guessing, teaching and scratchpad agents execute multi-step `ReAct` tool calls inside an AST-whitelisted `SymPy` and `NumPy` sandbox (`2s` timeout, zero unsafe builtins) while `CriticAgent` repairs malformed `KaTeX`.
-- The tutor is blocked from inventing misconceptions about you. Every saved flaw or style update must pass `EvidenceGuard` with a verbatim substring match from your messages, scratchpad, or diagram click (`"I don't know"` never corrupts your misconception graph).
-- Handwriting and textbook diagrams stay spatially grounded end to end. Your canvas strokes composite step IDs underneath red ink for accurate multimodal grading, and diagram quizzes detect caption text leaks to crop off bottom spoilers (`14%` trim at `250 DPI`).
-- Opposing concepts never collapse into one node. `AnchorEntityResolver` pairs vector similarity with a sibling-contrast guard (`L1` vs `L2`, `BFS` vs `DFS`, `Encoder` vs `Decoder`) to insert explicit `VERSUS` links, while `Graph-FSRS` propagates `0.35×` stability backward to learned prerequisites when you master advanced topics.
-- Memory consolidates asynchronously between study bursts. At `90s` idle or lesson completion, `SleepTimeConsolidator` updates your evidence-locked cognitive profile, prunes prerequisite cycles, and precomputes a personalized bridge note for `0ms` next-chapter transitions.
-- Multi-format study libraries open in seconds instead of blocking on upload. PDFs, slides (including a pure-Python OLE2 binary parser for legacy `.ppt`), Word documents, and notes ingest in `≤4`-page windows with instant `~5s` start, priority jumps to any chapter, `EN | VI` switching, and five low-glare themes.
+- Every lesson runs through a deep verification pass backed by symbolic math so answers stay accurate rather than guessed.
+- You can interrupt the tutor mid-explanation for side questions without breaking the main derivation or losing your place.
+- The tutor logs a mistake only when backed by direct evidence from your answers, scratchwork, or diagram clicks.
+- Handwriting, formula edits, and screenshot crops from any document feed directly into step-by-step diagnosis.
+- Your knowledge graph keeps easily confused concepts distinct and schedules reviews starting from weak foundations.
+- Study insights consolidate in the background while you pause so upcoming chapters start ready to go.
+- Multi-format study materials load together quickly with instant `EN | VI` switching, five calm visual themes, and multi-key API rotation.
 
 ---
 
-## Side-by-Side Comparison
+## How Lemma Stands Apart
 
-| Standard AI Chat & PDF Tools | Lemma Runtime |
+| Typical AI Chat & PDF Tools | Lemma |
 | :--- | :--- |
-| One flat thread that loses derivation context when you ask a side question | Stateful 4-tier call stack (`Course → Section → Side Frame → Scratchpad`) synced to your visual playhead |
-| Token-predicted math that silently drops signs, constants, or derivatives | AST-sandboxed `SymPy` & `NumPy` checks inside a KV-prefix-cached `ReAct` loop plus `CriticAgent` repair |
-| AI guesses why you struggled or resets memory every session | Verbatim-quote `EvidenceGuard`, background sleep consolidation, and prerequisite-propagating `Graph-FSRS` |
-| Naive chunking merges similar-sounding opposites and spoils figure questions | Contrast-guarded Knowledge Graph (`VERSUS`), `250 DPI` interactive hotspots, and auto-trimmed captions |
-| Single cloud key stalls behind `429` rate limits during PDF parsing | Least-loaded key pool with per-key sliding-window pacing, cooldown isolation, and vision failover |
+| Predict text answers with unverified algebra and formulas | Run a deep verification loop with symbolic math checks |
+| Lose lesson focus whenever you ask follow-up questions | Isolate side questions cleanly and return to your paused step |
+| Guess user weak spots or forget progress after closing the tab | Store only evidence-backed mistakes in a persistent knowledge graph |
+| Group opposing terms blindly when parsing multiple documents | Keep similar concepts separated with clear contrast relationships |
+| Fail halfway through large PDFs on a single API quota | Rotate smoothly across multiple API keys and fallback vision models |
 
 ---
 
-## Who Lemma Is Built For
+## Who It Is For
 
-- Engineering, math, physics, and computer science students working from messy mixes of lecture slides, dense textbooks, and problem sets.
-- Researchers and practitioners unpacking machine learning or scientific papers who want step-by-step derivations verified rather than paraphrased.
-- Self-directed learners who want active checkpoints, exact scratchpad diagnosis, and spaced repetition that tracks real conceptual gaps.
+- University students learning math, computer science, physics, or engineering from slides and textbooks.
+- Researchers and engineers unpacking dense papers who need verified step-by-step reasoning.
+- Self-learners who want active checkpoints, ink feedback, and memory retention instead of passive reading.
 
 ---
 
 ## Quick Start
 
-Lemma requires `Python 3.11+` and `Node.js 20+`. Local persistence (`data/` and `storage/`) runs out of the box without Docker.
+Lemma runs locally with `Python 3.11+` and `Node.js 20+` without requiring Docker.
 
 ### 1. Create `.env` in the project root
 
-Configure **Google Gemini** for full multimodal PDF vision and visual grading.
+Configure **Google Gemini** for full document vision and handwriting checks.
 
 ```env
 LLM_PROVIDER=gemini
@@ -60,7 +60,7 @@ LLM_MAX_RETRIES=3
 ```
 
 > [!TIP]
-> Add multiple API keys to eliminate rate-limit stalls and parallelize PDF ingestion. Separate keys with commas in `.env` (`GOOGLE_API_KEY=key_1,key_2,key_3`) or paste a list inside the app under **Profile → `AI & Keys`**. Lemma balances load across healthy slots, isolates `429` cooldowns per key, splits heavy tutoring models from fast ingestion models, falls back across providers for vision, and supports Gemini, OpenAI, Claude, DeepSeek, Groq, and local Ollama.
+> Add multiple comma-separated API keys in `.env` or paste a key list directly in **Profile → `AI & Keys`**. Lemma balances load across healthy keys, skips rate-limited keys automatically, and supports Gemini, OpenAI, Claude, DeepSeek, Groq, and local Ollama.
 
 You can also run offline with **Ollama**.
 
@@ -98,58 +98,58 @@ npm install
 npm run dev
 ```
 
-Open `http://localhost:5173` in your browser. Run `docker compose up -d` only if you want bidirectional sync with containerized **Qdrant** (`:6333`) and **Neo4j** (`:7474` / `:7687`).
+Open `http://localhost:5173` in your browser, or run `docker compose up -d` if you want external Qdrant and Neo4j containers.
 
 ---
 
-## Studio Architecture
+## Architecture & Project Structure
 
 ```mermaid
 flowchart LR
-    UI["Frontend Studio (React 19 + Vite 8 + Playhead Stepper)"] <-->|"REST & WebSocket Telemetry"| API["FastAPI Server (:8000)"]
-    API --> Facade["LearningApplication Facade"]
-    Facade --> Ingest["Multimodal Router, Contrast Resolver & Syllabus Merger"]
-    Facade --> Runtime["Call-Stack Runtime, Professor, Simulation & Critic + SymPy ReAct"]
-    Runtime --> Memory["EvidenceGuard, SleepTimeConsolidator & Graph-FSRS"]
-    Ingest & Runtime --> Pool["Multi-Provider Key Pool & Sliding-Window Limiter"]
-    Facade --> Store["Dual-Mode Qdrant + Neo4j / Local Disk"]
+    UI["Frontend Studio (:5173)"] <-->|"REST & WebSocket"| API["FastAPI Backend (:8000)"]
+    API --> Facade["Application Facade"]
+    Facade --> Ingest["Multi-Format Ingestion & Syllabus Builder"]
+    Facade --> Agents["Tutor, Verifier & Simulation Agents"]
+    Agents --> Memory["Evidence Guard & Graph-FSRS Memory"]
+    Ingest & Agents --> Pool["Multi-Provider API Key Pool"]
+    Facade --> Store["Qdrant + Neo4j / Local Disk"]
 ```
 
 ```text
 .
 ├── main.py                        # FastAPI server entrypoint (:8000)
-├── api/                           # REST routes, WebSocket stream & live API key pool settings
-├── application/                   # Application facade, <=4-page ingestion & Kahn syllabus merger
-├── agents/                        # Professor, Simulation, Critic, Quiz, Grader, Graph & Memory agents
-├── runtime/                       # Call-stack engine, Playhead truncation, SymPy ReAct sandbox & sleep worker
-├── orchestrator/                  # Multi-provider KeyPoolManager, rate limiter & multimodal vision service
-├── database/                      # Format parsers, 250-DPI asset store, contrast entity resolver, Qdrant & Neo4j
-├── core/                          # EvidenceGuard, Graph-FSRS scheduler, visual spoiler guard & i18n
-├── config/                        # Pydantic environment settings (.env)
-├── frontend/                      # Quiet Monograph UI, Canvas ink scratchpad, Sandboxes & SVG brand marks
-├── docs/                          # Technical architecture, UI spec & G-LWM R&D notes
-├── promo/                         # Demo GIF preview
-└── tests/                         # Standalone backend unit & integration suites
+├── api/                           # REST endpoints, WebSocket streaming & API key routes
+├── application/                   # Course facade, ingestion & syllabus builder
+├── agents/                        # Tutor, simulation, verification & assessment agents
+├── runtime/                       # Teaching state engine, math sandbox & background consolidator
+├── orchestrator/                  # Multi-key pool, rate limiter & vision routing
+├── database/                      # Document parsers, visual assets, Qdrant & Neo4j storage
+├── core/                          # Evidence contracts, FSRS scheduler & bilingual utilities
+├── config/                        # Environment settings (.env)
+├── frontend/                      # React + TypeScript + KaTeX workspace (:5173)
+├── docs/                          # Technical architecture notes & guides
+├── promo/                         # Demo GIF for README
+└── tests/                         # Standalone backend test suites
 ```
 
 ---
 
-## Verification & Documentation
+## Testing & Further Reading
 
-Run the backend unit suite standalone without Docker or external API keys.
+Run backend unit tests cleanly without Docker or external API keys.
 
 ```bash
 pytest tests/unit -q
 ```
 
-Lint and build the frontend production bundle.
+Run frontend linting and production build verification.
 
 ```bash
 cd frontend
 npm run lint && npm run build
 ```
 
-Inspect runtime and key-pool telemetry at `GET http://localhost:8000/api/health`.
+Check backend status and key-pool metrics at `GET http://localhost:8000/api/health`.
 
 - [Vietnamese README](./docs/README.vi.md)
 - [Base System Limitations & Solutions (A–Z)](./docs/base_limitations_and_solutions.md)
