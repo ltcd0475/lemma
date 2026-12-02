@@ -2,9 +2,9 @@
 
 [English](../README.md) | **Tiếng Việt**
 
-**Lemma** là nền tảng gia sư AI tương tác biến giáo trình, bài báo khoa học và slide bài giảng thành bài học từng bước có theo dõi trí nhớ.
+**Lemma** là một người thầy kèm 1-1 thực thụ cho tài liệu của bạn, không phải một chatbot giải bài hộ.
 
-Khác với các chatbot chỉ xuất văn bản một chiều không kiểm chứng, **Lemma** kiểm tra toán học bằng tính toán ký hiệu, ngăn AI tự bịa hồ sơ học viên và ghi nhớ chính xác phần bạn thực sự hiểu.
+Chatbot xả sẵn lời giải khiến bạn đọc tưởng hiểu nhưng gặp đề mới vẫn tắc, còn **Lemma** dẫn dắt từng bước trên bảng và rèn bạn tự giải được bài.
 
 ![Lemma Interactive Classroom Demo](../promo/your-learning-promo.gif)
 
@@ -12,39 +12,39 @@ Khác với các chatbot chỉ xuất văn bản một chiều không kiểm ch�
 
 ## Điểm Nổi Bật
 
-- Mọi bài giảng đều đi qua vòng kiểm tra sâu sau khi giảng dạy kết hợp tính toán ký hiệu để đảm bảo lời giải chính xác.
-- Bạn có thể ngắt lời gia sư hỏi rẽ nhánh bất cứ lúc nào mà không làm đứt mạch chứng minh hay mất vị trí đang học.
-- Hệ thống chỉ ghi nhận lỗi tư duy khi có bằng chứng trực tiếp từ câu trả lời, bài nháp hoặc thao tác của bạn.
-- Chữ viết tay, công thức nháp và vùng cắt ảnh từ tài liệu đều đi thẳng vào quy trình chẩn đoán từng bước.
-- Đồ thị tri thức giữ tách biệt các khái niệm dễ nhầm lẫn và ưu tiên ôn tập từ kiến thức nền còn hổng.
-- Hệ thống âm thầm tổng hợp tiến độ lúc bạn nghỉ tay để các chương tiếp theo sẵn sàng ngay khi mở bài.
-- Hỗ trợ học chung nhiều định dạng tài liệu nhanh chóng với chuyển ngữ `EN | VI`, năm giao diện dịu mắt và xoay vòng nhiều API key.
+- Giảng từng bước ngắn trên bảng và dừng lại đúng chỗ mấu chốt cho bạn tự suy luận tiếp.
+- Chủ động nhận ra lúc bạn bí và mở bảng nháp phụ vá ngay kiến thức nền mà không lộ đáp án.
+- Chấm từng dòng nháp viết tay hoặc công thức và gạch chỉ đích danh bước biến đổi sai.
+- Tự chạy vòng kiểm tra sâu bằng toán học ký hiệu để đảm bảo mọi phép biến đổi đều chính xác.
+- Dựng mô phỏng tương tác trực tiếp trên bảng cho những công thức và vấn đề trừu tượng.
+- Hỗ trợ khoanh vùng hỏi ngang ngay trên trang tài liệu mà không làm đứt mạch bài giảng chính.
+- Hợp nhất nhiều định dạng giáo trình, slide và bài báo thành một lộ trình, tự nhắc ôn lại đúng chỗ hổng.
 
 ---
 
 ## Điểm Khác Biệt
 
-| Chat AI & Trình Đọc PDF Thông Thường | Lemma |
+| Chatbot & Công Cụ Đọc PDF Thông Thường | Người Thầy 1-1 Trên Lemma |
 | :--- | :--- |
-| Dự đoán văn bản dễ sai dấu, sai công thức và thiếu kiểm chứng | Chạy vòng kiểm tra sâu sau khi giảng dạy bằng toán học ký hiệu |
-| Mất mạch bài giảng mỗi khi bạn hỏi chen ngang ngoài lề | Tách câu hỏi phụ riêng biệt và quay lại đúng bước đang dừng |
-| Tự đoán điểm yếu người học hoặc quên sạch sau mỗi buổi | Chỉ lưu lỗi sai có bằng chứng trực tiếp trên đồ thị tri thức |
-| Hay gộp nhầm khái niệm đối lập khi nạp nhiều tài liệu | Giữ tách biệt khái niệm dễ nhầm với liên kết đối chiếu rõ ràng |
-| Dễ nghẽn hoặc lỗi hạn mức khi xử lý tài liệu lớn | Xoay vòng linh hoạt nhiều API key và tự dự phòng model thị giác |
+| Giải hộ cả trang văn bản khiến người học ảo giác đã hiểu bài | Dẫn dắt từng bước ngắn và dừng lại bắt bạn tự suy luận |
+| Ngồi im chờ câu lệnh ngay cả khi bạn đang tắc tị | Chủ động phát hiện lúc bạn bí và bù đắp ngay kiến thức gốc |
+| Đoán mò biến đổi toán hoặc chỉ so kết quả cuối cùng | Kiểm chứng bằng toán ký hiệu và gạch đỏ đúng dòng nháp sai |
+| Trôi mất mạch bài chính mỗi khi bạn hỏi chen ngang | Tách câu hỏi phụ ra nháp riêng rồi quay về đúng bước đang học |
+| Quên sạch lịch sử vấp ngã ngay sau khi đóng cửa sổ chat | Ghi nhớ lỗi sai thực tế và lên lịch ôn tập từ nền tảng yếu |
 
 ---
 
 ## Phù Hợp Với Ai
 
-- Sinh viên học các môn toán, khoa học máy tính, vật lý hoặc kỹ thuật từ slide và giáo trình.
-- Kỹ sư và người nghiên cứu đọc bài báo chuyên sâu cần suy luận từng bước được kiểm chứng.
-- Người tự học muốn có điểm kiểm chứng chủ động, chấm nét nháp và ôn tập đúng chỗ hổng.
+- Sinh viên học toán, khoa học máy tính, vật lý và kỹ thuật từ giáo trình hoặc slide bài giảng.
+- Kỹ sư và nhà nghiên cứu cần bóc tách các bài báo khoa học nặng công thức một cách chắc chắn.
+- Người tự học muốn có thầy kèm sát từng dòng nháp thay vì đọc lời giải thụ động từ chatbot.
 
 ---
 
 ## Chạy Nhanh
 
-Lemma chạy cục bộ trên `Python 3.11+` và `Node.js 20+` mà không cần cài Docker.
+Lemma chạy cục bộ trên `Python 3.11+` và `Node.js 20+` không cần Docker, tích hợp sẵn chuyển ngữ `EN | VI` tức thì và năm giao diện dịu mắt.
 
 ### 1. Tạo file `.env` ở thư mục gốc
 

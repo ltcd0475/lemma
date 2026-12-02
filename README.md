@@ -2,9 +2,9 @@
 
 **English** | [Tiếng Việt](./docs/README.vi.md)
 
-**Lemma** is an AI tutor platform that turns textbooks, research papers, and lecture slides into interactive, memory-tracked lessons.
+**Lemma** is a real 1-on-1 tutor for your study materials, not a chatbot that solves problems for you.
 
-Unlike standard AI chatbots that generate unverified walls of text, **Lemma** verifies math symbolically, prevents hallucinated learner profiles, and remembers what you actually understand across sessions.
+Chatbots dump full answers that create an illusion of understanding, whereas **Lemma** guides you step by step on a live board until you can solve problems yourself.
 
 ![Lemma Interactive Classroom Demo](./promo/your-learning-promo.gif)
 
@@ -12,39 +12,39 @@ Unlike standard AI chatbots that generate unverified walls of text, **Lemma** ve
 
 ## Highlights
 
-- Every lesson runs through a deep verification pass backed by symbolic math so answers stay accurate rather than guessed.
-- You can interrupt the tutor mid-explanation for side questions without breaking the main derivation or losing your place.
-- The tutor logs a mistake only when backed by direct evidence from your answers, scratchwork, or diagram clicks.
-- Handwriting, formula edits, and screenshot crops from any document feed directly into step-by-step diagnosis.
-- Your knowledge graph keeps easily confused concepts distinct and schedules reviews starting from weak foundations.
-- Study insights consolidate in the background while you pause so upcoming chapters start ready to go.
-- Multi-format study materials load together quickly with instant `EN | VI` switching, five calm visual themes, and multi-key API rotation.
+- Teaches in short steps on a live board and pauses at key moments so you reason through the answer.
+- Proactively detects when you are stuck and opens a side scratchpad to patch missing prerequisites without spoiling the solution.
+- Grades handwritten or typed math line by line and marks the exact step where your algebra went wrong.
+- Runs a deep post-teaching verification pass with symbolic math to keep every derivation accurate.
+- Builds interactive simulations directly on the board for abstract formulas, systems, and algorithms.
+- Lets you crop any diagram or equation for side questions while keeping your main derivation intact.
+- Merges textbooks, papers, and slides into one roadmap and schedules reviews starting from your weakest foundations.
 
 ---
 
 ## How Lemma Stands Apart
 
-| Typical AI Chat & PDF Tools | Lemma |
+| Typical AI Chatbots & PDF Tools | 1-on-1 Tutoring in Lemma |
 | :--- | :--- |
-| Predict text answers with unverified algebra and formulas | Run a deep verification loop with symbolic math checks |
-| Lose lesson focus whenever you ask follow-up questions | Isolate side questions cleanly and return to your paused step |
-| Guess user weak spots or forget progress after closing the tab | Store only evidence-backed mistakes in a persistent knowledge graph |
-| Group opposing terms blindly when parsing multiple documents | Keep similar concepts separated with clear contrast relationships |
-| Fail halfway through large PDFs on a single API quota | Rotate smoothly across multiple API keys and fallback vision models |
+| Dump full solutions that create an illusion of understanding | Guide step by step and pause for active reasoning |
+| Sit idle waiting for prompts while you are stuck | Proactively spot struggle and patch missing prerequisites |
+| Guess algebra steps or check only final answers | Verify math symbolically and flag exact scratchwork slips |
+| Lose the main lesson thread whenever you ask side questions | Isolate side tangents cleanly and return to your paused step |
+| Forget your actual weak spots once the chat tab closes | Track verified mistakes and schedule foundation-first reviews |
 
 ---
 
 ## Who It Is For
 
-- University students learning math, computer science, physics, or engineering from slides and textbooks.
-- Researchers and engineers unpacking dense papers who need verified step-by-step reasoning.
-- Self-learners who want active checkpoints, ink feedback, and memory retention instead of passive reading.
+- University students studying math, computer science, physics, or engineering from textbooks and slides.
+- Engineers and researchers unpacking formula-heavy papers who need verified step-by-step derivations.
+- Self-learners who want a real tutor checking their scratchwork instead of passive chatbot answers.
 
 ---
 
 ## Quick Start
 
-Lemma runs locally with `Python 3.11+` and `Node.js 20+` without requiring Docker.
+Lemma runs locally on `Python 3.11+` and `Node.js 20+` without Docker, featuring instant `EN | VI` switching and five eye-comfort studio themes.
 
 ### 1. Create `.env` in the project root
 
@@ -60,7 +60,7 @@ LLM_MAX_RETRIES=3
 ```
 
 > [!TIP]
-> Add multiple comma-separated API keys in `.env` or paste a key list directly in **Profile → `AI & Keys`**. Lemma balances load across healthy keys, skips rate-limited keys automatically, and supports Gemini, OpenAI, Claude, DeepSeek, Groq, and local Ollama.
+> Add multiple comma-separated API keys in `.env` or paste a key list in **Profile → `AI & Keys`** to balance load automatically across Gemini, OpenAI, Claude, DeepSeek, Groq, and local Ollama.
 
 You can also run offline with **Ollama**.
 
