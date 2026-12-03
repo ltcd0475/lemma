@@ -13,11 +13,18 @@ import {
 import type { InteractiveSimulationData } from "../../types";
 import { useI18n } from "../../i18n";
 
+export interface SimulationParamSyncRequest {
+  seq: number;
+  simulationId?: string;
+  values: Record<string, unknown>;
+}
+
 interface SimulationSandboxProps {
   simulation: InteractiveSimulationData | null;
   isLoading: boolean;
   compact?: boolean;
   latestValues?: Record<string, unknown>;
+  paramSyncRequest?: SimulationParamSyncRequest | null;
   onGenerateSimulation: () => void;
   onSimulationChange: (widgetId: string, values: Record<string, unknown>) => void;
   onRecordObservation?: (simTitle: string, values: Record<string, unknown>) => void;
@@ -28,6 +35,7 @@ export const SimulationSandbox: React.FC<SimulationSandboxProps> = ({
   isLoading,
   compact = false,
   latestValues,
+  paramSyncRequest,
   onGenerateSimulation,
   onSimulationChange,
   onRecordObservation,
@@ -55,6 +63,21 @@ export const SimulationSandbox: React.FC<SimulationSandboxProps> = ({
     window.addEventListener("message", handleMessage);
     return () => window.removeEventListener("message", handleMessage);
   }, [simulation?.simulation_id, onSimulationChange]);
+
+  useEffect(() => {
+    if (!paramSyncRequest || paramSyncRequest.seq <= 0 || !simulation) return;
+    if (
+      paramSyncRequest.simulationId &&
+      simulation.simulation_id &&
+      paramSyncRequest.simulationId !== simulation.simulation_id
+    ) {
+      return;
+    }
+    iframeRef.current?.contentWindow?.postMessage(
+      { type: "OMNI_SET_PARAMS", values: paramSyncRequest.values },
+      "*"
+    );
+  }, [paramSyncRequest, simulation]);
 
   useEffect(() => {
     return () => {
@@ -157,7 +180,10 @@ export const SimulationSandbox: React.FC<SimulationSandboxProps> = ({
 
   if (!simulation) {
     return (
-      <div className="p-8 rounded-2xl bg-white border border-dashed border-[#CBD5E1] text-center space-y-4">
+      <div
+        data-testid="simulation-empty"
+        className="p-8 rounded-2xl bg-white border border-dashed border-[#CBD5E1] text-center space-y-4"
+      >
         <div>
           <div className="inline-flex items-center justify-center gap-2">
             <FlaskConical className="w-5 h-5 text-[#1D4ED8] shrink-0" strokeWidth={1.75} />
@@ -174,6 +200,7 @@ export const SimulationSandbox: React.FC<SimulationSandboxProps> = ({
         </div>
         <button
           type="button"
+          data-testid="simulation-generate-btn"
           disabled={isLoading}
           onClick={onGenerateSimulation}
           className="px-4 py-2 rounded-xl bg-[#1D4ED8] hover:bg-[#1E40AF] text-xs font-semibold text-white disabled:opacity-40 inline-flex items-center gap-2 transition-colors"
@@ -191,6 +218,7 @@ export const SimulationSandbox: React.FC<SimulationSandboxProps> = ({
 
   return (
     <div
+      data-testid="simulation-sandbox"
       className={
         isExpanded
           ? "fixed inset-4 z-50 rounded-2xl bg-white border border-[#CBD5E1] shadow-popover p-4 flex flex-col gap-3"
@@ -304,9 +332,18 @@ export const SimulationSandbox: React.FC<SimulationSandboxProps> = ({
 
       <iframe
         ref={iframeRef}
+        data-testid="simulation-iframe"
         sandbox="allow-scripts"
         srcDoc={simulation.html_code}
         title={simulation.title}
+        onLoad={() => {
+          if (latestValues && Object.keys(latestValues).length > 0) {
+            iframeRef.current?.contentWindow?.postMessage(
+              { type: "OMNI_SET_PARAMS", values: latestValues },
+              "*"
+            );
+          }
+        }}
         className={`w-full rounded-xl border border-[#E2E7F0] bg-[#F8FAFC] ${
           isExpanded ? "flex-1 min-h-[380px]" : compact ? "h-[272px]" : "h-[330px]"
         }`}

@@ -3,6 +3,7 @@ import json
 from typing import Any, Dict, Iterable, List, Optional, Tuple
 
 from agents.base import BaseAgent
+from application.discipline_profiler import format_discipline_pedagogy_block
 from core.i18n import normalize_lang, resolve_qa_response_lang, tr, tutor_language_rule
 from core.schemas import AgentTask, BlackboardState
 from runtime.protocols import (
@@ -15,6 +16,8 @@ from runtime.protocols import (
     visual_action_to_board_action,
 )
 from runtime.react_tools import ReActToolExecutor
+from runtime.telemetry_observer import summarize_telemetry_for_prompt
+from runtime.ui_action_bus import normalize_ui_action
 
 
 class ProfessorAgent(BaseAgent):
@@ -116,7 +119,25 @@ class ProfessorAgent(BaseAgent):
             'or [[BOARD:{"op":"note","id":"tip_1","tone":"tip","text":"Ghi chú ngắn..."}]]\n'
             '- Pin excerpt: [[BOARD:{"op":"pin_excerpt","id":"ex_1","title":"Trích đoạn","page_number":1,"section_ref":"'
             + section_label
-            + '","markdown":"Short quote from [MACRO CONTEXT]"}]]\n'
+            + '","markdown":"Short quote from [MACRO CONTEXT]"}]] '
+            'or pin simulation: [[BOARD:{"op":"pin_simulation","id":"sim_1","title":"Mô phỏng","focus":"<topic>"}]]\n'
+        )
+
+    @staticmethod
+    def _ui_action_protocol_block() -> str:
+        return (
+            "\n[UI ACTION BUS PROTOCOL]\n"
+            '- Optionally trigger workspace UI controls via inline [[UI_ACTION:{"op":"<op>","params":{...},"label":"<short label>","reason":"<why>"}]]:\n'
+            "  * Safe navigation/view ops (auto-execute with 1-tap Undo): switch_omni_tab (scratchpad|simulation|graph|quiz), switch_quiz_submode (quiz|fsrs), "
+            "open_reader, close_reader, reader_navigate (mode, page_number, highlight_text, section), select_course, select_document, select_section, select_subsection, "
+            "select_graph_node, set_graph_scope, set_depth_mode ({\"depth_mode\":\"deep\"|\"express\",\"course_id\"?:...}), "
+            "set_course_discipline ({\"category\":\"stem_theoretical\"|\"computer_science\"|\"engineering_applied\"|\"natural_sciences\"|\"medicine_biology\"|\"economics_finance\"|\"social_sciences\"|\"humanities_law\"|\"general\"|null,\"course_id\"?:...}), "
+            "set_course_project ({\"enabled\":true|false,\"selection_mode\"?:\"suggested\"|\"custom\"|\"none\",\"suggestion_id\"?:...,\"custom_title\"?:...,\"custom_summary\"?:...,\"course_id\"?:...} — NEVER emit enabled=true with selection_mode=\"none\"), "
+            "set_studio_theme, set_language, set_stage_lock, toggle_tutor_panel, focus_quiz_question, "
+            "open_fsrs_review, reveal_fsrs_card, generate_quiz, generate_simulation, set_simulation_params.\n"
+            "  * Destructive/overwrite ops ALWAYS require learner confirmation (server enforces confirm_required — never assume auto-execution): "
+            "delete_course, delete_document, remove_course_doc, clear_chat_history, clear_active_session, delete_user_profile, reset_user_profile, "
+            "delete_student_sheet, delete_student_scratch_item, clear_board_ink, overwrite_board_item, restart_lesson, delete_llm_key.\n"
         )
 
     def _prepare_prompts(
@@ -134,6 +155,29 @@ class ProfessorAgent(BaseAgent):
             allow_query_override=is_qa_turn,
             effective_lang=eff_lang,
         )
+        raw_telemetry = task.metadata.get("workspace_telemetry") or blackboard.artifacts.get("workspace_telemetry")
+        telemetry_summary = summarize_telemetry_for_prompt(raw_telemetry)
+        telemetry_block = (
+            f"\n[LIVE WORKSPACE TELEMETRY]\n{telemetry_summary}\n"
+            if telemetry_summary
+            else ""
+        )
+        raw_discipline_profile = (
+            blackboard.artifacts.get("discipline_profile")
+            or task.metadata.get("discipline_profile")
+        )
+        if not raw_discipline_profile and isinstance(raw_telemetry, dict) and raw_telemetry.get("discipline_category"):
+            tf = str(getattr(blackboard, "target_file", "") or "").strip()
+            active_cid = str(
+                task.metadata.get("course_id")
+                or blackboard.artifacts.get("course_id")
+                or (tf[len("course::"):] if tf.startswith("course::") else "")
+                or ""
+            ).strip()
+            wt_cid = str(raw_telemetry.get("course_id") or "").strip()
+            if not wt_cid or not active_cid or wt_cid == active_cid:
+                raw_discipline_profile = {"category": str(raw_telemetry["discipline_category"]).strip().lower()}
+        pedagogy_block = format_discipline_pedagogy_block(raw_discipline_profile, lang=eff_lang)
 
         if mode == "supplement":
             supp_heading = tr(eff_lang, "### 💡 Bổ trợ & Bắc cầu kiến thức", "### 💡 Conceptual Bridge & Supplement")
@@ -160,12 +204,14 @@ class ProfessorAgent(BaseAgent):
                 '- Invoke [[TOOL_CALL:{"tool":"verify_math","args":{"expr":"<python_sympy_expr>"}}]] (or `diagnose_gap`) BEFORE writing non-trivial numerical/symbolic math when helpful.\n'
                 "[STRICT SUPPLEMENT CONSTRAINTS]\n"
                 "- NEVER emit `[[CHECKPOINT:...]]`, `[[LESSON_COMPLETE]]`, `[[ESCALATE_GLOBAL:...]]`, or `\"op\":\"new_sheet\"` inside supplement mode; append cleanly onto the active sheet.\n"
+                + pedagogy_block
             )
             human_prompt = (
                 f"[CURRENT SECTION]\n{blackboard.target_section or 'EMPTY'}\n\n"
                 f"[UNLEARNED PREREQUISITES]\n{(blackboard.graph_context or {}).get('unlearned', [])}\n\n"
                 f"[ALREADY TAUGHT DRAFT (DO NOT REPEAT)]\n{prev_draft or 'NONE'}\n\n"
                 f"[CURRENT BOARD STATE]\n{board_summary or 'EMPTY'}\n"
+                + telemetry_block
                 + self._omni_board_protocol_block(blackboard.target_section or tr(eff_lang, "Mục hiện tại", "Current Section"))
                 + f"\n[SUPPLEMENT INSTRUCTION]\n{revised_instruction or task.instruction}\n\n"
                 f"[MACRO CONTEXT]\n{(blackboard.macro_context or 'EMPTY')[:6000]}"
@@ -220,6 +266,8 @@ class ProfessorAgent(BaseAgent):
                 + '  * verify_math: {"expr":"Matrix([[4,1],[2,3]]).eigenvals()"} or {"lhs":"<expr1>","rhs":"<expr2>"} — call BEFORE writing non-trivial numerical/symbolic results on the board.\n'
                 + '  * diagnose_gap: {"concept":"<Concept Name>"} — check unlearned prerequisites or misconceptions in Neo4j.\n'
                 + "- Use KaTeX math ($...$ / $$...$$). Never wrap the entire response in code fences."
+                + pedagogy_block
+                + self._ui_action_protocol_block()
             )
         else:
             depth_mode = str(
@@ -315,6 +363,8 @@ class ProfessorAgent(BaseAgent):
                     else ""
                 )
                 + directive_rules
+                + pedagogy_block
+                + self._ui_action_protocol_block()
             )
 
         revision_block = (
@@ -439,7 +489,7 @@ class ProfessorAgent(BaseAgent):
 {json.dumps(blackboard.semantic_memory[:3], ensure_ascii=False) if blackboard.semantic_memory else 'EMPTY'}
 
 [RECENT HISTORY]
-{json.dumps(blackboard.recent_history[:3], ensure_ascii=False) if blackboard.recent_history else 'EMPTY'}{handover_block}{bridge_block}{profile_block}{stack_block}{tail_block}{agenda_block}{lookup_block}{board_block}{visual_block}
+{json.dumps(blackboard.recent_history[:3], ensure_ascii=False) if blackboard.recent_history else 'EMPTY'}{handover_block}{bridge_block}{profile_block}{stack_block}{tail_block}{agenda_block}{lookup_block}{telemetry_block}{board_block}{visual_block}
 [PROFESSOR TASK]
 {task.instruction}
 {revision_block}"""
@@ -487,6 +537,7 @@ class ProfessorAgent(BaseAgent):
         task: AgentTask,
         mode: str,
         interrupted: bool = False,
+        pre_extracted_ui_actions: Optional[List[Dict[str, Any]]] = None,
     ) -> Tuple[str, Dict[str, Any]]:
         directives = extract_professor_directives(raw_content)
         content = directives["clean_markdown"]
@@ -533,11 +584,30 @@ class ProfessorAgent(BaseAgent):
                 default_title=blackboard.target_section or "Tờ nháp 1",
             )
 
+        raw_telemetry = task.metadata.get("workspace_telemetry") or blackboard.artifacts.get("workspace_telemetry")
+        ui_actions: List[Dict[str, Any]] = []
+        source_ui_actions = (
+            pre_extracted_ui_actions
+            if pre_extracted_ui_actions is not None
+            else (directives.get("ui_actions") or [])
+        )
+        for idx_ua, raw_ua in enumerate(source_ui_actions, 1):
+            norm_ua = normalize_ui_action(
+                raw_ua,
+                idx=idx_ua,
+                workspace_telemetry=raw_telemetry,
+                board_context=blackboard.artifacts.get("board_state"),
+            )
+            if norm_ua is not None:
+                ui_actions.append(norm_ua)
+
         meta: Dict[str, Any] = {"mode": mode}
         if visual_beats:
             meta["visual_beats"] = visual_beats
         if board_actions:
             meta["board_actions"] = board_actions
+        if ui_actions:
+            meta["ui_actions"] = ui_actions
         if directives.get("stage_directives"):
             meta["stage_directives"] = directives["stage_directives"]
         if mode != "supplement" and directives.get("checkpoint") is not None:
@@ -554,7 +624,11 @@ class ProfessorAgent(BaseAgent):
             meta["lesson_complete"] = True
         if interrupted:
             meta["interrupted"] = True
-        return content or raw_content, meta
+        had_directive_tags = bool(ui_actions) or any(
+            m in raw_content for m in StreamingBeatExtractor._TAG_MARKERS
+        )
+        final_content = content if (content or had_directive_tags) else raw_content
+        return final_content, meta
 
     def stream_run(
         self,
@@ -572,6 +646,19 @@ class ProfessorAgent(BaseAgent):
         seen_tool_sigs: set[str] = set()
         react_traces: List[str] = []
         bb_lang = normalize_lang(getattr(blackboard, "language", None) or blackboard.artifacts.get("language") or "vi")
+        raw_telemetry = task.metadata.get("workspace_telemetry") or blackboard.artifacts.get("workspace_telemetry")
+        ui_action_seq = 0
+        streamed_ui_actions: List[Dict[str, Any]] = []
+        pending_side_qa_ui: List[Dict[str, Any]] = []
+        can_escalate_side_qa = mode == "side_qa"
+
+        def _flush_pending_side_qa_ui() -> List[Dict[str, Any]]:
+            flushed: List[Dict[str, Any]] = []
+            while pending_side_qa_ui:
+                norm_ui = pending_side_qa_ui.pop(0)
+                streamed_ui_actions.append(norm_ui)
+                flushed.append({"type": "ui_action", "agent": self.name, "ui_action": norm_ui})
+            return flushed
         tool_ctx = {
             "user_id": blackboard.user_id,
             "target_file": blackboard.target_file,
@@ -599,7 +686,8 @@ class ProfessorAgent(BaseAgent):
                     step_chunks.append(raw_delta)
                     for ev in extractor.feed(raw_delta):
                         ev_type = ev.get("type")
-                        if mode == "side_qa" and ev_type in {"escalate_global", "lookup_section"} and emitted_spoken_chars <= 24:
+                        if can_escalate_side_qa and ev_type in {"escalate_global", "lookup_section"} and emitted_spoken_chars <= 24:
+                            pending_side_qa_ui.clear()
                             yield ev
                             return
                         if ev_type == "tool_call":
@@ -612,6 +700,9 @@ class ProfessorAgent(BaseAgent):
                             continue
                         if ev_type == "token_delta":
                             emitted_spoken_chars += len(str(ev["content"]).strip())
+                            if can_escalate_side_qa and emitted_spoken_chars > 24 and pending_side_qa_ui:
+                                for flushed_ev in _flush_pending_side_qa_ui():
+                                    yield flushed_ev
                             yield {"type": "token_delta", "agent": self.name, "content": ev["content"]}
                         elif ev_type == "board_action":
                             act = self._route_board_action(ev["board_action"], task)
@@ -672,6 +763,20 @@ class ProfessorAgent(BaseAgent):
                                     "board_action": routed_pin,
                                     "board_state": updated_state,
                                 }
+                        elif ev_type == "ui_action":
+                            ui_action_seq += 1
+                            norm_ui = normalize_ui_action(
+                                ev.get("ui_action"),
+                                idx=ui_action_seq,
+                                workspace_telemetry=raw_telemetry,
+                                board_context=blackboard.artifacts.get("board_state"),
+                            )
+                            if norm_ui is not None:
+                                if can_escalate_side_qa and emitted_spoken_chars <= 24:
+                                    pending_side_qa_ui.append(norm_ui)
+                                else:
+                                    streamed_ui_actions.append(norm_ui)
+                                    yield {"type": "ui_action", "agent": self.name, "ui_action": norm_ui}
                     if pending_tool_call is not None:
                         break
 
@@ -699,7 +804,15 @@ class ProfessorAgent(BaseAgent):
 
                 for ev in extractor.flush():
                     ev_t = ev.get("type")
+                    if can_escalate_side_qa and ev_t in {"escalate_global", "lookup_section"} and emitted_spoken_chars <= 24:
+                        pending_side_qa_ui.clear()
+                        yield ev
+                        return
                     if ev_t == "token_delta":
+                        emitted_spoken_chars += len(str(ev["content"]).strip())
+                        if can_escalate_side_qa and emitted_spoken_chars > 24 and pending_side_qa_ui:
+                            for flushed_ev in _flush_pending_side_qa_ui():
+                                yield flushed_ev
                         yield {"type": "token_delta", "agent": self.name, "content": ev["content"]}
                     elif ev_t == "board_narration_delta":
                         t_id = str(ev.get("target_id") or "")
@@ -719,14 +832,38 @@ class ProfessorAgent(BaseAgent):
                             "agent": self.name,
                             "stage_directive": ev["stage"],
                         }
+                    elif ev_t == "ui_action":
+                        ui_action_seq += 1
+                        norm_ui = normalize_ui_action(
+                            ev.get("ui_action"),
+                            idx=ui_action_seq,
+                            workspace_telemetry=raw_telemetry,
+                            board_context=blackboard.artifacts.get("board_state"),
+                        )
+                        if norm_ui is not None:
+                            if can_escalate_side_qa and emitted_spoken_chars <= 24:
+                                pending_side_qa_ui.append(norm_ui)
+                            else:
+                                streamed_ui_actions.append(norm_ui)
+                                yield {"type": "ui_action", "agent": self.name, "ui_action": norm_ui}
                 accumulated_raw_parts.extend(step_chunks)
                 break
+
+            for flushed_ev in _flush_pending_side_qa_ui():
+                yield flushed_ev
 
             full_raw = "".join(accumulated_raw_parts)
             is_interrupted = bool(cancel_event is not None and cancel_event.is_set())
             # Reset to initial board before final fold so trace rows/step numbers & paired narrations apply once cleanly
             blackboard.artifacts["board_state"] = initial_board
-            final_text, meta = self._finalize_metadata(full_raw, blackboard, task, mode, interrupted=is_interrupted)
+            final_text, meta = self._finalize_metadata(
+                full_raw,
+                blackboard,
+                task,
+                mode,
+                interrupted=is_interrupted,
+                pre_extracted_ui_actions=streamed_ui_actions,
+            )
             if react_traces:
                 meta["react_steps"] = len(react_traces) + 1
             res = self._build_result(task, final_text, confidence=0.88, metadata=meta)

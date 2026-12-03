@@ -26,6 +26,7 @@ class ChatPayload(BaseModel):
     focused_element_id: Optional[str] = Field(default="", description="Optional board element ID clicked by learner")
     language: Optional[str] = Field(default="", description="Optional UI/tutor language ('vi' | 'en')")
     playhead_commit: Dict[str, Any] = Field(default_factory=dict, description="Optional client playhead prefix commit on mid-step barge-in")
+    workspace_telemetry: Optional[Dict[str, Any]] = Field(default=None, description="Optional live UI workspace telemetry snapshot")
 
 
 @router.post("/chat")
@@ -52,6 +53,7 @@ def chat(
             focused_element_id=payload.focused_element_id or "",
             language=str(payload.language or "").strip(),
             playhead_commit=dict(payload.playhead_commit or {}),
+            workspace_telemetry=dict(payload.workspace_telemetry or {}),
         )
         answer = facade.ask(request)
 

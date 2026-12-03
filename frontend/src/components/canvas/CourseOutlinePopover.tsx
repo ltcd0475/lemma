@@ -8,10 +8,17 @@ import {
   CircleDot,
   Clock,
   Layers,
+  Lock,
   Play,
   Zap,
 } from "lucide-react";
-import type { DocumentProgress, IngestionStatusData, SectionDetail } from "../../types";
+import type {
+  CourseProjectState,
+  DocumentProgress,
+  IngestionStatusData,
+  ProjectMilestone,
+  SectionDetail,
+} from "../../types";
 import { useI18n } from "../../i18n";
 
 interface CourseOutlinePopoverProps {
@@ -24,6 +31,9 @@ interface CourseOutlinePopoverProps {
   displayTitle?: string;
   ingestionStatus: IngestionStatusData | null;
   progress?: DocumentProgress;
+  projectState?: CourseProjectState | null;
+  isOpen?: boolean;
+  onOpenChange?: (open: boolean) => void;
   onSelectSection: (section: string) => void;
   onSelectSubsection: (section: string, subIdx: number) => void;
   onStartSubsectionLesson: (section: string, subIdx: number) => void;
@@ -40,13 +50,22 @@ export const CourseOutlinePopover: React.FC<CourseOutlinePopoverProps> = ({
   displayTitle,
   ingestionStatus,
   progress,
+  projectState = null,
+  isOpen: controlledIsOpen,
+  onOpenChange,
   onSelectSection,
   onSelectSubsection,
   onStartSubsectionLesson,
   onPrioritizeSection,
 }) => {
   const { tx } = useI18n();
-  const [isOpen, setIsOpen] = useState(false);
+  const [localIsOpen, setLocalIsOpen] = useState(false);
+  const isOpen = controlledIsOpen ?? localIsOpen;
+  const setIsOpen = (next: boolean | ((prev: boolean) => boolean)) => {
+    const resolved = typeof next === "function" ? next(isOpen) : next;
+    setLocalIsOpen(resolved);
+    onOpenChange?.(resolved);
+  };
   const [collapsedChapters, setCollapsedChapters] = useState<Record<string, boolean>>({});
   const containerRef = useRef<HTMLDivElement | null>(null);
 
@@ -54,12 +73,13 @@ export const CourseOutlinePopover: React.FC<CourseOutlinePopoverProps> = ({
     if (!isOpen) return;
     const onDocClick = (e: MouseEvent) => {
       if (containerRef.current && !containerRef.current.contains(e.target as Node)) {
-        setIsOpen(false);
+        setLocalIsOpen(false);
+        onOpenChange?.(false);
       }
     };
     document.addEventListener("mousedown", onDocClick);
     return () => document.removeEventListener("mousedown", onDocClick);
-  }, [isOpen]);
+  }, [isOpen, onOpenChange]);
 
   const sectionMap = useMemo(() => {
     const map = new Map<string, SectionDetail>();
@@ -87,6 +107,29 @@ export const CourseOutlinePopover: React.FC<CourseOutlinePopoverProps> = ({
     return Array.from(grouped.entries());
   }, [tableOfContents, sections, tx]);
 
+  const chapterMilestoneMap = useMemo(() => {
+    const map = new Map<string, ProjectMilestone>();
+    if (!projectState?.enabled || !projectState.workspace?.milestones?.length) {
+      return map;
+    }
+    const milestones = projectState.workspace.milestones;
+    const msById = new Map(milestones.map((m) => [m.milestone_id, m]));
+    for (const ms of milestones) {
+      const chKey = (ms.linked_chapter || "").trim().toLowerCase();
+      if (chKey && !map.has(chKey)) {
+        map.set(chKey, ms);
+      }
+    }
+    for (const link of projectState.chapter_links || projectState.workspace.chapter_links || []) {
+      const chKey = (link.chapter_name || "").trim().toLowerCase();
+      const firstId = link.milestone_ids?.[0];
+      if (chKey && firstId && msById.has(firstId) && !map.has(chKey)) {
+        map.set(chKey, msById.get(firstId)!);
+      }
+    }
+    return map;
+  }, [projectState]);
+
   const activeSecDetail = sectionMap.get(selectedSection);
   const activeSubs = activeSecDetail?.subsections || [];
   const activeSub =
@@ -108,12 +151,12 @@ export const CourseOutlinePopover: React.FC<CourseOutlinePopoverProps> = ({
   };
 
   return (
-    <div ref={containerRef} className="relative">
+    <div ref={containerRef} className="relative min-w-0 max-w-[135px] xl:max-w-[165px] 2xl:max-w-[235px]">
       <button
         type="button"
         onClick={() => setIsOpen((v) => !v)}
         disabled={chapters.length === 0}
-        className="flex items-center gap-1.5 max-w-[235px] bg-[#F5F7FA] hover:bg-[#EFF6FF] border border-[#E2E7F0] hover:border-[#93C5FD] rounded-lg px-2.5 py-1.5 text-[11px] text-[#0B0D12] whitespace-nowrap transition-all duration-150 active:scale-[0.985] disabled:opacity-40"
+        className="flex items-center gap-1.5 max-w-full min-w-0 bg-[#F5F7FA] hover:bg-[#EFF6FF] border border-[#E2E7F0] hover:border-[#93C5FD] rounded-lg px-2 py-1.5 text-[11px] text-[#0B0D12] whitespace-nowrap transition-all duration-150 active:scale-[0.985] disabled:opacity-40"
         title={tx("Mở Cây Mục Lục 3 Cấp", "Open 3-Tier Course Outline")}
       >
         <Layers className="w-3.5 h-3.5 text-[#1D4ED8] shrink-0" strokeWidth={1.75} />
@@ -194,6 +237,9 @@ export const CourseOutlinePopover: React.FC<CourseOutlinePopoverProps> = ({
           <div className="flex-1 overflow-y-auto p-3 space-y-2.5 bg-white">
             {chapters.map(([chapterTitle, secList]) => {
               const isChapCollapsed = Boolean(collapsedChapters[chapterTitle]);
+              const matchedMilestone = chapterMilestoneMap.get(
+                chapterTitle.trim().toLowerCase()
+              );
               return (
                 <div
                   key={chapterTitle}
@@ -220,9 +266,32 @@ export const CourseOutlinePopover: React.FC<CourseOutlinePopoverProps> = ({
                         {chapterTitle}
                       </span>
                     </div>
-                    <span className="text-[11px] font-mono tabular-nums text-[#697586] shrink-0">
-                      {secList.length} {tx("mục", "sections")}
-                    </span>
+                    <div className="flex items-center gap-1.5 shrink-0">
+                      {matchedMilestone && (
+                        <span
+                          title={`${matchedMilestone.title} (${matchedMilestone.status})`}
+                          className={`inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded-full text-[9.5px] font-semibold border ${
+                            matchedMilestone.status === "completed"
+                              ? "bg-[#F0FDF4] border-[#BBF7D0] text-[#15803D]"
+                              : matchedMilestone.status === "locked"
+                                ? "bg-[#F8FAFC] border-[#E2E7F0] text-[#697586]"
+                                : "bg-[#EFF6FF] border-[#BFDBFE] text-[#1D4ED8]"
+                          }`}
+                        >
+                          {matchedMilestone.status === "completed" ? (
+                            <Check className="w-2.5 h-2.5" strokeWidth={2.5} />
+                          ) : matchedMilestone.status === "locked" ? (
+                            <Lock className="w-2.5 h-2.5" strokeWidth={2} />
+                          ) : (
+                            <CircleDot className="w-2.5 h-2.5" strokeWidth={2} />
+                          )}
+                          <span>M{matchedMilestone.order_index + 1}</span>
+                        </span>
+                      )}
+                      <span className="text-[11px] font-mono tabular-nums text-[#697586]">
+                        {secList.length} {tx("mục", "sections")}
+                      </span>
+                    </div>
                   </button>
 
                   {!isChapCollapsed && (

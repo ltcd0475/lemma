@@ -41,6 +41,7 @@ import type {
   ChatMessage,
   DepthMode,
   GradingResultData,
+  ImplicitObservationPayload,
   KnowledgeGraphData,
   ParkedSectionSession,
   PrerequisiteCheckPayload,
@@ -52,7 +53,9 @@ import type {
 import { FormattedContent } from "../common/FormattedContent";
 import { KatexMath } from "../common/KatexMath";
 import { LemmaAvatar } from "../common/LemmaAvatar";
+import { ImplicitHintBanner } from "./ImplicitHintBanner";
 import { useI18n, resolveConceptLabel as resolveBilingualConcept, type AppLanguage } from "../../i18n";
+import { computeTutorStreamBlocks, type TutorStreamRenderBlock } from "../../utils/tutorStreamBlocks";
 
 const ENGLISH_HYDE_PREFIXES = [
   "what ",
@@ -190,6 +193,7 @@ interface TutorCompanionProps {
   parkedSessions?: ParkedSectionSession[];
   onSelectSectionFromStack?: (section: string) => void;
   dueFsrsCount?: number;
+  sections?: SectionDetail[];
   currentSectionDetail?: SectionDetail | null;
   currentBoardState?: BoardStateData | null;
   graphData?: KnowledgeGraphData | null;
@@ -203,6 +207,10 @@ interface TutorCompanionProps {
   onAdvanceGate?: () => void;
   anchoredBoardItem?: BoardActionItem | null;
   onClearBoardAnchor?: () => void;
+  implicitObservation?: ImplicitObservationPayload | null;
+  onAcceptImplicitHint?: () => void;
+  onDismissImplicitHint?: () => void;
+  suppressTestIds?: boolean;
 }
 
 const HIGHLIGHTS_STORAGE_KEY = "yl_theory_highlights";
@@ -246,6 +254,7 @@ export const TutorCompanion: React.FC<TutorCompanionProps> = ({
   parkedSessions = [],
   onSelectSectionFromStack,
   dueFsrsCount = 0,
+  sections = [],
   currentSectionDetail = null,
   currentBoardState = null,
   graphData = null,
@@ -259,6 +268,10 @@ export const TutorCompanion: React.FC<TutorCompanionProps> = ({
   onAdvanceGate,
   anchoredBoardItem = null,
   onClearBoardAnchor,
+  implicitObservation = null,
+  onAcceptImplicitHint,
+  onDismissImplicitHint,
+  suppressTestIds = false,
 }) => {
   const { lang, tx } = useI18n();
   void depthMode;
@@ -342,158 +355,47 @@ export const TutorCompanion: React.FC<TutorCompanionProps> = ({
   };
 
   const isGlobalHub = !selectedCourse && !selectedDocument;
-  const isCourseTrunk = isGlobalHub || courseViewMode === "course" || !selectedSection;
+  const trimmedSelectedSection = selectedSection.trim();
+  const isCourseTrunk = isGlobalHub || courseViewMode === "course" || !trimmedSelectedSection;
   const isInActiveSectionPop =
     !isCourseTrunk &&
     Boolean(activeSession) &&
-    (!activeSession?.section || activeSession.section === selectedSection);
+    (!activeSession?.section || activeSession.section.trim() === trimmedSelectedSection);
 
   const primaryParkedSession = useMemo(
     () => parkedSessions.find((ps) => Boolean(ps.section)) || null,
     [parkedSessions]
   );
 
-  const reopenPopTarget = primaryParkedSession?.section || selectedSection || "";
+  const reopenPopTarget = primaryParkedSession?.section || trimmedSelectedSection || "";
 
-  type StreamRenderBlock =
-    | {
-        kind: "milestone";
-        key: string;
-        section: string;
-        handover: SectionHandoverData;
-        turnCount: number;
-      }
-    | {
-        kind: "parked_pop";
-        key: string;
-        parked: ParkedSectionSession;
-        turnCount: number;
-      }
-    | {
-        kind: "message";
-        key: string;
-        msg: ChatMessage;
-      };
-
-  const streamBlocks = useMemo<StreamRenderBlock[]>(() => {
-    const parkedMap = new Map<string, ParkedSectionSession>();
-    for (const ps of parkedSessions) {
-      if (ps?.section) {
-        parkedMap.set(ps.section, ps);
-      }
-    }
-    if (activeSession?.section && !parkedMap.has(activeSession.section)) {
-      parkedMap.set(activeSession.section, {
-        section: activeSession.section,
-        status: activeSession.status,
-        current_step_idx: activeSession.current_step_idx,
-        total_steps: activeSession.total_steps,
-        depth_mode: activeSession.depth_mode,
-      });
-    }
-
-    const handoverMap = new Map<string, SectionHandoverData>();
-    for (const h of handovers) {
-      if (h?.from_section && !parkedMap.has(h.from_section)) {
-        handoverMap.set(h.from_section, h);
-      }
-    }
-    for (const m of messages) {
-      const sc = m.metadata?.summary_card;
-      if (
-        m.metadata?.is_summary_card &&
-        sc?.section &&
-        !sc.next_sub_title &&
-        !parkedMap.has(sc.section)
-      ) {
-        if (!handoverMap.has(sc.section)) {
-          handoverMap.set(
-            sc.section,
-            sc.handover_digest || {
-              from_section: sc.section,
-              key_formulas: [],
-              student_insights: sc.mastered_concepts || [],
-              unresolved_notes: sc.unresolved_concepts || [],
-              summary_text: tx(
-                `Đã hoàn thành mục "${sc.section}".`,
-                `Completed "${sc.section}".`
-              ),
-            }
-          );
-        }
-      }
-    }
-
-    const totalTurnsBySec = new Map<string, number>();
-    for (const m of messages) {
-      const scope =
-        m.metadata?.frame_tier === "course"
-          ? ""
-          : String(m.metadata?.section_scope ?? "").trim();
-      if (scope) {
-        totalTurnsBySec.set(scope, (totalTurnsBySec.get(scope) || 0) + 1);
-      }
-    }
-
-    const blocks: StreamRenderBlock[] = [];
-
-    // 1. Level 0 Global Hub (`Sảnh chính` — cross-course study advisor)
-    if (isGlobalHub) {
-      for (const m of messages) {
-        const tier = m.metadata?.frame_tier;
-        const secScope = String(m.metadata?.section_scope ?? "").trim();
-        if (tier === "global" || (!secScope && !m.metadata?.course_id)) {
-          blocks.push({ kind: "message", key: m.id, msg: m });
-        }
-      }
-      return blocks;
-    }
-
-    // 2. Inside a Section Pop (Frame 1): strict isolation — ONLY this section's turns + any global turn delegated FROM this section
-    if (!isCourseTrunk && selectedSection) {
-      for (const m of messages) {
-        const secScope = String(m.metadata?.section_scope ?? "").trim();
-        const delegatedFrom = String(m.metadata?.delegated_from_section ?? "").trim();
-        const belongsToPop =
-          (m.metadata?.frame_tier !== "course" && secScope === selectedSection) ||
-          delegatedFrom === selectedSection;
-        if (belongsToPop) {
-          blocks.push({ kind: "message", key: m.id, msg: m });
-        }
-      }
-      return blocks;
-    }
-
-    // 3. Course Trunk (`Mạch chính` — Frame 0): completed Milestone Capsules + Parked Pop Cards + Course-level Q&A
-    for (const [sec, ho] of handoverMap.entries()) {
-      blocks.push({
-        kind: "milestone",
-        key: `ms_${sec}`,
-        section: sec,
-        handover: ho,
-        turnCount: totalTurnsBySec.get(sec) || 0,
-      });
-    }
-
-    for (const [sec, ps] of parkedMap.entries()) {
-      blocks.push({
-        kind: "parked_pop",
-        key: `parked_${sec}`,
-        parked: ps,
-        turnCount: totalTurnsBySec.get(sec) || 0,
-      });
-    }
-
-    for (const m of messages) {
-      const secScope = String(m.metadata?.section_scope ?? "").trim();
-      const isCourseMsg = m.metadata?.frame_tier === "course" || !secScope;
-      if (isCourseMsg && !m.metadata?.is_return_digest && !m.metadata?.is_summary_card && m.metadata?.frame_tier !== "global") {
-        blocks.push({ kind: "message", key: m.id, msg: m });
-      }
-    }
-
-    return blocks;
-  }, [activeSession, handovers, isCourseTrunk, isGlobalHub, messages, parkedSessions, selectedSection, tx]);
+  const streamBlocks = useMemo<TutorStreamRenderBlock[]>(
+    () =>
+      computeTutorStreamBlocks({
+        messages,
+        activeSession,
+        handovers,
+        parkedSessions,
+        sections,
+        currentSectionDetail,
+        selectedSection: trimmedSelectedSection,
+        isCourseTrunk,
+        isGlobalHub,
+        tx,
+      }),
+    [
+      activeSession,
+      currentSectionDetail,
+      handovers,
+      isCourseTrunk,
+      isGlobalHub,
+      messages,
+      parkedSessions,
+      sections,
+      trimmedSelectedSection,
+      tx,
+    ]
+  );
 
   const lastCourseTutorMsgId = useMemo(() => {
     if (!isCourseTrunk) return "";
@@ -1965,6 +1867,13 @@ export const TutorCompanion: React.FC<TutorCompanionProps> = ({
           </div>
         )}
 
+        <ImplicitHintBanner
+          observation={implicitObservation}
+          language={lang}
+          onAskLemma={() => onAcceptImplicitHint?.()}
+          onDismiss={() => onDismissImplicitHint?.()}
+        />
+
         {/* Quiet Borderless Ghost Suggestion Links */}
         {contextualChips.chips.length > 0 && !inputQuery.trim() && !isThinking && !isLessonStreaming && (
           dismissedChipState !== contextualChips.stateKey ? (
@@ -2132,7 +2041,8 @@ export const TutorCompanion: React.FC<TutorCompanionProps> = ({
 
             <input
               ref={tutorInputRef}
-              id="tutor-chat-input"
+              id={suppressTestIds ? undefined : "tutor-chat-input"}
+              data-testid={suppressTestIds ? undefined : "tutor-chat-input"}
               name="tutor_query"
               aria-label={tx("Nhập câu hỏi cho Lemma", "Ask Lemma")}
               type="text"
@@ -2164,6 +2074,7 @@ export const TutorCompanion: React.FC<TutorCompanionProps> = ({
 
             <button
               type="submit"
+              data-testid={suppressTestIds ? undefined : "tutor-send-btn"}
               disabled={!canSubmitComposer}
               aria-label={tx("Gửi tin nhắn", "Send message")}
               className="p-2 rounded-xl bg-[var(--accent-ink)] text-white disabled:opacity-30 disabled:cursor-not-allowed transition-opacity hover:opacity-90 shrink-0"

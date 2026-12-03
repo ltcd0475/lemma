@@ -181,35 +181,34 @@ class Neo4jManager(IGraphStore):
         path = getattr(self, "_local_snapshot_path", "")
         if not path:
             return
-        lock = getattr(self, "_snapshot_lock", None)
-        payload = {
-            "version": 1,
-            "users": self._users_store(),
-            "concepts": self._concepts_store(),
-            "edges": self._edges_store(),
-            "tocs": self._tocs_store(),
-            "learned": {uid: sorted(cids) for uid, cids in self._learned_store().items()},
-            "misconceptions": [
-                [uid, cid, detail, self._misconception_evidence_store().get((uid, cid), {})]
-                for (uid, cid), detail in self._misconceptions_store().items()
-            ],
-            "fsrs": [[uid, cid, card] for (uid, cid), card in self._fsrs_store().items()],
-            "sessions": self._sessions_store(),
-            "turns": self._turns_store(),
-            "profiles": self._profiles_store(),
-            "handovers": self._handovers_store(),
-            "bridges": [[uid, fn, sec, b] for (uid, fn, sec), b in self._bridges_store().items()],
-            "courses": self._courses_store(),
-        }
+        lock = self._get_snapshot_lock()
+
+        def _build_payload() -> Dict[str, Any]:
+            return {
+                "version": 1,
+                "users": self._users_store(),
+                "concepts": self._concepts_store(),
+                "edges": self._edges_store(),
+                "tocs": self._tocs_store(),
+                "learned": {uid: sorted(cids) for uid, cids in self._learned_store().items()},
+                "misconceptions": [
+                    [uid, cid, detail, self._misconception_evidence_store().get((uid, cid), {})]
+                    for (uid, cid), detail in self._misconceptions_store().items()
+                ],
+                "fsrs": [[uid, cid, card] for (uid, cid), card in self._fsrs_store().items()],
+                "sessions": self._sessions_store(),
+                "turns": self._turns_store(),
+                "profiles": self._profiles_store(),
+                "handovers": self._handovers_store(),
+                "bridges": [[uid, fn, sec, b] for (uid, fn, sec), b in self._bridges_store().items()],
+                "courses": self._courses_store(),
+            }
+
         tmp_path = f"{path}.tmp"
         try:
             os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
-            if lock is not None:
-                with lock:
-                    with open(tmp_path, "w", encoding="utf-8") as fp:
-                        json.dump(payload, fp, ensure_ascii=False)
-                    os.replace(tmp_path, path)
-            else:
+            with lock:
+                payload = _build_payload()
                 with open(tmp_path, "w", encoding="utf-8") as fp:
                     json.dump(payload, fp, ensure_ascii=False)
                 os.replace(tmp_path, path)
@@ -467,20 +466,27 @@ class Neo4jManager(IGraphStore):
                     tid = str(r["id"] or "").strip()
                     if not uid or not tid:
                         continue
-                    bucket = self._turns_store().setdefault(uid, [])
-                    if not any(t.get("id") == tid for t in bucket):
-                        bucket.append({
-                            "id": tid,
-                            "query": str(r["query"] or ""),
-                            "raw_answer": str(r["raw_answer"] or ""),
-                            "summary": str(r["summary"] or ""),
-                            "file": str(r["file"] or ""),
-                            "section": str(r["section"] or ""),
-                            "timestamp": r["ts"],
-                        })
-                        stats["pulled"] += 1
+                    with self._get_snapshot_lock():
+                        bucket = self._turns_store().setdefault(uid, [])
+                        if not any(t.get("id") == tid for t in bucket):
+                            bucket.append({
+                                "id": tid,
+                                "query": str(r["query"] or ""),
+                                "raw_answer": str(r["raw_answer"] or ""),
+                                "summary": str(r["summary"] or ""),
+                                "file": str(r["file"] or ""),
+                                "section": str(r["section"] or ""),
+                                "timestamp": r["ts"],
+                            })
+                            stats["pulled"] += 1
 
-                for uid, local_turns in self._turns_store().items():
+                with self._get_snapshot_lock():
+                    turns_snapshot = [
+                        (uid, [dict(t) for t in local_turns])
+                        for uid, local_turns in self._turns_store().items()
+                    ]
+
+                for uid, local_turns in turns_snapshot:
                     for t in local_turns:
                         tid = str(t.get("id") or "").strip()
                         if not tid:
@@ -562,6 +568,13 @@ class Neo4jManager(IGraphStore):
             self._memory_tocs = {}
         return self._memory_tocs
 
+    def _get_snapshot_lock(self) -> threading.RLock:
+        lock = getattr(self, "_snapshot_lock", None)
+        if lock is None:
+            lock = threading.RLock()
+            self._snapshot_lock = lock
+        return lock
+
     def _turns_store(self) -> Dict[str, List[Dict[str, Any]]]:
         if not hasattr(self, "_memory_turns"):
             self._memory_turns = {}
@@ -587,27 +600,28 @@ class Neo4jManager(IGraphStore):
         clean_title = str(title or "").strip() or "Môn học mới"
         cid = str(course_id or "").strip() or f"course_{uuid.uuid4().hex[:8]}"
         now_ms = int(time.time() * 1000)
-        courses = self._courses_store()
-        if cid in courses:
-            existing = courses[cid]
-            if clean_title and not existing.get("title"):
-                existing["title"] = clean_title
-            if description:
-                existing["description"] = description
-            existing["updated_at"] = now_ms
+        with self._get_snapshot_lock():
+            courses = self._courses_store()
+            if cid in courses:
+                existing = courses[cid]
+                if clean_title and not existing.get("title"):
+                    existing["title"] = clean_title
+                if description:
+                    existing["description"] = description
+                existing["updated_at"] = now_ms
+                self._save_local_snapshot()
+                return dict(existing)
+            entry: Dict[str, Any] = {
+                "course_id": cid,
+                "title": clean_title,
+                "description": str(description or "").strip(),
+                "documents": [],
+                "created_at": now_ms,
+                "updated_at": now_ms,
+            }
+            courses[cid] = entry
             self._save_local_snapshot()
-            return dict(existing)
-        entry: Dict[str, Any] = {
-            "course_id": cid,
-            "title": clean_title,
-            "description": str(description or "").strip(),
-            "documents": [],
-            "created_at": now_ms,
-            "updated_at": now_ms,
-        }
-        courses[cid] = entry
-        self._save_local_snapshot()
-        return dict(entry)
+            return dict(entry)
 
     def update_course(
         self,
@@ -616,17 +630,18 @@ class Neo4jManager(IGraphStore):
         description: Optional[str] = None,
     ) -> Optional[Dict[str, Any]]:
         cid = str(course_id or "").strip()
-        courses = self._courses_store()
-        if not cid or cid not in courses:
-            return None
-        course = courses[cid]
-        if title is not None and title.strip():
-            course["title"] = title.strip()
-        if description is not None:
-            course["description"] = description.strip()
-        course["updated_at"] = int(time.time() * 1000)
-        self._save_local_snapshot()
-        return dict(course)
+        with self._get_snapshot_lock():
+            courses = self._courses_store()
+            if not cid or cid not in courses:
+                return None
+            course = courses[cid]
+            if title is not None and title.strip():
+                course["title"] = title.strip()
+            if description is not None:
+                course["description"] = description.strip()
+            course["updated_at"] = int(time.time() * 1000)
+            self._save_local_snapshot()
+            return dict(course)
 
     def get_course(self, course_id: str) -> Optional[Dict[str, Any]]:
         cid = str(course_id or "").strip()
@@ -672,125 +687,326 @@ class Neo4jManager(IGraphStore):
         if not cid or not clean_doc:
             return {}
         now_ms = int(time.time() * 1000)
-        courses = self._courses_store()
-        if cid not in courses:
-            courses[cid] = {
-                "course_id": cid,
-                "title": display_name or self._pretty_doc_name(original_filename or clean_doc),
-                "description": "",
-                "documents": [],
-                "created_at": now_ms,
-                "updated_at": now_ms,
-            }
-        # Detach from any previous course to keep 1-to-many clean
-        for other_cid, other in courses.items():
-            if other_cid != cid and isinstance(other, dict):
-                other["documents"] = [
-                    d for d in (other.get("documents") or [])
-                    if not (isinstance(d, dict) and d.get("doc_id") == clean_doc)
-                ]
-        course = courses[cid]
-        docs = [d for d in (course.get("documents") or []) if isinstance(d, dict)]
-        clean_disp = str(display_name or "").strip() or self._pretty_doc_name(original_filename or clean_doc)
-        clean_orig = str(original_filename or "").strip() or self._strip_doc_prefix(clean_doc)
-        existing = next((d for d in docs if d.get("doc_id") == clean_doc), None)
-        if existing is not None:
-            if display_name and display_name.strip():
-                existing["display_name"] = clean_disp
-            if original_filename and original_filename.strip():
-                existing["original_filename"] = clean_orig
-        else:
-            docs.append({
-                "doc_id": clean_doc,
-                "display_name": clean_disp,
-                "original_filename": clean_orig,
-                "added_at": now_ms,
-            })
-        course["documents"] = docs
-        course["updated_at"] = now_ms
-        self._save_local_snapshot()
-        return dict(course)
+        with self._get_snapshot_lock():
+            courses = self._courses_store()
+            if cid not in courses:
+                courses[cid] = {
+                    "course_id": cid,
+                    "title": display_name or self._pretty_doc_name(original_filename or clean_doc),
+                    "description": "",
+                    "documents": [],
+                    "created_at": now_ms,
+                    "updated_at": now_ms,
+                }
+            # Detach from any previous course to keep 1-to-many clean
+            for other_cid, other in courses.items():
+                if other_cid != cid and isinstance(other, dict):
+                    other["documents"] = [
+                        d for d in (other.get("documents") or [])
+                        if not (isinstance(d, dict) and d.get("doc_id") == clean_doc)
+                    ]
+            course = courses[cid]
+            docs = [d for d in (course.get("documents") or []) if isinstance(d, dict)]
+            clean_disp = str(display_name or "").strip() or self._pretty_doc_name(original_filename or clean_doc)
+            clean_orig = str(original_filename or "").strip() or self._strip_doc_prefix(clean_doc)
+            existing = next((d for d in docs if d.get("doc_id") == clean_doc), None)
+            if existing is not None:
+                if display_name and display_name.strip():
+                    existing["display_name"] = clean_disp
+                if original_filename and original_filename.strip():
+                    existing["original_filename"] = clean_orig
+            else:
+                existing_mode = course.get("mode_state") if isinstance(course.get("mode_state"), dict) else {}
+                new_doc_entry: Dict[str, Any] = {
+                    "doc_id": clean_doc,
+                    "display_name": clean_disp,
+                    "original_filename": clean_orig,
+                    "added_at": now_ms,
+                }
+                if existing_mode:
+                    new_doc_entry["inherited_depth_mode"] = (
+                        "express"
+                        if str(existing_mode.get("depth_mode") or "").strip().lower() == "express"
+                        else "deep"
+                    )
+                docs.append(new_doc_entry)
+            course["documents"] = docs
+            course["updated_at"] = now_ms
+            self._save_local_snapshot()
+            return dict(course)
+
+    def get_course_mode_state(self, course_id: str) -> Optional[Dict[str, Any]]:
+        cid = str(course_id or "").strip()
+        if not cid:
+            return None
+        with self._get_snapshot_lock():
+            course = self._courses_store().get(cid)
+            if not isinstance(course, dict):
+                return None
+            ms = course.get("mode_state")
+            return json.loads(json.dumps(ms)) if isinstance(ms, dict) else None
+
+    def save_course_mode_state(self, course_id: str, mode_state: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+        cid = str(course_id or "").strip()
+        if not cid or not isinstance(mode_state, dict):
+            return None
+        with self._get_snapshot_lock():
+            courses = self._courses_store()
+            course = courses.get(cid)
+            if not isinstance(course, dict):
+                return None
+            now_ms = int(time.time() * 1000)
+            stored = json.loads(json.dumps(mode_state))
+            stored["course_id"] = cid
+            stored["updated_at_ms"] = now_ms
+            course["mode_state"] = stored
+            course["updated_at"] = now_ms
+            self._save_local_snapshot()
+            return json.loads(json.dumps(stored))
+
+    def get_course_auto_discipline_profile(self, course_id: str) -> Optional[Dict[str, Any]]:
+        cid = str(course_id or "").strip()
+        if not cid:
+            return None
+        with self._get_snapshot_lock():
+            course = self._courses_store().get(cid)
+            if not isinstance(course, dict):
+                return None
+            prof = course.get("auto_discipline_profile")
+            return json.loads(json.dumps(prof)) if isinstance(prof, dict) else None
+
+    def save_course_auto_discipline_profile(
+        self, course_id: str, profile: Dict[str, Any]
+    ) -> Optional[Dict[str, Any]]:
+        cid = str(course_id or "").strip()
+        if not cid or not isinstance(profile, dict):
+            return None
+        with self._get_snapshot_lock():
+            courses = self._courses_store()
+            course = courses.get(cid)
+            if not isinstance(course, dict):
+                return None
+            now_ms = int(time.time() * 1000)
+            stored = json.loads(json.dumps(profile))
+            course["auto_discipline_profile"] = stored
+            course["updated_at"] = now_ms
+            self._save_local_snapshot()
+            return json.loads(json.dumps(stored))
+
+    @staticmethod
+    def _legacy_project_state_belongs_to_user(legacy_ps: Any, uid: str) -> bool:
+        if not isinstance(legacy_ps, dict):
+            return False
+        legacy_ws = legacy_ps.get("workspace")
+        if isinstance(legacy_ws, dict):
+            ws_uid = str(legacy_ws.get("user_id") or "").strip()
+            if ws_uid:
+                return ws_uid == uid
+        return uid == "guest_01"
+
+    def get_course_project_state(self, course_id: str, user_id: str = "guest_01") -> Optional[Dict[str, Any]]:
+        cid = str(course_id or "").strip()
+        if not cid:
+            return None
+        uid = str(user_id or "guest_01").strip() or "guest_01"
+        with self._get_snapshot_lock():
+            course = self._courses_store().get(cid)
+            if not isinstance(course, dict):
+                return None
+            p_states = course.get("project_states")
+            if isinstance(p_states, dict):
+                if isinstance(p_states.get(uid), dict):
+                    return json.loads(json.dumps(p_states[uid]))
+                if not p_states:
+                    legacy_ps = course.get("project_state")
+                    if self._legacy_project_state_belongs_to_user(legacy_ps, uid):
+                        return json.loads(json.dumps(legacy_ps))
+                return None
+            ps = course.get("project_state")
+            if self._legacy_project_state_belongs_to_user(ps, uid):
+                return json.loads(json.dumps(ps))
+            return None
+
+    def save_course_project_state(
+        self,
+        course_id: str,
+        project_state: Dict[str, Any],
+        user_id: str = "guest_01",
+    ) -> Optional[Dict[str, Any]]:
+        cid = str(course_id or "").strip()
+        if not cid or not isinstance(project_state, dict):
+            return None
+        uid = str(user_id or "guest_01").strip() or "guest_01"
+        with self._get_snapshot_lock():
+            courses = self._courses_store()
+            course = courses.get(cid)
+            if not isinstance(course, dict):
+                return None
+            now_ms = int(time.time() * 1000)
+            stored = json.loads(json.dumps(project_state))
+            stored["course_id"] = cid
+            stored["updated_at_ms"] = now_ms
+            p_states = course.setdefault("project_states", {})
+            if not isinstance(p_states, dict):
+                p_states = {}
+                course["project_states"] = p_states
+            if not p_states and uid != "guest_01" and isinstance(course.get("project_state"), dict):
+                p_states["guest_01"] = json.loads(json.dumps(course["project_state"]))
+            p_states[uid] = stored
+            if uid == "guest_01":
+                course["project_state"] = json.loads(json.dumps(stored))
+            course["updated_at"] = now_ms
+            self._save_local_snapshot()
+            return json.loads(json.dumps(stored))
+
+    def record_course_project_suggestions(
+        self,
+        course_id: str,
+        suggestions: List[Dict[str, Any]],
+        user_id: str = "guest_01",
+    ) -> None:
+        cid = str(course_id or "").strip()
+        if not cid or not isinstance(suggestions, list):
+            return
+        uid = str(user_id or "guest_01").strip() or "guest_01"
+        with self._get_snapshot_lock():
+            course = self._courses_store().get(cid)
+            if not isinstance(course, dict):
+                return
+            archive = course.setdefault("project_suggestion_archive", {})
+            if not isinstance(archive, dict):
+                archive = {}
+                course["project_suggestion_archive"] = archive
+            user_arch = archive.setdefault(uid, {})
+            if not isinstance(user_arch, dict):
+                user_arch = {}
+                archive[uid] = user_arch
+            changed = False
+            for item in suggestions:
+                if not isinstance(item, dict):
+                    continue
+                sid = str(item.get("suggestion_id") or "").strip()
+                if not sid:
+                    continue
+                user_arch[sid] = json.loads(json.dumps(item))
+                changed = True
+            if changed:
+                self._save_local_snapshot()
+
+    def get_course_project_suggestions_archive(
+        self,
+        course_id: str,
+        user_id: str = "guest_01",
+    ) -> Dict[str, Dict[str, Any]]:
+        cid = str(course_id or "").strip()
+        if not cid:
+            return {}
+        uid = str(user_id or "guest_01").strip() or "guest_01"
+        with self._get_snapshot_lock():
+            course = self._courses_store().get(cid)
+            if not isinstance(course, dict):
+                return {}
+            archive = course.get("project_suggestion_archive")
+            if not isinstance(archive, dict):
+                return {}
+            user_arch = archive.get(uid)
+            if not isinstance(user_arch, dict):
+                return {}
+            return json.loads(json.dumps(user_arch))
 
     def remove_document_from_course(self, doc_id: str) -> Optional[str]:
         clean_doc = str(doc_id or "").strip()
         if not clean_doc:
             return None
-        courses = self._courses_store()
-        touched_cid: Optional[str] = None
-        for cid in list(courses.keys()):
-            course = courses[cid]
-            docs = course.get("documents") or []
-            filtered = [d for d in docs if not (isinstance(d, dict) and d.get("doc_id") == clean_doc)]
-            if len(filtered) != len(docs):
-                touched_cid = cid
-                course["documents"] = filtered
-                # Prune removed document slices from cached Unified Course Syllabus cleanly
-                syl = course.get("syllabus")
-                if isinstance(syl, dict) and isinstance(syl.get("units"), list):
-                    pruned_units: List[Dict[str, Any]] = []
-                    for u in syl["units"]:
-                        if not isinstance(u, dict):
-                            continue
-                        slices = [
-                            s for s in (u.get("source_slices") or [])
-                            if isinstance(s, dict) and str(s.get("doc_id") or "") != clean_doc
-                        ]
-                        if not slices:
-                            continue
-                        u_copy = dict(u)
-                        u_copy["source_slices"] = slices
-                        u_copy["has_new_supplement"] = any(bool(s.get("is_supplementary_new")) for s in slices)
-                        pruned_units.append(u_copy)
-                    syl["units"] = pruned_units
-                    syl["updated_at"] = int(time.time() * 1000)
-                course["updated_at"] = int(time.time() * 1000)
-                if not filtered and cid.startswith("course_auto_"):
-                    courses.pop(cid, None)
-        if touched_cid is not None:
-            self._save_local_snapshot()
-        return touched_cid
+        with self._get_snapshot_lock():
+            courses = self._courses_store()
+            touched_cid: Optional[str] = None
+            for cid in list(courses.keys()):
+                course = courses[cid]
+                docs = course.get("documents") or []
+                filtered = [d for d in docs if not (isinstance(d, dict) and d.get("doc_id") == clean_doc)]
+                if len(filtered) != len(docs):
+                    touched_cid = cid
+                    course["documents"] = filtered
+                    # Prune removed document slices from cached Unified Course Syllabus cleanly
+                    syl = course.get("syllabus")
+                    if isinstance(syl, dict) and isinstance(syl.get("units"), list):
+                        pruned_units: List[Dict[str, Any]] = []
+                        for u in syl["units"]:
+                            if not isinstance(u, dict):
+                                continue
+                            slices = [
+                                s for s in (u.get("source_slices") or [])
+                                if isinstance(s, dict) and str(s.get("doc_id") or "") != clean_doc
+                            ]
+                            if not slices:
+                                continue
+                            u_copy = dict(u)
+                            u_copy["source_slices"] = slices
+                            u_copy["has_new_supplement"] = any(bool(s.get("is_supplementary_new")) for s in slices)
+                            pruned_units.append(u_copy)
+                        pruned_toc: Dict[str, List[str]] = {}
+                        fallback_chap = str(course.get("title") or "Course").strip() or "Course"
+                        for u in pruned_units:
+                            chap = str(u.get("chapter") or fallback_chap).strip() or fallback_chap
+                            utitle = str(u.get("title") or "").strip()
+                            if utitle:
+                                pruned_toc.setdefault(chap, []).append(utitle)
+                        syl["units"] = pruned_units
+                        syl["table_of_contents"] = pruned_toc
+                        syl["updated_at"] = int(time.time() * 1000)
+                    course["updated_at"] = int(time.time() * 1000)
+                    if not filtered and cid.startswith("course_auto_"):
+                        courses.pop(cid, None)
+            if touched_cid is not None:
+                self._save_local_snapshot()
+            return touched_cid
 
     def get_course_syllabus(self, course_id: str) -> Optional[Dict[str, Any]]:
         cid = str(course_id or "").strip()
-        course = self._courses_store().get(cid)
-        if not isinstance(course, dict):
-            return None
-        syl = course.get("syllabus")
-        return json.loads(json.dumps(syl)) if isinstance(syl, dict) else None
+        with self._get_snapshot_lock():
+            course = self._courses_store().get(cid)
+            if not isinstance(course, dict):
+                return None
+            syl = course.get("syllabus")
+            return json.loads(json.dumps(syl)) if isinstance(syl, dict) else None
 
     def save_course_syllabus(self, course_id: str, syllabus: Dict[str, Any]) -> Optional[Dict[str, Any]]:
         cid = str(course_id or "").strip()
-        courses = self._courses_store()
-        course = courses.get(cid)
-        if not isinstance(course, dict) or not isinstance(syllabus, dict):
-            return None
-        stored = json.loads(json.dumps(syllabus))
-        stored["updated_at"] = int(time.time() * 1000)
-        course["syllabus"] = stored
-        course["updated_at"] = stored["updated_at"]
-        self._save_local_snapshot()
-        return json.loads(json.dumps(stored))
+        with self._get_snapshot_lock():
+            courses = self._courses_store()
+            course = courses.get(cid)
+            if not isinstance(course, dict) or not isinstance(syllabus, dict):
+                return None
+            stored = json.loads(json.dumps(syllabus))
+            stored["updated_at"] = int(time.time() * 1000)
+            course["syllabus"] = stored
+            course["updated_at"] = stored["updated_at"]
+            self._save_local_snapshot()
+            return json.loads(json.dumps(stored))
 
     def delete_course(self, course_id: str) -> List[str]:
         cid = str(course_id or "").strip()
-        courses = self._courses_store()
-        course = courses.pop(cid, None)
-        if not isinstance(course, dict):
-            return []
-        doc_ids = [
-            str(d.get("doc_id") or "")
-            for d in (course.get("documents") or [])
-            if isinstance(d, dict) and str(d.get("doc_id") or "").strip()
-        ]
-        # Clean course-level chat marker turns as well
-        course_turn_marker = f"course::{cid}"
-        for uid in list(self._turns_store().keys()):
-            self._turns_store()[uid] = [
-                t for t in self._turns_store().get(uid, [])
-                if str(t.get("file") or "").strip() != course_turn_marker
+        with self._get_snapshot_lock():
+            courses = self._courses_store()
+            course = courses.pop(cid, None)
+            if not isinstance(course, dict):
+                return []
+            doc_ids = [
+                str(d.get("doc_id") or "")
+                for d in (course.get("documents") or [])
+                if isinstance(d, dict) and str(d.get("doc_id") or "").strip()
             ]
-        self._save_local_snapshot()
-        return doc_ids
+            # Clean course-level chat marker turns as well
+            course_turn_marker = f"course::{cid}"
+            turns_store = self._turns_store()
+            for uid in list(turns_store.keys()):
+                turns_store[uid] = [
+                    t for t in turns_store.get(uid, [])
+                    if str(t.get("file") or "").strip() != course_turn_marker
+                ]
+            self._save_local_snapshot()
+            return doc_ids
 
     def format_source_label(self, doc_id: str) -> str:
         clean = str(doc_id or "").strip()
@@ -1604,12 +1820,14 @@ class Neo4jManager(IGraphStore):
         """Persist a paused Socratic LessonSession node and PAUSED_AT pointer in Neo4j."""
         session_key = self._make_session_key(user_id, file_name, section_title)
         target_concept = str(paused_concept or session_data.get("paused_concept", "")).strip()
+        norm_depth = "express" if str(session_data.get("depth_mode") or "").strip().lower() == "express" else "deep"
         stored = {
             **session_data,
             "session_key": session_key,
             "user_id": user_id,
             "file": file_name,
             "section": section_title,
+            "depth_mode": norm_depth,
             "paused_concept": target_concept,
         }
         self._sessions_store()[session_key] = dict(stored)
@@ -1624,6 +1842,7 @@ class Neo4jManager(IGraphStore):
             s.file = $file,
             s.section = $section,
             s.status = $status,
+            s.depth_mode = $depth_mode,
             s.current_step_idx = $current_step_idx,
             s.total_steps = $total_steps,
             s.paused_agent = $paused_agent,
@@ -1659,6 +1878,7 @@ class Neo4jManager(IGraphStore):
                     file=file_name,
                     section=section_title,
                     status=str(stored.get("status", "WAITING_SOCRATIC")),
+                    depth_mode=norm_depth,
                     current_step_idx=int(stored.get("current_step_idx", 1)),
                     total_steps=int(stored.get("total_steps", 1)),
                     paused_agent=str(stored.get("paused_agent", "")),
@@ -1744,23 +1964,289 @@ class Neo4jManager(IGraphStore):
         except Exception as e:
             print(f"[Neo4j] [!] clear_lesson_session Error: {e}")
 
+    def update_course_sessions_depth_mode(
+        self,
+        user_id: str,
+        target_files: List[str],
+        to_mode: str,
+    ) -> List[str]:
+        """Update depth_mode across all active/parked LessonSessions for a course without touching board/progress."""
+        clean_uid = str(user_id or "guest_01").strip() or "guest_01"
+        normalized_mode = "express" if str(to_mode or "").strip().lower() == "express" else "deep"
+        target_list = [str(f or "").strip() for f in (target_files or []) if str(f or "").strip()]
+        target_set = set(target_list)
+        if not target_set:
+            return []
+
+        migrated: List[str] = []
+        seen_sections: set[str] = set()
+        prefix = f"{clean_uid}::"
+
+        with self._get_snapshot_lock():
+            sessions = self._sessions_store()
+            changed = False
+            for key, sess in list(sessions.items()):
+                if not isinstance(sess, dict):
+                    continue
+                if not (str(key).startswith(prefix) or str(sess.get("user_id") or "") == clean_uid):
+                    continue
+                if str(sess.get("file") or "").strip() not in target_set:
+                    continue
+                sess["depth_mode"] = normalized_mode
+                raw_sd = sess.get("step_data_json")
+                if isinstance(raw_sd, str) and raw_sd.strip():
+                    try:
+                        sd_obj = json.loads(raw_sd)
+                        if isinstance(sd_obj, dict):
+                            sd_obj["depth_mode"] = normalized_mode
+                            sess["step_data_json"] = json.dumps(sd_obj, ensure_ascii=False)
+                    except Exception:
+                        pass
+                raw_bb = sess.get("blackboard_json")
+                if isinstance(raw_bb, str) and raw_bb.strip():
+                    try:
+                        bb_obj = json.loads(raw_bb)
+                        if isinstance(bb_obj, dict):
+                            arts = bb_obj.setdefault("artifacts", {})
+                            if isinstance(arts, dict):
+                                arts["depth_mode"] = normalized_mode
+                            sess["blackboard_json"] = json.dumps(bb_obj, ensure_ascii=False)
+                    except Exception:
+                        pass
+                sec = str(sess.get("section") or "").strip()
+                if sec and sec not in seen_sections:
+                    seen_sections.add(sec)
+                    migrated.append(sec)
+                changed = True
+            if changed:
+                self._save_local_snapshot()
+
+        if self._is_available():
+            query = """
+            MATCH (u:User {id: $user_id})-[:ACTIVE_SESSION]->(s:LessonSession)
+            WHERE coalesce(s.file, '') IN $target_files
+            SET s.depth_mode = $to_mode,
+                s.updated_at = timestamp()
+            RETURN s.session_key AS session_key,
+                   s.section AS section,
+                   s.step_data_json AS step_data_json,
+                   s.blackboard_json AS blackboard_json
+            """
+            try:
+                with self.driver.session() as session:
+                    recs = list(
+                        session.run(
+                            query,
+                            user_id=clean_uid,
+                            target_files=sorted(target_set),
+                            to_mode=normalized_mode,
+                        )
+                    )
+                    for rec in recs:
+                        sec = str(rec.get("section") or "").strip()
+                        if sec and sec not in seen_sections:
+                            seen_sections.add(sec)
+                            migrated.append(sec)
+                        skey = str(rec.get("session_key") or "").strip()
+                        new_sd = None
+                        new_bb = None
+                        raw_sd = rec.get("step_data_json")
+                        if isinstance(raw_sd, str) and raw_sd.strip():
+                            try:
+                                sd_obj = json.loads(raw_sd)
+                                if isinstance(sd_obj, dict):
+                                    sd_obj["depth_mode"] = normalized_mode
+                                    new_sd = json.dumps(sd_obj, ensure_ascii=False)
+                            except Exception:
+                                pass
+                        raw_bb = rec.get("blackboard_json")
+                        if isinstance(raw_bb, str) and raw_bb.strip():
+                            try:
+                                bb_obj = json.loads(raw_bb)
+                                if isinstance(bb_obj, dict):
+                                    arts = bb_obj.setdefault("artifacts", {})
+                                    if isinstance(arts, dict):
+                                        arts["depth_mode"] = normalized_mode
+                                    new_bb = json.dumps(bb_obj, ensure_ascii=False)
+                            except Exception:
+                                pass
+                        if skey and (new_sd is not None or new_bb is not None):
+                            session.run(
+                                """
+                                MATCH (s:LessonSession {session_key: $skey})
+                                SET s.step_data_json = coalesce($new_sd, s.step_data_json),
+                                    s.blackboard_json = coalesce($new_bb, s.blackboard_json)
+                                """,
+                                skey=skey,
+                                new_sd=new_sd,
+                                new_bb=new_bb,
+                            )
+            except Exception as e:
+                print(f"[Neo4j] [!] update_course_sessions_depth_mode Error: {e}")
+
+        return migrated
+
+    def count_course_learning_artifacts(self, user_id: str, target_files: List[str]) -> Dict[str, int]:
+        """Count existing mastery, FSRS cards, board sheets, chat turns, and handovers for lossless switch audits."""
+        clean_uid = str(user_id or "guest_01").strip() or "guest_01"
+        target_list = [str(f or "").strip() for f in (target_files or []) if str(f or "").strip()]
+        target_set = set(target_list)
+        doc_prefixes = [f"{fn}::" for fn in target_list]
+
+        concepts_map = dict(self._concepts_store())
+        learned_set = set(self._learned_store().get(clean_uid, set()))
+        fsrs_keys = {
+            cid for (uid, cid) in self._fsrs_store().keys() if uid == clean_uid
+        }
+
+        if self._is_available():
+            try:
+                with self.driver.session() as session:
+                    rec = session.run(
+                        """
+                        MATCH (u:User {id: $user_id})
+                        OPTIONAL MATCH (u)-[:HAS_LEARNED]->(c1:Concept)
+                        WITH u, collect({c: c1}) AS lrows
+                        OPTIONAL MATCH (u)-[:HAS_MISCONCEPTION]->(c2:Concept)
+                        RETURN lrows, collect({c: c2}) AS mrows
+                        """,
+                        user_id=clean_uid,
+                    ).single()
+                    if rec:
+                        for row in (rec.get("lrows") or []):
+                            c = row.get("c")
+                            if not c:
+                                continue
+                            cid = str(c.get("id") or "").strip()
+                            if cid:
+                                learned_set.add(cid)
+                                fsrs_keys.add(cid)
+                                if cid not in concepts_map:
+                                    concepts_map[cid] = dict(c)
+                        for row in (rec.get("mrows") or []):
+                            c = row.get("c")
+                            if not c:
+                                continue
+                            cid = str(c.get("id") or "").strip()
+                            if cid:
+                                fsrs_keys.add(cid)
+                                if cid not in concepts_map:
+                                    concepts_map[cid] = dict(c)
+            except Exception:
+                pass
+
+        def _concept_in_scope(cid: str) -> bool:
+            if not doc_prefixes:
+                return False
+            c_meta = concepts_map.get(cid)
+            if not isinstance(c_meta, dict):
+                return False
+            locs = [str(loc) for loc in (c_meta.get("source_locators") or [])]
+            return any(loc.startswith(pref) for loc in locs for pref in doc_prefixes)
+
+        scoped_learned = {cid for cid in learned_set if _concept_in_scope(cid)}
+        mastery_count = len(scoped_learned)
+
+        scoped_fsrs = {cid for cid in fsrs_keys if cid in scoped_learned or _concept_in_scope(cid)}
+        fsrs_count = len(scoped_fsrs)
+
+        # Count board sheets across active/parked sessions for target_files
+        seen_sess_keys: set[str] = set()
+        board_sheets_count = 0
+
+        def _count_sheets_in_session(sess_dict: Dict[str, Any]) -> int:
+            bs = sess_dict.get("board_state")
+            if not isinstance(bs, dict) and isinstance(sess_dict.get("board_state_json"), str) and sess_dict["board_state_json"].strip():
+                try:
+                    parsed = json.loads(sess_dict["board_state_json"])
+                    if isinstance(parsed, dict):
+                        bs = parsed
+                except Exception:
+                    bs = None
+            if not isinstance(bs, dict) and isinstance(sess_dict.get("blackboard_json"), str) and sess_dict["blackboard_json"].strip():
+                try:
+                    bb_parsed = json.loads(sess_dict["blackboard_json"])
+                    if isinstance(bb_parsed, dict):
+                        art_bs = (bb_parsed.get("artifacts") or {}).get("board_state")
+                        if isinstance(art_bs, dict):
+                            bs = art_bs
+                except Exception:
+                    bs = None
+            if isinstance(bs, dict):
+                sheets = bs.get("sheets")
+                if isinstance(sheets, list):
+                    return len(sheets)
+                return 1
+            return 0
+
+        for fn in target_list:
+            for sess in self.list_lesson_sessions(clean_uid, fn):
+                if not isinstance(sess, dict):
+                    continue
+                skey = str(sess.get("session_key") or f"{clean_uid}::{fn}::{sess.get('section', '')}")
+                if skey in seen_sess_keys:
+                    continue
+                seen_sess_keys.add(skey)
+                board_sheets_count += _count_sheets_in_session(sess)
+
+        # Count chat turns without 200-item cap
+        chat_turns_count = 0
+        if self._is_available() and target_set:
+            try:
+                with self.driver.session() as session:
+                    rec = session.run(
+                        """
+                        MATCH (u:User {id: $user_id})-[:HAS_TURN]->(t:ChatTurn)
+                        WHERE coalesce(t.file, '') IN $target_files
+                        RETURN count(t) AS cnt
+                        """,
+                        user_id=clean_uid,
+                        target_files=sorted(target_set),
+                    ).single()
+                    if rec is not None and rec.get("cnt") is not None:
+                        chat_turns_count = int(rec["cnt"])
+            except Exception:
+                chat_turns_count = 0
+        else:
+            with self._get_snapshot_lock():
+                raw_turns = list(self._turns_store().get(clean_uid, []))
+            chat_turns_count = sum(
+                1 for t in raw_turns if isinstance(t, dict) and str(t.get("file") or "").strip() in target_set
+            )
+
+        handovers_count = 0
+        for fn in target_list:
+            try:
+                handovers_count += len(self.list_section_handovers(clean_uid, fn))
+            except Exception:
+                pass
+
+        return {
+            "mastery_count": mastery_count,
+            "fsrs_count": fsrs_count,
+            "board_sheets_count": board_sheets_count,
+            "chat_turns_count": chat_turns_count,
+            "handovers_count": handovers_count,
+        }
+
     def reset_user_data(self, user_id: str = "guest_01"):
-        for key in [k for k in self._sessions_store() if k.startswith(f"{user_id}::")]:
-            self._sessions_store().pop(key, None)
-        for key in [k for k in self._misconceptions_store() if k[0] == user_id]:
-            self._misconceptions_store().pop(key, None)
-        for key in [k for k in self._misconception_evidence_store() if k[0] == user_id]:
-            self._misconception_evidence_store().pop(key, None)
-        for key in [k for k in self._fsrs_store() if k[0] == user_id]:
-            self._fsrs_store().pop(key, None)
-        self._learned_store().pop(user_id, None)
-        self._profiles_store().pop(user_id, None)
-        for key in [k for k in self._handovers_store() if k.startswith(f"{user_id}::")]:
-            self._handovers_store().pop(key, None)
-        for key in [k for k in self._bridges_store() if k[0] == user_id]:
-            self._bridges_store().pop(key, None)
-        self._turns_store().pop(user_id, None)
-        self._save_local_snapshot()
+        with self._get_snapshot_lock():
+            for key in [k for k in self._sessions_store() if k.startswith(f"{user_id}::")]:
+                self._sessions_store().pop(key, None)
+            for key in [k for k in self._misconceptions_store() if k[0] == user_id]:
+                self._misconceptions_store().pop(key, None)
+            for key in [k for k in self._misconception_evidence_store() if k[0] == user_id]:
+                self._misconception_evidence_store().pop(key, None)
+            for key in [k for k in self._fsrs_store() if k[0] == user_id]:
+                self._fsrs_store().pop(key, None)
+            self._learned_store().pop(user_id, None)
+            self._profiles_store().pop(user_id, None)
+            for key in [k for k in self._handovers_store() if k.startswith(f"{user_id}::")]:
+                self._handovers_store().pop(key, None)
+            for key in [k for k in self._bridges_store() if k[0] == user_id]:
+                self._bridges_store().pop(key, None)
+            self._turns_store().pop(user_id, None)
+            self._save_local_snapshot()
         if not self._is_available():
             return
         query_turns = "MATCH (u:User {id: $user_id})-[r:HAS_TURN]->(t:ChatTurn) DETACH DELETE t"
@@ -2207,12 +2693,18 @@ class Neo4jManager(IGraphStore):
             label="get_global_visual_graph",
         )
 
-    def get_course_visual_graph(self, user_id: str, doc_ids: List[str]) -> Dict[str, List[Dict[str, Any]]]:
-        """Fetch unified concepts and relations spanning all files inside a Course Workspace."""
+    def get_course_visual_graph(
+        self,
+        user_id: str,
+        doc_ids: List[str],
+        chapter_name: Optional[str] = None,
+    ) -> Dict[str, List[Dict[str, Any]]]:
+        """Fetch unified concepts and relations spanning all files (or one chapter) inside a Course Workspace."""
         clean_docs = [str(d).strip() for d in (doc_ids or []) if str(d).strip()]
         if not clean_docs:
             return {"nodes": [], "edges": []}
-        prefixes = [f"{d}::" for d in clean_docs]
+        clean_chap = str(chapter_name or "").strip()
+        prefixes = [f"{d}::{clean_chap}::" for d in clean_docs] if clean_chap else [f"{d}::" for d in clean_docs]
         return self._fetch_visual_graph(
             user_id=user_id,
             c_where="any(p IN $prefixes WHERE any(loc IN c.source_locators WHERE loc STARTS WITH p))",
@@ -2241,7 +2733,8 @@ class Neo4jManager(IGraphStore):
         """Fetches the N most recent chat summaries filtered by workspace/global scope."""
         safe_limit = max(1, int(limit or 5))
         if not self._is_available():
-            raw = list(self._turns_store().get(user_id, []))
+            with self._get_snapshot_lock():
+                raw = list(self._turns_store().get(user_id, []))
             if global_only:
                 raw = [t for t in raw if not str(t.get("file") or "").strip()]
             elif allowed_files is not None:
@@ -2283,10 +2776,11 @@ class Neo4jManager(IGraphStore):
         if not self._is_available():
             id_set = set(turn_ids)
             out: List[Dict[str, Any]] = []
-            for turns in self._turns_store().values():
-                for t in turns:
-                    if t.get("id") in id_set:
-                        out.append({"id": t["id"], "query": t["query"], "answer": t.get("raw_answer", "")})
+            with self._get_snapshot_lock():
+                for turns in self._turns_store().values():
+                    for t in turns:
+                        if t.get("id") in id_set:
+                            out.append({"id": t["id"], "query": t["query"], "answer": t.get("raw_answer", "")})
             return out
         cypher = """
         MATCH (t:ChatTurn) WHERE t.id IN $turn_ids
@@ -2298,10 +2792,11 @@ class Neo4jManager(IGraphStore):
 
     def get_raw_chat_turns_by_user(self, user_id: str) -> List[Dict]:
         if not self._is_available():
-            return [
-                {"id": t["id"], "query": t["query"], "answer": t.get("raw_answer", "")}
-                for t in self._turns_store().get(user_id, [])
-            ]
+            with self._get_snapshot_lock():
+                return [
+                    {"id": t["id"], "query": t["query"], "answer": t.get("raw_answer", "")}
+                    for t in self._turns_store().get(user_id, [])
+                ]
         cypher = """
         MATCH (u:User {id: $user_id})-[:HAS_TURN]->(t:ChatTurn)
         RETURN t.id AS id, t.raw_query AS query, t.raw_answer AS answer
@@ -2390,16 +2885,17 @@ class Neo4jManager(IGraphStore):
     def save_chat_turn(self, user_id: str, turn_id: str, query: str, raw_answer: str, summary: str, concept_ids: list = None, target_file: str = "", target_section: str = ""):
         """Persists Episodic Memory in Neo4j (with offline store fallback)."""
         now_ms = int(time.time() * 1000)
-        self._turns_store().setdefault(user_id, []).append({
-            "id": turn_id,
-            "query": query,
-            "raw_answer": raw_answer,
-            "summary": summary,
-            "file": target_file,
-            "section": target_section,
-            "timestamp": now_ms,
-        })
-        self._save_local_snapshot()
+        with self._get_snapshot_lock():
+            self._turns_store().setdefault(user_id, []).append({
+                "id": turn_id,
+                "query": query,
+                "raw_answer": raw_answer,
+                "summary": summary,
+                "file": target_file,
+                "section": target_section,
+                "timestamp": now_ms,
+            })
+            self._save_local_snapshot()
         if not self._is_available():
             return
         cypher = """
@@ -2436,11 +2932,12 @@ class Neo4jManager(IGraphStore):
 
     def get_history_by_section(self, user_id: str, target_file: str, target_section: str, limit: int = 50) -> List[Dict]:
         if not self._is_available():
-            filtered = [
-                {"query": t["query"], "answer": t["raw_answer"]}
-                for t in self._turns_store().get(user_id, [])
-                if t.get("file") == target_file and t.get("section") == target_section
-            ]
+            with self._get_snapshot_lock():
+                filtered = [
+                    {"query": t["query"], "answer": t["raw_answer"]}
+                    for t in self._turns_store().get(user_id, [])
+                    if t.get("file") == target_file and t.get("section") == target_section
+                ]
             return filtered[-limit:]
 
         cypher = """
@@ -2473,7 +2970,8 @@ class Neo4jManager(IGraphStore):
         )
 
         if not self._is_available():
-            raw_turns = self._turns_store().get(user_id, [])
+            with self._get_snapshot_lock():
+                raw_turns = list(self._turns_store().get(user_id, []))
             matched: List[Dict[str, Any]] = []
             for t in raw_turns:
                 t_file = str(t.get("file") or "").strip()
@@ -2595,26 +3093,27 @@ class Neo4jManager(IGraphStore):
 
         deleted_ids: List[str] = []
         retained_turns: List[Dict[str, Any]] = []
-        for t in self._turns_store().get(clean_uid, []):
-            t_file = str(t.get("file") or "").strip()
-            t_sec = str(t.get("section") or "").strip()
-            if allowed_set is not None and not clean_sec:
-                matches = t_file in allowed_set
-            elif clean_file:
-                matches = t_file == clean_file and (not clean_sec or t_sec == clean_sec or t_sec == "")
-            else:
-                matches = t_file == ""
-            if matches:
-                tid = str(t.get("id") or "").strip()
-                if tid:
-                    deleted_ids.append(tid)
-            else:
-                retained_turns.append(t)
+        with self._get_snapshot_lock():
+            for t in self._turns_store().get(clean_uid, []):
+                t_file = str(t.get("file") or "").strip()
+                t_sec = str(t.get("section") or "").strip()
+                if allowed_set is not None and not clean_sec:
+                    matches = t_file in allowed_set
+                elif clean_file:
+                    matches = t_file == clean_file and (not clean_sec or t_sec == clean_sec or t_sec == "")
+                else:
+                    matches = t_file == ""
+                if matches:
+                    tid = str(t.get("id") or "").strip()
+                    if tid:
+                        deleted_ids.append(tid)
+                else:
+                    retained_turns.append(t)
 
-        if retained_turns:
-            self._turns_store()[clean_uid] = retained_turns
-        else:
-            self._turns_store().pop(clean_uid, None)
+            if retained_turns:
+                self._turns_store()[clean_uid] = retained_turns
+            else:
+                self._turns_store().pop(clean_uid, None)
 
         if self._is_available():
             try:
@@ -2659,25 +3158,26 @@ class Neo4jManager(IGraphStore):
 
     def delete_source(self, source_name: str) -> None:
         """Removes all knowledge graph nodes, active sessions, and chat turns associated with a file."""
-        for key in [k for k, v in self._sessions_store().items() if v.get("file") == source_name or f"::{source_name}::" in k]:
-            self._sessions_store().pop(key, None)
-        for key in [k for k in self._bridges_store() if k[1] == source_name]:
-            self._bridges_store().pop(key, None)
-        for key in [k for k in self._handovers_store() if isinstance(k, str) and (k.endswith(f"::{source_name}") or f"::{source_name}::" in k)]:
-            self._handovers_store().pop(key, None)
         prefix = f"{source_name}::"
-        for cid in list(self._concepts_store().keys()):
-            c = self._concepts_store()[cid]
-            locs = [loc for loc in (c.get("source_locators") or []) if not str(loc).startswith(prefix)]
-            if locs:
-                c["source_locators"] = locs
-            else:
-                self._concepts_store().pop(cid, None)
-        self._memory_edges = [
-            e for e in self._edges_store()
-            if not str(e.get("locator") or "").startswith(prefix)
-        ]
-        self._save_local_snapshot()
+        with self._get_snapshot_lock():
+            for key in [k for k, v in self._sessions_store().items() if v.get("file") == source_name or f"::{source_name}::" in k]:
+                self._sessions_store().pop(key, None)
+            for key in [k for k in self._bridges_store() if k[1] == source_name]:
+                self._bridges_store().pop(key, None)
+            for key in [k for k in self._handovers_store() if isinstance(k, str) and (k.endswith(f"::{source_name}") or f"::{source_name}::" in k)]:
+                self._handovers_store().pop(key, None)
+            for cid in list(self._concepts_store().keys()):
+                c = self._concepts_store()[cid]
+                locs = [loc for loc in (c.get("source_locators") or []) if not str(loc).startswith(prefix)]
+                if locs:
+                    c["source_locators"] = locs
+                else:
+                    self._concepts_store().pop(cid, None)
+            self._memory_edges = [
+                e for e in self._edges_store()
+                if not str(e.get("locator") or "").startswith(prefix)
+            ]
+            self._save_local_snapshot()
 
         if not self._is_available():
             return
@@ -2753,8 +3253,9 @@ class Neo4jManager(IGraphStore):
     def save_learner_profile(self, user_id: str, profile: Dict[str, Any]) -> None:
         """Persist LearnerCognitiveProfile on (:User) in Neo4j and offline cache."""
         clean_profile = dict(profile or {})
-        self._profiles_store()[user_id] = clean_profile
-        self._save_local_snapshot()
+        with self._get_snapshot_lock():
+            self._profiles_store()[user_id] = clean_profile
+            self._save_local_snapshot()
         if not self._is_available():
             return
         query = """
@@ -2790,10 +3291,11 @@ class Neo4jManager(IGraphStore):
         """Persist a compact SectionHandoverDigest for cross-section rollover."""
         payload = {**handover, "from_section": section_title, "file": file_name}
         key = f"{user_id}::{file_name}"
-        bucket = [h for h in self._handovers_store().get(key, []) if h.get("from_section") != section_title]
-        bucket.append(payload)
-        self._handovers_store()[key] = bucket[-50:]
-        self._save_local_snapshot()
+        with self._get_snapshot_lock():
+            bucket = [h for h in self._handovers_store().get(key, []) if h.get("from_section") != section_title]
+            bucket.append(payload)
+            self._handovers_store()[key] = bucket[-50:]
+            self._save_local_snapshot()
         if not self._is_available():
             return
         query = """
@@ -2889,8 +3391,9 @@ class Neo4jManager(IGraphStore):
     def save_anticipatory_bridge(self, user_id: str, file_name: str, target_section: str, bridge: Dict[str, Any]) -> None:
         """Persist a sleep-time pre-computed AnticipatoryBridgeNote for 0ms lookup at section start."""
         payload = {**bridge, "file": file_name, "target_section": target_section}
-        self._bridges_store()[(user_id, file_name, target_section)] = payload
-        self._save_local_snapshot()
+        with self._get_snapshot_lock():
+            self._bridges_store()[(user_id, file_name, target_section)] = payload
+            self._save_local_snapshot()
         if not self._is_available():
             return
         query = """
@@ -3008,26 +3511,27 @@ class Neo4jManager(IGraphStore):
     def prune_prerequisite_cycles(self, file_name: str = "") -> int:
         """Remove self-loops and 2-cycles on PREREQUISITE_OF edges to preserve DAG soundness."""
         pruned = 0
-        edges = self._edges_store()
-        prereq_pairs = {
-            (e.get("source"), e.get("target"))
-            for e in edges
-            if e.get("relation") == "PREREQUISITE_OF"
-        }
-        cleaned_edges: List[Dict[str, Any]] = []
-        for e in edges:
-            if e.get("relation") == "PREREQUISITE_OF":
-                src = str(e.get("source") or "")
-                tgt = str(e.get("target") or "")
-                if src == tgt:
-                    pruned += 1
-                    continue
-                if (tgt, src) in prereq_pairs and src > tgt:
-                    pruned += 1
-                    continue
-            cleaned_edges.append(e)
-        self._memory_edges = cleaned_edges
-        self._save_local_snapshot()
+        with self._get_snapshot_lock():
+            edges = self._edges_store()
+            prereq_pairs = {
+                (e.get("source"), e.get("target"))
+                for e in edges
+                if e.get("relation") == "PREREQUISITE_OF"
+            }
+            cleaned_edges: List[Dict[str, Any]] = []
+            for e in edges:
+                if e.get("relation") == "PREREQUISITE_OF":
+                    src = str(e.get("source") or "")
+                    tgt = str(e.get("target") or "")
+                    if src == tgt:
+                        pruned += 1
+                        continue
+                    if (tgt, src) in prereq_pairs and src > tgt:
+                        pruned += 1
+                        continue
+                cleaned_edges.append(e)
+            self._memory_edges = cleaned_edges
+            self._save_local_snapshot()
 
         if not self._is_available():
             return pruned

@@ -1,5 +1,7 @@
+import copy
+import math
 from enum import Enum
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 from typing import List, Optional, Dict, Any, Literal
 
 
@@ -442,4 +444,387 @@ class InteractiveSimulation(BaseModel):
     challenge_prompt: str = ""
     target_param: str = ""
     target_value: Optional[float] = None
-    target_tolerance: float = 0.15
+    target_tolerance: float = 0.15
+
+
+# ==============================================================================
+# Stage 1: Live Workspace Telemetry, Implicit Observation & UI Action Bus
+# ==============================================================================
+
+
+class ReaderTelemetry(BaseModel):
+    """Live state of the StudentReferenceReader pane."""
+
+    is_open: bool = False
+    mode: Literal["pdf", "markdown", "figures"] = "pdf"
+    page_number: int = Field(default=1, ge=0)
+    source_file: str = ""
+    section: str = ""
+    highlighted_text: str = ""
+    crop_box: Optional[List[float]] = None
+    zoom_pct: int = Field(default=100, ge=0)
+    dwell_seconds: float = Field(default=0.0, ge=0.0, allow_inf_nan=False)
+
+    @field_validator("highlighted_text", mode="before")
+    @classmethod
+    def _truncate_highlighted_text(cls, v: Any) -> str:
+        if v is None:
+            return ""
+        if not isinstance(v, str):
+            raise ValueError("highlighted_text must be a string")
+        return v[:600]
+
+    @field_validator("crop_box", mode="before")
+    @classmethod
+    def _reject_crop_box_bools(cls, v: Any) -> Any:
+        if isinstance(v, (list, tuple)) and any(isinstance(x, bool) for x in v):
+            raise ValueError("crop_box elements must be numbers, not booleans")
+        return v
+
+    @field_validator("crop_box")
+    @classmethod
+    def _validate_crop_box(cls, v: Optional[List[float]]) -> Optional[List[float]]:
+        if v is None:
+            return None
+        if len(v) != 4:
+            raise ValueError("crop_box must contain exactly 4 numbers")
+        if not all(math.isfinite(x) for x in v):
+            raise ValueError("crop_box coordinates must be finite numbers")
+        return v
+
+
+class BoardTelemetry(BaseModel):
+    """Live state of the ChalkboardScratchpad."""
+
+    active_sheet_id: str = ""
+    active_sheet_kind: Literal["teacher", "side", "student"] = "teacher"
+    active_item_id: str = ""
+    sheets_count: int = Field(default=0, ge=0)
+    items_count: int = Field(default=0, ge=0)
+    drawing_mode: bool = False
+
+
+class GraphTelemetry(BaseModel):
+    """Live state of the Knowledge Graph explorer."""
+
+    selected_node_id: str = ""
+    selected_node_label: str = ""
+    has_misconception: bool = False
+    misconception_detail: str = ""
+    scope: Literal["section", "all"] = "section"
+
+
+class QuizTelemetry(BaseModel):
+    """Live state of Quiz & FSRS sub-modes."""
+
+    total_questions: int = Field(default=0, ge=0)
+    answered_count: int = Field(default=0, ge=0)
+    current_question_idx: int = Field(default=0, ge=0)
+    current_question_text: str = ""
+    answer_change_count: int = Field(default=0, ge=0)
+    is_graded: bool = False
+    score: Optional[float] = Field(default=None, ge=0.0, allow_inf_nan=False)
+    due_fsrs_count: int = Field(default=0, ge=0)
+    active_fsrs_concept_id: str = ""
+    is_fsrs_revealed: bool = False
+
+    @field_validator("current_question_text", mode="before")
+    @classmethod
+    def _truncate_question_text(cls, v: Any) -> str:
+        if v is None:
+            return ""
+        if not isinstance(v, str):
+            raise ValueError("current_question_text must be a string")
+        return v[:300]
+
+
+class SimulationTelemetry(BaseModel):
+    """Live state of active interactive simulation."""
+
+    active_simulation_id: str = ""
+    title: str = ""
+    widget_values: Dict[str, Any] = Field(default_factory=dict)
+
+
+class LessonTelemetry(BaseModel):
+    """Live state of the active Socratic/lesson stream."""
+
+    has_active_session: bool = False
+    status: str = ""
+    current_step_idx: int = Field(default=0, ge=0)
+    total_steps: int = Field(default=0, ge=0)
+    paused_concept: str = ""
+
+
+class WorkspaceTelemetrySnapshot(BaseModel):
+    """Full live UI workspace snapshot attached to every tutor turn."""
+
+    captured_at_ms: int = Field(default=0, ge=0)
+    user_id: str = "guest_01"
+    language: Literal["vi", "en"] = "vi"
+    studio_theme: Literal["swiss", "sage", "ivory", "slate", "dark"] = "swiss"
+    course_id: str = ""
+    document_name: str = ""
+    section_name: str = ""
+    subsection_idx: int = Field(default=0, ge=0)
+    course_view_mode: Literal["section", "course"] = "section"
+    depth_mode: DepthMode = "deep"
+    active_tab: Literal["scratchpad", "simulation", "graph", "quiz"] = "scratchpad"
+    quiz_sub_mode: Literal["quiz", "fsrs"] = "quiz"
+    stage_lock: Literal["auto", "dialogue", "split", "board"] = "auto"
+    is_tutor_collapsed: bool = False
+    discipline_category: Optional[str] = None
+    project_enabled: bool = False
+    project_frozen: bool = False
+    project_title: Optional[str] = None
+    reader: ReaderTelemetry = Field(default_factory=ReaderTelemetry)
+    board: BoardTelemetry = Field(default_factory=BoardTelemetry)
+    graph: GraphTelemetry = Field(default_factory=GraphTelemetry)
+    quiz: QuizTelemetry = Field(default_factory=QuizTelemetry)
+    simulation: SimulationTelemetry = Field(default_factory=SimulationTelemetry)
+    lesson: LessonTelemetry = Field(default_factory=LessonTelemetry)
+
+
+LiveWorkspaceTelemetry = WorkspaceTelemetrySnapshot
+
+
+ImplicitSignalKind = Literal[
+    "quiz_answer_hesitation",
+    "misconception_node_click",
+    "difficult_page_dwell",
+]
+
+UIAutonomyTier = Literal["auto_undo", "confirm_required"]
+
+UIActionStatus = Literal["applied", "undone", "confirmed", "cancelled", "failed"]
+
+UIActionOp = Literal[
+    # Tier 1 — safe / reversible (auto_undo) — 50 ops
+    "switch_omni_tab",
+    "switch_quiz_submode",
+    "set_depth_mode",
+    "set_course_discipline",
+    "set_course_project",
+    "set_studio_theme",
+    "set_language",
+    "set_stage_lock",
+    "toggle_tutor_panel",
+    "toggle_tts",
+    "toggle_ambient_copilot",
+    "open_reader",
+    "close_reader",
+    "reader_navigate",
+    "select_course",
+    "select_document",
+    "select_unified_syllabus",
+    "select_section",
+    "select_subsection",
+    "switch_course_view",
+    "toggle_course_outline",
+    "filter_courses",
+    "select_graph_node",
+    "set_graph_scope",
+    "mark_concepts_learned",
+    "focus_board_item",
+    "switch_board_sheet",
+    "create_student_sheet",
+    "add_student_scratch_item",
+    "toggle_drawing_mode",
+    "submit_board_blank",
+    "start_lesson",
+    "interrupt_lesson",
+    "resume_lesson",
+    "pop_stack_frame",
+    "generate_quiz",
+    "focus_quiz_question",
+    "open_fsrs_review",
+    "reveal_fsrs_card",
+    "generate_simulation",
+    "spawn_board_simulation",
+    "set_simulation_params",
+    "generate_briefing",
+    "stepper_control",
+    "open_llm_settings",
+    "open_upload_modal",
+    "switch_user_profile",
+    "create_user_profile",
+    "enter_time_travel",
+    "exit_time_travel",
+    # Tier 2 — destructive / overwrite (confirm_required) — 13 ops
+    "delete_course",
+    "delete_document",
+    "remove_course_doc",
+    "clear_chat_history",
+    "clear_active_session",
+    "delete_user_profile",
+    "reset_user_profile",
+    "delete_student_sheet",
+    "delete_student_scratch_item",
+    "clear_board_ink",
+    "overwrite_board_item",
+    "restart_lesson",
+    "delete_llm_key",
+]
+
+TIER1_AUTO_UNDO_OPS: frozenset[str] = frozenset({
+    "switch_omni_tab",
+    "switch_quiz_submode",
+    "set_depth_mode",
+    "set_course_discipline",
+    "set_course_project",
+    "set_studio_theme",
+    "set_language",
+    "set_stage_lock",
+    "toggle_tutor_panel",
+    "toggle_tts",
+    "toggle_ambient_copilot",
+    "open_reader",
+    "close_reader",
+    "reader_navigate",
+    "select_course",
+    "select_document",
+    "select_unified_syllabus",
+    "select_section",
+    "select_subsection",
+    "switch_course_view",
+    "toggle_course_outline",
+    "filter_courses",
+    "select_graph_node",
+    "set_graph_scope",
+    "mark_concepts_learned",
+    "focus_board_item",
+    "switch_board_sheet",
+    "create_student_sheet",
+    "add_student_scratch_item",
+    "toggle_drawing_mode",
+    "submit_board_blank",
+    "start_lesson",
+    "interrupt_lesson",
+    "resume_lesson",
+    "pop_stack_frame",
+    "generate_quiz",
+    "focus_quiz_question",
+    "open_fsrs_review",
+    "reveal_fsrs_card",
+    "generate_simulation",
+    "spawn_board_simulation",
+    "set_simulation_params",
+    "generate_briefing",
+    "stepper_control",
+    "open_llm_settings",
+    "open_upload_modal",
+    "switch_user_profile",
+    "create_user_profile",
+    "enter_time_travel",
+    "exit_time_travel",
+})
+
+TIER2_CONFIRM_REQUIRED_OPS: frozenset[str] = frozenset({
+    "delete_course",
+    "delete_document",
+    "remove_course_doc",
+    "clear_chat_history",
+    "clear_active_session",
+    "delete_user_profile",
+    "reset_user_profile",
+    "delete_student_sheet",
+    "delete_student_scratch_item",
+    "clear_board_ink",
+    "overwrite_board_item",
+    "restart_lesson",
+    "delete_llm_key",
+})
+
+DYNAMIC_OVERWRITE_ESCALATION_OPS: frozenset[str] = frozenset({
+    "start_lesson",
+    "generate_quiz",
+    "generate_simulation",
+    "submit_board_blank",
+})
+
+
+class UIAction(BaseModel):
+    """Typed UI action emitted over EventKind.UI_ACTION with 2-tier autonomy policy."""
+
+    model_config = ConfigDict(validate_assignment=True)
+
+    action_id: str = ""
+    op: UIActionOp
+    params: Dict[str, Any] = Field(default_factory=dict)
+    autonomy_tier: UIAutonomyTier = "auto_undo"
+    requires_confirmation: bool = False
+    reversible: bool = True
+    label: str = ""
+    reason: str = ""
+    confirmation_prompt: Optional[str] = None
+    target_summary: Optional[str] = None
+
+    @model_validator(mode="after")
+    def _enforce_tier_policy(self) -> "UIAction":
+        if self.op in TIER2_CONFIRM_REQUIRED_OPS:
+            object.__setattr__(self, "autonomy_tier", "confirm_required")
+            object.__setattr__(self, "requires_confirmation", True)
+            object.__setattr__(self, "reversible", False)
+        elif self.autonomy_tier == "confirm_required" or self.requires_confirmation:
+            object.__setattr__(self, "autonomy_tier", "confirm_required")
+            object.__setattr__(self, "requires_confirmation", True)
+        return self
+
+    def model_copy(
+        self,
+        *,
+        update: Optional[Dict[str, Any]] = None,
+        deep: bool = False,
+    ) -> "UIAction":
+        copied = super().model_copy(update=update, deep=deep)
+        if update is not None:
+            data = copied.model_dump()
+            if deep:
+                data = copy.deepcopy(data)
+            return self.__class__.model_validate(data)
+        return copied
+
+
+class UIActionConfirmPayload(BaseModel):
+    """Inbound WS payload confirming or rejecting a Tier-2 UIAction."""
+
+    user_id: str = "guest_01"
+    action_id: str
+    approved: bool
+    session_id: str = ""
+
+
+class UIActionResultPayload(BaseModel):
+    """Audit payload for UI_ACTION_RESULT reporting execution or undo status."""
+
+    user_id: str = "guest_01"
+    action_id: str
+    op: UIActionOp
+    status: UIActionStatus
+    error: Optional[str] = None
+
+
+class TelemetrySignal(BaseModel):
+    """Inbound WS TELEMETRY_SIGNAL payload for bottleneck detection."""
+
+    user_id: str = "guest_01"
+    kind: ImplicitSignalKind
+    fingerprint: str = ""
+    target_id: str = ""
+    metrics: Dict[str, Any] = Field(default_factory=dict)
+    workspace_telemetry: Optional[WorkspaceTelemetrySnapshot] = None
+
+
+class ImplicitObservationPayload(BaseModel):
+    """Outbound WS IMPLICIT_OBSERVATION payload emitted when threshold passes anti-spam."""
+
+    observation_id: str
+    kind: ImplicitSignalKind
+    fingerprint: str = ""
+    target_id: str = ""
+    title: str = ""
+    message: str = ""
+    suggested_prompt: str = ""
+    suggested_ui_actions: List[UIAction] = Field(default_factory=list)
+    cooldown_until_ms: int = Field(default=0, ge=0)
+

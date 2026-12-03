@@ -1,19 +1,35 @@
 """WebSocket endpoint for real-time telemetry, HITL prerequisite checks, and streaming."""
 
 import asyncio
+import copy
 import json
 import logging
 import threading
 import time
-from typing import Any, Callable, Dict, Iterable, Optional, Tuple
+from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Tuple
 from fastapi import APIRouter, Depends, WebSocket, WebSocketDisconnect
 from starlette.concurrency import run_in_threadpool
 
 from api.dependencies import get_learning_app
 from application.contracts import LessonRequest, QuestionRequest, ResumeLessonRequest
+from application.events import EventKind
 from application.facade import LearningApplication
 from core.i18n import normalize_lang, tr
+from core.schemas import (
+    TelemetrySignal,
+    UIAction,
+    UIActionConfirmPayload,
+    UIActionResultPayload,
+    WorkspaceTelemetrySnapshot,
+)
 from runtime.protocols import coerce_text_content, parse_json_object
+from runtime.telemetry_observer import TelemetryObserver, _coerce_snapshot
+from runtime.ui_action_bus import (
+    BACKEND_MUTATING_TIER2_OPS,
+    PendingUIActionStore,
+    execute_confirmed_ui_action,
+    normalize_ui_action,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -47,6 +63,11 @@ _ACTIVE_LESSON_CANCELS: Dict[str, _CancelToken] = {}
 _SESSION_CONTEXTS: Dict[str, Dict[str, str]] = {}
 _SIM_COACHING_TRACKER: Dict[Tuple[str, str], Tuple[float, str]] = {}
 _SIM_COACHING_COOLDOWN_SEC = 45.0
+_SESSION_TELEMETRY: Dict[str, Dict[str, Any]] = {}
+_SESSION_AMBIENT_COPILOT: Dict[str, bool] = {}
+telemetry_observer = TelemetryObserver()
+_PENDING_UI_ACTIONS = PendingUIActionStore(ttl_seconds=300.0)
+_UI_ACTION_AUDIT: Dict[str, List[Dict[str, Any]]] = {}
 
 
 class ConnectionManager:
@@ -225,6 +246,195 @@ async def _send_json_locked(
         await websocket.send_json(data)
 
 
+def _is_session_streaming(session_id: str, active_stream_task: Optional[asyncio.Task[Any]]) -> bool:
+    return (active_stream_task is not None and not active_stream_task.done()) or (
+        session_id in _ACTIVE_LESSON_CANCELS
+    )
+
+
+_TELEMETRY_SUBMODEL_KEYS = frozenset({"reader", "board", "graph", "quiz", "simulation", "lesson"})
+
+
+def _deep_merge_telemetry_dict(existing: Mapping[str, Any], patch: Mapping[str, Any]) -> Dict[str, Any]:
+    merged: Dict[str, Any] = copy.deepcopy(dict(existing)) if isinstance(existing, Mapping) else {}
+    for key, val in patch.items():
+        if key in _TELEMETRY_SUBMODEL_KEYS and isinstance(val, Mapping):
+            base_sub = merged.get(key)
+            sub_merged = copy.deepcopy(dict(base_sub)) if isinstance(base_sub, Mapping) else {}
+            for sub_k, sub_v in val.items():
+                if sub_v is not None or sub_k in {"score", "crop_box"}:
+                    sub_merged[sub_k] = copy.deepcopy(sub_v)
+            merged[key] = sub_merged
+        elif val is not None or key in {"discipline_category", "project_title"}:
+            merged[key] = copy.deepcopy(val)
+    return merged
+
+
+def _normalize_telemetry_dict(raw: Any) -> Dict[str, Any]:
+    if not isinstance(raw, Mapping) or not raw:
+        return {}
+    snap = _coerce_snapshot(raw)
+    if snap is not None:
+        return snap.model_dump()
+    return copy.deepcopy(dict(raw))
+
+
+def _reset_course_scoped_telemetry_on_switch(
+    cached: Mapping[str, Any],
+    incoming_cid: str,
+    *,
+    require_prior_cid: bool = True,
+) -> Dict[str, Any]:
+    """Clear stale course-scoped telemetry fields when active course_id switches."""
+    out = copy.deepcopy(dict(cached)) if isinstance(cached, Mapping) else {}
+    clean_incoming = str(incoming_cid or "").strip()
+    cached_cid = str(out.get("course_id") or "").strip()
+    if clean_incoming and clean_incoming != cached_cid and (cached_cid or not require_prior_cid):
+        out["course_id"] = clean_incoming
+        out["discipline_category"] = None
+        out["project_enabled"] = False
+        out["project_frozen"] = False
+        out["project_title"] = None
+    return out
+
+
+def _resolve_ws_course_id(facade: Any, payload: Mapping[str, Any]) -> str:
+    step_data = payload.get("step_data")
+    sd_cid = step_data.get("course_id") if isinstance(step_data, Mapping) else ""
+    cid = (
+        str(payload.get("course_id") or "").strip()
+        or str(sd_cid or "").strip()
+    )
+    target_file = str(payload.get("target_file") or "").strip()
+    if not cid and target_file.startswith("course::"):
+        cid = target_file[len("course::"):].strip()
+    if not cid and target_file:
+        gs = getattr(facade, "graph_store", None)
+        if gs is not None and hasattr(gs, "find_course_by_doc"):
+            try:
+                found_c = gs.find_course_by_doc(target_file)
+                if isinstance(found_c, dict) and isinstance(found_c.get("course_id"), str):
+                    cid = found_c["course_id"].strip()
+            except Exception:
+                cid = ""
+    return cid
+
+
+def _merge_session_telemetry(
+    session_id: str,
+    payload: Any,
+    *,
+    resolved_course_id: str = "",
+) -> Dict[str, Any]:
+    if isinstance(payload, dict) and isinstance(payload.get("workspace_telemetry"), dict) and payload["workspace_telemetry"]:
+        incoming_wt = payload["workspace_telemetry"]
+        cached = _SESSION_TELEMETRY.get(session_id, {})
+        payload_cid = (
+            str(payload.get("course_id") or "").strip()
+            or str(resolved_course_id or "").strip()
+        )
+        wt_cid = str(incoming_wt.get("course_id") or "").strip()
+        incoming_cid = payload_cid or wt_cid
+        cached = _reset_course_scoped_telemetry_on_switch(cached, incoming_cid, require_prior_cid=False)
+        if incoming_cid:
+            effective_wt = {
+                k: v
+                for k, v in incoming_wt.items()
+                if not (k == "course_id" and not str(v or "").strip())
+            }
+            if payload_cid and wt_cid and wt_cid != payload_cid:
+                effective_wt["course_id"] = payload_cid
+                effective_wt["discipline_category"] = None
+                effective_wt["project_enabled"] = False
+                effective_wt["project_frozen"] = False
+                effective_wt["project_title"] = None
+        else:
+            effective_wt = {
+                k: (str(v or "").strip() if k == "course_id" else v)
+                for k, v in incoming_wt.items()
+            }
+        merged_raw = _deep_merge_telemetry_dict(cached, effective_wt)
+        if incoming_cid:
+            merged_raw["course_id"] = incoming_cid
+        elif "course_id" in merged_raw:
+            merged_raw["course_id"] = str(merged_raw.get("course_id") or "").strip()
+        norm = _normalize_telemetry_dict(merged_raw)
+        _SESSION_TELEMETRY[session_id] = copy.deepcopy(norm)
+        return norm
+    cached = copy.deepcopy(_SESSION_TELEMETRY.get(session_id, {}))
+    if isinstance(payload, dict) and cached:
+        payload_cid = (
+            str(payload.get("course_id") or "").strip()
+            or str(resolved_course_id or "").strip()
+        )
+        if payload_cid:
+            reset = _reset_course_scoped_telemetry_on_switch(cached, payload_cid, require_prior_cid=False)
+            if reset != cached:
+                _SESSION_TELEMETRY[session_id] = copy.deepcopy(reset)
+            return reset
+    return cached
+
+
+def _record_ui_action_audit(session_id: str, entry: Dict[str, Any]) -> None:
+    bucket = _UI_ACTION_AUDIT.setdefault(session_id, [])
+    bucket.append(entry)
+    if len(bucket) > 100:
+        del bucket[:-100]
+
+
+def _invalidate_proactive_cache_for_chat_clear(
+    facade: LearningApplication,
+    user_id: str,
+    file_name: str,
+    section_name: str,
+    course_id: str,
+) -> None:
+    try:
+        scoped_files = {file_name}
+        if course_id and hasattr(facade, "graph_store") and hasattr(facade.graph_store, "get_course_doc_ids"):
+            scoped_files.update(facade.graph_store.get_course_doc_ids(course_id) or [])
+            scoped_files.add(f"course::{course_id}")
+        for key in [
+            k
+            for k in list(_PROACTIVE_CACHE.keys())
+            if k[0] == user_id
+            and (k[1] in scoped_files or (not file_name and not course_id and k[1] == ""))
+            and (not section_name or k[2].startswith(f"{section_name}::") or k[2] == section_name)
+        ]:
+            _PROACTIVE_CACHE.pop(key, None)
+    except Exception:
+        pass
+
+
+def _extract_ui_action_id(raw_action: Any) -> str:
+    if isinstance(raw_action, UIAction):
+        return str(raw_action.action_id or "").strip()
+    if isinstance(raw_action, Mapping):
+        return str(raw_action.get("action_id") or "").strip()
+    return ""
+
+
+def _normalize_ws_ui_action(session_id: str, raw_action: Any) -> Optional[Dict[str, Any]]:
+    norm = normalize_ui_action(
+        raw_action,
+        workspace_telemetry=_SESSION_TELEMETRY.get(session_id),
+        board_context=_SESSION_BOARD_STATES.get(session_id),
+    )
+    if norm is None:
+        return None
+    return UIAction.model_validate(norm).model_dump()
+
+
+def _register_ui_action_if_confirm_required(session_id: str, user_id: str, raw_action: Any) -> Optional[Dict[str, Any]]:
+    norm = _normalize_ws_ui_action(session_id, raw_action)
+    if norm is None:
+        return None
+    action = UIAction.model_validate(norm)
+    if (action.requires_confirmation or action.autonomy_tier == "confirm_required") and str(action.action_id or "").strip():
+        _PENDING_UI_ACTIONS.register(session_id, user_id, action)
+    return norm
+
+
 async def _stream_application_events(
     websocket: WebSocket,
     session_id: str,
@@ -232,6 +442,7 @@ async def _stream_application_events(
     error_prefix: str,
     send_lock: Optional[asyncio.Lock] = None,
     event_type: str = "LESSON_EVENT",
+    session_user_id: str = "guest_01",
 ) -> None:
     """Stream ApplicationEvents over WebSocket incrementally using an asyncio Queue."""
     loop = asyncio.get_running_loop()
@@ -249,6 +460,7 @@ async def _stream_application_events(
             loop.call_soon_threadsafe(queue.put_nowait, done_sentinel)
 
     task = asyncio.create_task(asyncio.to_thread(producer))
+    streamed_action_ids: set[str] = set()
     try:
         while True:
             item = await queue.get()
@@ -264,6 +476,47 @@ async def _stream_application_events(
                 break
             if isinstance(value.payload, dict) and isinstance(value.payload.get("board_state"), dict):
                 _SESSION_BOARD_STATES[session_id] = value.payload["board_state"]
+
+            resolved_uid = str(
+                session_user_id or _SESSION_CONTEXTS.get(session_id, {}).get("user_id") or "guest_01"
+            ).strip() or "guest_01"
+            out_payload = value.payload
+            if value.kind == EventKind.UI_ACTION:
+                raw_ui = (
+                    value.payload.get("ui_action")
+                    if isinstance(value.payload, Mapping) and isinstance(value.payload.get("ui_action"), (Mapping, UIAction))
+                    else (value.payload if isinstance(value.payload, (Mapping, UIAction)) else {})
+                )
+                aid = _extract_ui_action_id(raw_ui)
+                if aid and aid in streamed_action_ids:
+                    out_payload = _normalize_ws_ui_action(session_id, raw_ui)
+                    if out_payload is None:
+                        continue
+                else:
+                    registered = _register_ui_action_if_confirm_required(session_id, resolved_uid, raw_ui)
+                    if registered is None:
+                        continue
+                    reg_aid = str(registered.get("action_id") or aid).strip()
+                    if reg_aid:
+                        streamed_action_ids.add(reg_aid)
+                    out_payload = registered
+            elif value.kind == EventKind.FINAL and isinstance(value.payload, Mapping) and isinstance(value.payload.get("ui_actions"), list):
+                registered_list: List[Dict[str, Any]] = []
+                for raw_ua in value.payload["ui_actions"]:
+                    aid = _extract_ui_action_id(raw_ua)
+                    if aid and aid in streamed_action_ids:
+                        norm_ua = _normalize_ws_ui_action(session_id, raw_ua)
+                        if norm_ua is not None:
+                            registered_list.append(norm_ua)
+                        continue
+                    reg = _register_ui_action_if_confirm_required(session_id, resolved_uid, raw_ua)
+                    if reg is not None:
+                        reg_aid = str(reg.get("action_id") or "").strip()
+                        if reg_aid:
+                            streamed_action_ids.add(reg_aid)
+                        registered_list.append(reg)
+                out_payload = {**value.payload, "ui_actions": registered_list}
+
             await _send_json_locked(websocket, lock, {
                 "type": event_type,
                 "session_id": session_id,
@@ -272,7 +525,7 @@ async def _stream_application_events(
                     "content": value.content,
                     "message": value.message,
                     "agent_name": value.agent_name,
-                    "payload": value.payload,
+                    "payload": out_payload,
                 },
             })
     except asyncio.CancelledError:
@@ -293,6 +546,9 @@ async def websocket_session_endpoint(
     await manager.connect(session_id, websocket)
     send_lock = manager.get_lock(session_id)
     active_stream_task: Optional[asyncio.Task[Any]] = None
+    pending_confirm_tasks: set[asyncio.Task[Any]] = set()
+    confirm_exec_lock = asyncio.Lock()
+    session_user_id: str = "guest_01"
     ingestion_svc = getattr(facade, "ingestion", None)
     if ingestion_svc is not None and getattr(ingestion_svc, "progress_callback", None) is None:
         try:
@@ -318,6 +574,74 @@ async def websocket_session_endpoint(
                 pass
         active_stream_task = None
 
+    async def _execute_confirmed_task(
+        entry_action: UIAction,
+        confirm_user_id: str,
+        stream_to_wait: Optional[asyncio.Task[Any]],
+    ) -> None:
+        if stream_to_wait is not None and not stream_to_wait.done():
+            await asyncio.wait({stream_to_wait})
+        async with confirm_exec_lock:
+            try:
+                exec_res = await run_in_threadpool(
+                    execute_confirmed_ui_action,
+                    entry_action,
+                    facade=facade,
+                    user_id=confirm_user_id,
+                    session_context=_SESSION_CONTEXTS.get(session_id),
+                    on_chat_cleared=lambda u, f, s, c: _invalidate_proactive_cache_for_chat_clear(
+                        facade, u, f, s, c
+                    ),
+                )
+                _record_ui_action_audit(
+                    session_id,
+                    {
+                        "action_id": entry_action.action_id,
+                        "op": entry_action.op,
+                        "user_id": confirm_user_id,
+                        "status": "confirmed",
+                        "execution_result": exec_res,
+                        "timestamp": time.time(),
+                    },
+                )
+            except Exception as exec_err:
+                _record_ui_action_audit(
+                    session_id,
+                    {
+                        "action_id": entry_action.action_id,
+                        "op": entry_action.op,
+                        "user_id": confirm_user_id,
+                        "status": "failed",
+                        "error": str(exec_err),
+                        "timestamp": time.time(),
+                    },
+                )
+                try:
+                    await _send_json_locked(websocket, send_lock, {
+                        "type": "ERROR",
+                        "session_id": session_id,
+                        "payload": {
+                            "error": f"UI action execution failed: {str(exec_err)}",
+                            "action_id": entry_action.action_id,
+                            "op": entry_action.op,
+                        },
+                    })
+                except Exception:
+                    pass
+                return
+
+            try:
+                await _send_json_locked(websocket, send_lock, {
+                    "type": "UI_ACTION_CONFIRMED",
+                    "session_id": session_id,
+                    "payload": {
+                        **entry_action.model_dump(),
+                        "execution_result": exec_res,
+                    },
+                })
+            except Exception:
+                pass
+
     await _send_json_locked(websocket, send_lock, {
         "type": "CONNECTED",
         "session_id": session_id,
@@ -337,7 +661,10 @@ async def websocket_session_endpoint(
                 data = {"type": "RAW_TEXT", "payload": {"text": raw_data}}
 
             msg_type = data.get("type", "UNKNOWN")
-            payload = data.get("payload", {})
+            raw_payload = data.get("payload", {})
+            payload = raw_payload if isinstance(raw_payload, dict) else {}
+            if str(payload.get("user_id") or "").strip():
+                session_user_id = str(payload["user_id"]).strip()
 
             # 1. Telemetry: Learner is idle -> dynamic context-aware Socratic nudge (+ >=90s Sleep-Time trigger)
             if msg_type == "PING_IDLE":
@@ -499,6 +826,7 @@ async def websocket_session_endpoint(
                                 lambda: facade.trigger_checkpoint_struggle(c_uid, c_file, c_sec, language=c_lang),
                                 "Failed to scaffold checkpoint",
                                 send_lock=send_lock,
+                                session_user_id=str(c_uid or session_user_id),
                             )
                         )
                 except Exception as c_err:
@@ -546,13 +874,23 @@ async def websocket_session_endpoint(
                         focused_elem = str(payload.get("focused_element_id") or "")
                     raw_commit = payload.get("playhead_commit")
                     playhead_commit = dict(raw_commit) if isinstance(raw_commit, dict) else {}
+                    chat_cid = _resolve_ws_course_id(facade, payload)
+                    merged_telemetry = _merge_session_telemetry(
+                        session_id,
+                        payload,
+                        resolved_course_id=chat_cid,
+                    )
+                    req_uid = str(payload.get("user_id") or session_user_id).strip() or "guest_01"
                     req = QuestionRequest(
-                        user_id=payload.get("user_id", "guest_01"),
+                        user_id=req_uid,
                         query=query,
                         mode=payload.get("mode", "AUTO_QA"),
                         target_file=payload.get("target_file", ""),
                         target_section=target_sec_str,
-                        course_id=str(payload.get("course_id") or "").strip(),
+                        course_id=(
+                            str(payload.get("course_id") or "").strip()
+                            or str(chat_cid or "").strip()
+                        ),
                         annotated_image_b64=str(payload.get("annotated_image_b64") or ""),
                         figure_id=str(payload.get("figure_id") or ""),
                         widget_state=merged_widget_state,
@@ -560,6 +898,7 @@ async def websocket_session_endpoint(
                         focused_element_id=focused_elem,
                         language=str(payload.get("language") or "").strip(),
                         playhead_commit=playhead_commit,
+                        workspace_telemetry=merged_telemetry,
                     )
                     if req.target_file or req.course_id:
                         _SESSION_CONTEXTS[session_id] = {
@@ -578,6 +917,7 @@ async def websocket_session_endpoint(
                             "Failed to stream answer",
                             send_lock=send_lock,
                             event_type="CHAT_STREAM_EVENT",
+                            session_user_id=str(req.user_id or session_user_id),
                         )
                     )
                 except Exception as stream_err:
@@ -615,13 +955,23 @@ async def websocket_session_endpoint(
                         focused_elem = str(payload.get("focused_element_id") or "")
                     raw_commit = payload.get("playhead_commit")
                     playhead_commit = dict(raw_commit) if isinstance(raw_commit, dict) else {}
+                    chat_cid = _resolve_ws_course_id(facade, payload)
+                    merged_telemetry = _merge_session_telemetry(
+                        session_id,
+                        payload,
+                        resolved_course_id=chat_cid,
+                    )
+                    req_uid = str(payload.get("user_id") or session_user_id).strip() or "guest_01"
                     req = QuestionRequest(
-                        user_id=payload.get("user_id", "guest_01"),
+                        user_id=req_uid,
                         query=query,
                         mode=payload.get("mode", "AUTO_QA"),
                         target_file=payload.get("target_file", ""),
                         target_section=target_sec_str,
-                        course_id=str(payload.get("course_id") or "").strip(),
+                        course_id=(
+                            str(payload.get("course_id") or "").strip()
+                            or str(chat_cid or "").strip()
+                        ),
                         annotated_image_b64=str(payload.get("annotated_image_b64") or ""),
                         figure_id=str(payload.get("figure_id") or ""),
                         widget_state=merged_widget_state,
@@ -629,6 +979,7 @@ async def websocket_session_endpoint(
                         focused_element_id=focused_elem,
                         language=str(payload.get("language") or "").strip(),
                         playhead_commit=playhead_commit,
+                        workspace_telemetry=merged_telemetry,
                     )
                     if req.target_file or req.course_id:
                         _SESSION_CONTEXTS[session_id] = {
@@ -638,12 +989,24 @@ async def websocket_session_endpoint(
                             "course_id": str(req.course_id),
                         }
                     answer = await run_in_threadpool(facade.ask, req)
+                    resp_meta = dict(answer.metadata or {}) if isinstance(answer.metadata, dict) else {}
+                    if isinstance(resp_meta.get("ui_actions"), list) and resp_meta["ui_actions"]:
+                        reg_actions = []
+                        for raw_ua in resp_meta["ui_actions"]:
+                            reg = _register_ui_action_if_confirm_required(
+                                session_id,
+                                str(req.user_id or session_user_id),
+                                raw_ua,
+                            )
+                            if reg is not None:
+                                reg_actions.append(reg)
+                        resp_meta["ui_actions"] = reg_actions
                     await _send_json_locked(websocket, send_lock, {
                         "type": "CHAT_RESPONSE",
                         "session_id": session_id,
                         "payload": {
                             "content": answer.content,
-                            "metadata": answer.metadata,
+                            "metadata": resp_meta,
                         },
                     })
                 except Exception as ask_err:
@@ -684,13 +1047,15 @@ async def websocket_session_endpoint(
                     user_id = payload.get("user_id", "guest_01")
                     target_file = payload.get("target_file", "")
                     target_section = payload.get("target_section", "")
-                    if target_file:
+                    step_data = dict(payload.get("step_data") or {"step_title": target_section or "Introduction"})
+                    resolved_cid = _resolve_ws_course_id(facade, {**payload, "step_data": step_data})
+                    if target_file or resolved_cid:
                         _SESSION_CONTEXTS[session_id] = {
                             "user_id": str(user_id),
                             "target_file": str(target_file),
                             "target_section": str(target_section),
+                            "course_id": resolved_cid,
                         }
-                    step_data = dict(payload.get("step_data") or {"step_title": target_section or "Introduction"})
                     prerequisite_mode = payload.get("prerequisite_mode") or step_data.get("prerequisite_mode", "auto")
                     l_lang_req = str(payload.get("language") or step_data.get("language") or "").strip()
                     l_lang = normalize_lang(
@@ -742,8 +1107,31 @@ async def websocket_session_endpoint(
 
                     await stop_active_stream()
                     step_data["prerequisite_mode"] = prerequisite_mode
-                    raw_depth = str(payload.get("depth_mode") or step_data.get("depth_mode") or "deep").strip().lower()
+                    merged_telemetry = _merge_session_telemetry(
+                        session_id,
+                        payload,
+                        resolved_course_id=resolved_cid,
+                    )
+                    course_mode_state: Dict[str, Any] = {}
+                    if resolved_cid and hasattr(facade, "get_course_mode_state"):
+                        try:
+                            raw_ms = await run_in_threadpool(facade.get_course_mode_state, resolved_cid, str(user_id))
+                            if isinstance(raw_ms, dict):
+                                course_mode_state = raw_ms
+                        except Exception:
+                            course_mode_state = {}
+                    raw_depth = str(
+                        payload.get("depth_mode")
+                        or step_data.get("depth_mode")
+                        or course_mode_state.get("depth_mode")
+                        or merged_telemetry.get("depth_mode")
+                        or "deep"
+                    ).strip().lower()
                     step_data["depth_mode"] = "express" if raw_depth == "express" else "deep"
+                    if resolved_cid and not str(step_data.get("course_id") or "").strip():
+                        step_data["course_id"] = resolved_cid
+                    if not step_data.get("discipline_profile") and isinstance(course_mode_state.get("discipline_profile"), dict):
+                        step_data["discipline_profile"] = dict(course_mode_state["discipline_profile"])
                     step_data["language"] = l_lang
                     if "interactive" in payload:
                         step_data["interactive_checkpoints"] = bool(payload["interactive"])
@@ -756,6 +1144,8 @@ async def websocket_session_endpoint(
                         step_data=step_data,
                         language=l_lang,
                         cancel_event=cancel_ev,
+                        workspace_telemetry=merged_telemetry,
+                        course_id=resolved_cid,
                     )
                     active_stream_task = asyncio.create_task(
                         _stream_application_events(
@@ -764,6 +1154,7 @@ async def websocket_session_endpoint(
                             lambda req=req: facade.stream_lesson(req),
                             "Failed to stream lesson",
                             send_lock=send_lock,
+                            session_user_id=str(user_id or session_user_id),
                         )
                     )
                 except Exception as lesson_err:
@@ -781,11 +1172,13 @@ async def websocket_session_endpoint(
                     r_file = str(payload.get("target_file", ""))
                     r_sec = str(payload.get("target_section", ""))
                     r_lang = str(payload.get("language") or "").strip()
-                    if r_file:
+                    r_cid = _resolve_ws_course_id(facade, payload)
+                    if r_file or r_cid:
                         _SESSION_CONTEXTS[session_id] = {
                             "user_id": r_user,
                             "target_file": r_file,
                             "target_section": r_sec,
+                            "course_id": r_cid,
                         }
                     raw_box = payload.get("selected_box")
                     selected_box = (
@@ -797,6 +1190,11 @@ async def websocket_session_endpoint(
                     _ACTIVE_LESSON_CANCELS[session_id] = cancel_ev
                     raw_resume_commit = payload.get("playhead_commit")
                     resume_playhead_commit = dict(raw_resume_commit) if isinstance(raw_resume_commit, dict) else {}
+                    merged_telemetry = _merge_session_telemetry(
+                        session_id,
+                        payload,
+                        resolved_course_id=r_cid,
+                    )
                     resume_req = ResumeLessonRequest(
                         user_id=r_user,
                         target_file=r_file,
@@ -808,6 +1206,7 @@ async def websocket_session_endpoint(
                         language=r_lang,
                         cancel_event=cancel_ev,
                         playhead_commit=resume_playhead_commit,
+                        workspace_telemetry=merged_telemetry,
                     )
                     active_stream_task = asyncio.create_task(
                         _stream_application_events(
@@ -816,6 +1215,7 @@ async def websocket_session_endpoint(
                             lambda resume_req=resume_req: facade.resume_lesson(resume_req),
                             "Failed to resume lesson",
                             send_lock=send_lock,
+                            session_user_id=str(r_user or session_user_id),
                         )
                     )
                 except Exception as resume_err:
@@ -850,6 +1250,7 @@ async def websocket_session_endpoint(
                             ),
                             "Failed to pop call-stack frame",
                             send_lock=send_lock,
+                            session_user_id=str(p_user or session_user_id),
                         )
                     )
                 except Exception as pop_err:
@@ -858,6 +1259,276 @@ async def websocket_session_endpoint(
                         "session_id": session_id,
                         "payload": {"error": f"Failed to pop stack frame: {str(pop_err)}"},
                     })
+
+            # 7.6 Live Workspace Telemetry Snapshot Cache + Implicit Observation Evaluation
+            elif msg_type == "WORKSPACE_TELEMETRY":
+                try:
+                    raw_snap = (
+                        payload.get("workspace_telemetry")
+                        if isinstance(payload.get("workspace_telemetry"), dict)
+                        else (
+                            payload
+                            if isinstance(payload, dict)
+                            and any(
+                                k in payload
+                                for k in (
+                                    "course_id",
+                                    "reader",
+                                    "board",
+                                    "graph",
+                                    "quiz",
+                                    "simulation",
+                                    "lesson",
+                                    "active_tab",
+                                    "depth_mode",
+                                    "discipline_category",
+                                    "project_enabled",
+                                    "project_frozen",
+                                    "project_title",
+                                )
+                            )
+                            else None
+                        )
+                    )
+                    if not isinstance(raw_snap, dict):
+                        await _send_json_locked(websocket, send_lock, {
+                            "type": "ERROR",
+                            "session_id": session_id,
+                            "payload": {"error": "Invalid WORKSPACE_TELEMETRY payload"},
+                        })
+                        continue
+                    WorkspaceTelemetrySnapshot.model_validate(raw_snap)
+                    top_cid = _resolve_ws_course_id(facade, payload) if isinstance(payload, dict) else ""
+                    if raw_snap or top_cid:
+                        snap_dict = _merge_session_telemetry(
+                            session_id,
+                            {
+                                "course_id": top_cid or str(raw_snap.get("course_id") or "").strip(),
+                                "workspace_telemetry": raw_snap,
+                            },
+                            resolved_course_id=top_cid,
+                        )
+                        if top_cid and not str(snap_dict.get("course_id") or "").strip():
+                            snap_dict["course_id"] = top_cid
+                    else:
+                        merged_raw = _deep_merge_telemetry_dict(_SESSION_TELEMETRY.get(session_id, {}), raw_snap)
+                        snap_dict = _normalize_telemetry_dict(merged_raw)
+                    snap = WorkspaceTelemetrySnapshot.model_validate(snap_dict)
+                    _SESSION_TELEMETRY[session_id] = snap.model_dump()
+                    if snap.user_id:
+                        session_user_id = str(snap.user_id).strip() or session_user_id
+                    if payload.get("ambient_copilot_enabled") is not None:
+                        enabled = bool(payload["ambient_copilot_enabled"])
+                        _SESSION_AMBIENT_COPILOT[session_id] = enabled
+                        telemetry_observer.set_ambient_copilot(session_id, enabled)
+
+                    stream_busy = bool(
+                        _is_session_streaming(session_id, active_stream_task)
+                        or payload.get("is_thinking")
+                        or payload.get("is_lesson_streaming")
+                        or payload.get("is_stream_active")
+                    )
+                    obs = telemetry_observer.evaluate_snapshot(
+                        session_id,
+                        snap,
+                        is_stream_active=stream_busy,
+                        ambient_copilot_enabled=_SESSION_AMBIENT_COPILOT.get(session_id),
+                    )
+                    if obs is not None:
+                        await _send_json_locked(websocket, send_lock, {
+                            "type": "IMPLICIT_OBSERVATION",
+                            "session_id": session_id,
+                            "payload": obs.model_dump(),
+                        })
+                except Exception as tel_err:
+                    await _send_json_locked(websocket, send_lock, {
+                        "type": "ERROR",
+                        "session_id": session_id,
+                        "payload": {"error": f"Invalid WORKSPACE_TELEMETRY: {str(tel_err)}"},
+                    })
+
+            # 7.7 Explicit Implicit Bottleneck Signal Evaluation
+            elif msg_type == "TELEMETRY_SIGNAL":
+                try:
+                    signal = TelemetrySignal.model_validate(payload)
+                except Exception as sig_err:
+                    await _send_json_locked(websocket, send_lock, {
+                        "type": "ERROR",
+                        "session_id": session_id,
+                        "payload": {"error": f"Invalid TELEMETRY_SIGNAL: {str(sig_err)}"},
+                    })
+                    continue
+
+                if signal.user_id:
+                    session_user_id = str(signal.user_id).strip() or session_user_id
+                raw_wt = payload.get("workspace_telemetry") if isinstance(payload.get("workspace_telemetry"), dict) else {}
+                sig_cid = _resolve_ws_course_id(facade, payload) if isinstance(payload, dict) else ""
+                if signal.workspace_telemetry is not None:
+                    if raw_wt:
+                        _merge_session_telemetry(session_id, payload, resolved_course_id=sig_cid)
+                    elif sig_cid:
+                        merged_sig = _merge_session_telemetry(session_id, payload, resolved_course_id=sig_cid)
+                        if not merged_sig:
+                            sig_snap = signal.workspace_telemetry.model_dump()
+                            sig_snap["course_id"] = sig_cid
+                            _SESSION_TELEMETRY[session_id] = sig_snap
+                    else:
+                        sig_snap = signal.workspace_telemetry.model_dump()
+                        sig_snap["course_id"] = str(sig_snap.get("course_id") or "").strip()
+                        _SESSION_TELEMETRY[session_id] = sig_snap
+                elif sig_cid:
+                    _merge_session_telemetry(session_id, payload, resolved_course_id=sig_cid)
+                if payload.get("ambient_copilot_enabled") is not None:
+                    enabled = bool(payload["ambient_copilot_enabled"])
+                    _SESSION_AMBIENT_COPILOT[session_id] = enabled
+                    telemetry_observer.set_ambient_copilot(session_id, enabled)
+
+                explicit_wt_lang = (
+                    str(raw_wt.get("language") or "").strip()
+                    if isinstance(raw_wt, dict) and "language" in raw_wt
+                    else ""
+                )
+                sig_lang = (
+                    explicit_wt_lang
+                    or str(payload.get("language") or "").strip()
+                    or str(_SESSION_TELEMETRY.get(session_id, {}).get("language") or "").strip()
+                    or (facade.get_user_language(signal.user_id) if hasattr(facade, "get_user_language") else "vi")
+                )
+                stream_busy = bool(
+                    _is_session_streaming(session_id, active_stream_task)
+                    or payload.get("is_thinking")
+                    or payload.get("is_lesson_streaming")
+                    or payload.get("is_stream_active")
+                )
+                obs = telemetry_observer.evaluate_signal(
+                    session_id,
+                    signal,
+                    is_stream_active=stream_busy,
+                    ambient_copilot_enabled=_SESSION_AMBIENT_COPILOT.get(session_id),
+                    language=sig_lang,
+                )
+                if obs is not None:
+                    await _send_json_locked(websocket, send_lock, {
+                        "type": "IMPLICIT_OBSERVATION",
+                        "session_id": session_id,
+                        "payload": obs.model_dump(),
+                    })
+
+            # 7.8 Toggle Ambient Co-Pilot / Implicit Observer
+            elif msg_type == "AMBIENT_COPILOT_TOGGLE":
+                enabled = bool(payload.get("enabled", True))
+                _SESSION_AMBIENT_COPILOT[session_id] = enabled
+                telemetry_observer.set_ambient_copilot(session_id, enabled)
+                await _send_json_locked(websocket, send_lock, {
+                    "type": "AMBIENT_COPILOT_STATUS",
+                    "session_id": session_id,
+                    "payload": {"enabled": enabled},
+                })
+
+            # 7.9 Server-Enforced Tier-2 UI Action Confirmation Gate
+            elif msg_type == "UI_ACTION_CONFIRM":
+                try:
+                    confirm = UIActionConfirmPayload.model_validate(payload)
+                except Exception as conf_err:
+                    await _send_json_locked(websocket, send_lock, {
+                        "type": "ERROR",
+                        "session_id": session_id,
+                        "payload": {"error": f"Invalid UI_ACTION_CONFIRM: {str(conf_err)}"},
+                    })
+                    continue
+
+                if confirm.session_id and confirm.session_id != session_id:
+                    await _send_json_locked(websocket, send_lock, {
+                        "type": "ERROR",
+                        "session_id": session_id,
+                        "payload": {
+                            "error": "Session mismatch for UI_ACTION_CONFIRM",
+                            "action_id": confirm.action_id,
+                            "reason": "forbidden",
+                        },
+                    })
+                    continue
+
+                entry, err = _PENDING_UI_ACTIONS.consume(
+                    session_id=session_id,
+                    user_id=confirm.user_id,
+                    action_id=confirm.action_id,
+                )
+                if err is not None or entry is None:
+                    await _send_json_locked(websocket, send_lock, {
+                        "type": "ERROR",
+                        "session_id": session_id,
+                        "payload": {
+                            "error": f"Pending UI action cannot be confirmed ({err or 'not_found'})",
+                            "action_id": confirm.action_id,
+                            "reason": err or "not_found",
+                        },
+                    })
+                    continue
+
+                if not confirm.approved:
+                    _record_ui_action_audit(
+                        session_id,
+                        {
+                            "action_id": entry.action.action_id,
+                            "op": entry.action.op,
+                            "user_id": confirm.user_id,
+                            "status": "cancelled",
+                            "timestamp": time.time(),
+                        },
+                    )
+                    await _send_json_locked(websocket, send_lock, {
+                        "type": "UI_ACTION_CANCELLED",
+                        "session_id": session_id,
+                        "payload": entry.action.model_dump(),
+                    })
+                    continue
+
+                stream_to_wait = active_stream_task
+                wait_target = (
+                    stream_to_wait
+                    if (stream_to_wait is not None and not stream_to_wait.done())
+                    else None
+                )
+                should_defer = (
+                    wait_target is not None and entry.action.op in BACKEND_MUTATING_TIER2_OPS
+                ) or confirm_exec_lock.locked()
+                if should_defer:
+                    confirm_task = asyncio.create_task(
+                        _execute_confirmed_task(entry.action, confirm.user_id, wait_target)
+                    )
+                    pending_confirm_tasks.add(confirm_task)
+                    confirm_task.add_done_callback(pending_confirm_tasks.discard)
+                else:
+                    await _execute_confirmed_task(entry.action, confirm.user_id, None)
+
+            # 7.10 UI Action Execution / Undo Audit Event
+            elif msg_type == "UI_ACTION_RESULT":
+                try:
+                    result = UIActionResultPayload.model_validate(payload)
+                except Exception as res_err:
+                    await _send_json_locked(websocket, send_lock, {
+                        "type": "ERROR",
+                        "session_id": session_id,
+                        "payload": {"error": f"Invalid UI_ACTION_RESULT: {str(res_err)}"},
+                    })
+                    continue
+
+                audit_entry = {**result.model_dump(), "timestamp": time.time()}
+                _record_ui_action_audit(session_id, audit_entry)
+                logger.info(
+                    "UI_ACTION_RESULT session=%s user=%s action=%s op=%s status=%s",
+                    session_id,
+                    result.user_id,
+                    result.action_id,
+                    result.op,
+                    result.status,
+                )
+                await _send_json_locked(websocket, send_lock, {
+                    "type": "UI_ACTION_RESULT_ACK",
+                    "session_id": session_id,
+                    "payload": result.model_dump(),
+                })
 
             # 8. Default ACK
             else:
@@ -872,6 +1543,10 @@ async def websocket_session_endpoint(
 
     except WebSocketDisconnect:
         await stop_active_stream()
+        for ct in list(pending_confirm_tasks):
+            ct.cancel()
+        if pending_confirm_tasks:
+            await asyncio.gather(*pending_confirm_tasks, return_exceptions=True)
         ctx = _SESSION_CONTEXTS.pop(session_id, None)
         if ctx and ctx.get("target_file") and hasattr(facade, "trigger_sleep_consolidation"):
             facade.trigger_sleep_consolidation(
@@ -882,17 +1557,31 @@ async def websocket_session_endpoint(
             )
         _SESSION_WIDGET_STATES.pop(session_id, None)
         _SESSION_BOARD_STATES.pop(session_id, None)
+        _SESSION_TELEMETRY.pop(session_id, None)
+        _SESSION_AMBIENT_COPILOT.pop(session_id, None)
         _ACTIVE_LESSON_CANCELS.pop(session_id, None)
+        telemetry_observer.reset_session(session_id)
+        _PENDING_UI_ACTIONS.clear_session(session_id)
+        _UI_ACTION_AUDIT.pop(session_id, None)
         for tk in [k for k in _SIM_COACHING_TRACKER if k[0] == session_id]:
             _SIM_COACHING_TRACKER.pop(tk, None)
         manager.disconnect(session_id)
         logger.info(f"WebSocket session disconnected: {session_id}")
     except Exception as exc:
         await stop_active_stream()
+        for ct in list(pending_confirm_tasks):
+            ct.cancel()
+        if pending_confirm_tasks:
+            await asyncio.gather(*pending_confirm_tasks, return_exceptions=True)
         _SESSION_CONTEXTS.pop(session_id, None)
         _SESSION_WIDGET_STATES.pop(session_id, None)
         _SESSION_BOARD_STATES.pop(session_id, None)
+        _SESSION_TELEMETRY.pop(session_id, None)
+        _SESSION_AMBIENT_COPILOT.pop(session_id, None)
         _ACTIVE_LESSON_CANCELS.pop(session_id, None)
+        telemetry_observer.reset_session(session_id)
+        _PENDING_UI_ACTIONS.clear_session(session_id)
+        _UI_ACTION_AUDIT.pop(session_id, None)
         for tk in [k for k in _SIM_COACHING_TRACKER if k[0] == session_id]:
             _SIM_COACHING_TRACKER.pop(tk, None)
         manager.disconnect(session_id)

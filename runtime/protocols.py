@@ -771,8 +771,25 @@ def normalize_board_action(raw: Any, idx: int = 1) -> Optional[Dict[str, Any]]:
         if data.get(prose_field) and "\\" in data[prose_field]:
             data[prose_field] = wrap_bare_latex_in_prose(data[prose_field])
 
-    if op == "pin_excerpt" and not data.get("markdown") and data.get("text"):
-        data["markdown"] = data["text"]
+    if op == "pin_excerpt" and not data.get("markdown"):
+        fallback_excerpt = data.get("text") or raw.get("quote")
+        if fallback_excerpt:
+            md_val = heal_latex_escapes(str(fallback_excerpt))
+            data["markdown"] = wrap_bare_latex_in_prose(md_val) if "\\" in md_val else md_val
+    if op == "note" and not data.get("text") and raw.get("content"):
+        txt_val = heal_latex_escapes(str(raw["content"]))
+        data["text"] = wrap_bare_latex_in_prose(txt_val) if "\\" in txt_val else txt_val
+    if op == "plot_math":
+        if not data.get("functions") and raw.get("fn"):
+            expr_str = str(raw["fn"]).strip()
+            if expr_str:
+                data["functions"] = [{"expr": expr_str, "label": expr_str}]
+        if data.get("x_domain") is None and raw.get("x_min") is not None and raw.get("x_max") is not None:
+            try:
+                lo_v, hi_v = float(raw["x_min"]), float(raw["x_max"])
+                data["x_domain"] = [lo_v, hi_v] if hi_v > lo_v else [hi_v, lo_v + 1.0]
+            except (TypeError, ValueError):
+                pass
     if op == "fill_blank" and not data.get("markdown"):
         fallback_q = raw.get("question") or data.get("text")
         if fallback_q:
@@ -1206,6 +1223,7 @@ class StreamingBeatExtractor:
         "[[LOOKUP_SECTION:",
         "[[ESCALATE_GLOBAL:",
         "[[VERIFIED:",
+        "[[UI_ACTION:",
         "[[LESSON_COMPLETE]]",
         "[[LESSON_COMPLETE:",
     )
@@ -1221,12 +1239,13 @@ class StreamingBeatExtractor:
         self._active_board_step_id: str = ""
         self._pending_board_intro: str = ""
         self._started_step_ids: set[str] = set()
+        self._discard_until_close: bool = False
 
-    def _find_earliest_marker(self) -> tuple[int, str]:
+    def _find_earliest_marker(self, start: int = 0) -> tuple[int, str]:
         best_idx = -1
         best_marker = ""
         for marker in self._TAG_MARKERS:
-            idx = self._buf.find(marker)
+            idx = self._buf.find(marker, start)
             if idx != -1 and (best_idx == -1 or idx < best_idx):
                 best_idx = idx
                 best_marker = marker
@@ -1497,6 +1516,11 @@ class StreamingBeatExtractor:
             raw_list = obj.get("concepts") or []
             concepts = [str(c).strip() for c in raw_list if str(c).strip()] if isinstance(raw_list, list) else []
             return [{"type": "verified_concepts", "concepts": concepts}]
+        if marker == "[[UI_ACTION:":
+            from runtime.ui_action_bus import normalize_ui_action
+
+            norm_ui = normalize_ui_action(obj, idx=self._action_seq)
+            return [{"type": "ui_action", "ui_action": norm_ui}] if norm_ui else []
         return []
 
     def feed(self, delta: str) -> List[Dict[str, Any]]:
@@ -1506,6 +1530,21 @@ class StreamingBeatExtractor:
         events: List[Dict[str, Any]] = []
 
         while self._buf:
+            if self._discard_until_close:
+                close_idx = self._buf.find("]]")
+                next_idx, _ = self._find_earliest_marker()
+                if close_idx != -1 and (next_idx == -1 or close_idx < next_idx):
+                    self._buf = self._buf[close_idx + 2 :]
+                    self._discard_until_close = False
+                    continue
+                if next_idx != -1:
+                    self._buf = self._buf[next_idx:]
+                    self._discard_until_close = False
+                    continue
+                hold = max(1 if self._buf.endswith("]") else 0, self._trailing_prefix_len(self._buf))
+                self._buf = self._buf[len(self._buf) - hold :] if hold > 0 else ""
+                break
+
             idx, marker = self._find_earliest_marker()
             if idx == -1:
                 hold = self._trailing_prefix_len(self._buf)
@@ -1526,10 +1565,20 @@ class StreamingBeatExtractor:
 
             end_pos = self._scan_tag_end(self._buf, len(marker))
             if end_pos is None:
-                if len(self._buf) >= 2400:
-                    events.extend(self._route_prose_chunk(self._buf[:2]))
-                    self._buf = self._buf[2:]
-                    continue
+                max_unclosed_len = 16384 if marker == "[[UI_ACTION:" else 2400
+                if len(self._buf) >= max_unclosed_len:
+                    close_idx = self._buf.find("]]", len(marker))
+                    next_idx, _ = self._find_earliest_marker(start=len(marker))
+                    if close_idx != -1 and (next_idx == -1 or close_idx < next_idx):
+                        self._buf = self._buf[close_idx + 2 :]
+                        continue
+                    if next_idx != -1:
+                        self._buf = self._buf[next_idx:]
+                        continue
+                    self._discard_until_close = True
+                    hold = max(1 if self._buf.endswith("]") else 0, self._trailing_prefix_len(self._buf))
+                    self._buf = self._buf[len(self._buf) - hold :] if hold > 0 else ""
+                    break
                 break
 
             inner = self._buf[len(marker) : end_pos - 2].strip()
@@ -1540,11 +1589,38 @@ class StreamingBeatExtractor:
 
     def flush(self) -> List[Dict[str, Any]]:
         events: List[Dict[str, Any]] = []
-        if self._buf:
-            leftover = self._buf
+        if self._discard_until_close:
             self._buf = ""
-            if not any(leftover.startswith(m) for m in self._TAG_MARKERS):
-                events.extend(self._route_prose_chunk(leftover))
+            self._discard_until_close = False
+        while self._buf:
+            idx, marker = self._find_earliest_marker()
+            if idx == -1:
+                events.extend(self._route_prose_chunk(self._buf))
+                self._buf = ""
+                break
+            if idx > 0:
+                events.extend(self._route_prose_chunk(self._buf[:idx]))
+                self._buf = self._buf[idx:]
+            if marker in {"[[LESSON_COMPLETE]]", "[[BOARD_START]]", "[[BOARD_END]]"}:
+                self._buf = self._buf[len(marker):]
+                events.extend(self._emit_tag(marker, ""))
+                continue
+            end_pos = self._scan_tag_end(self._buf, len(marker))
+            if end_pos is not None:
+                inner = self._buf[len(marker) : end_pos - 2].strip()
+                self._buf = self._buf[end_pos:]
+                events.extend(self._emit_tag(marker, inner))
+                continue
+            close_idx = self._buf.find("]]", len(marker))
+            next_idx, _ = self._find_earliest_marker(start=len(marker))
+            if close_idx != -1 and (next_idx == -1 or close_idx < next_idx):
+                self._buf = self._buf[close_idx + 2 :]
+                continue
+            if next_idx != -1:
+                self._buf = self._buf[next_idx:]
+                continue
+            self._buf = ""
+            break
         if self._in_board_block:
             events.extend(self._close_board_block({}))
         return events
@@ -1625,38 +1701,56 @@ def _strip_board_tags(raw: str) -> str:
         "[[LOOKUP_SECTION:",
         "[[ESCALATE_GLOBAL:",
         "[[VERIFIED:",
+        "[[UI_ACTION:",
         "[[LESSON_COMPLETE:",
     )
     ref_seq = 0
-    for marker in markers:
-        out: List[str] = []
-        pos = 0
-        while pos < len(stripped):
-            idx = stripped.find(marker, pos)
-            if idx == -1:
-                out.append(stripped[pos:])
-                break
-            out.append(stripped[pos:idx])
-            end_pos = StreamingBeatExtractor._scan_tag_end(stripped, idx + len(marker))
-            if end_pos is None:
-                pos = idx + len(marker)
+    all_markers_with_visual = markers + ("[[VISUAL:",)
+    out: List[str] = []
+    pos = 0
+    while pos < len(stripped):
+        idx = -1
+        marker = ""
+        for m in markers:
+            m_idx = stripped.find(m, pos)
+            if m_idx != -1 and (idx == -1 or m_idx < idx):
+                idx = m_idx
+                marker = m
+        if idx == -1:
+            out.append(stripped[pos:])
+            break
+        out.append(stripped[pos:idx])
+        end_pos = StreamingBeatExtractor._scan_tag_end(stripped, idx + len(marker))
+        if end_pos is None:
+            close_idx = stripped.find("]]", idx + len(marker))
+            next_marker_pos = -1
+            for m in all_markers_with_visual:
+                m_idx = stripped.find(m, idx + len(marker))
+                if m_idx != -1 and (next_marker_pos == -1 or m_idx < next_marker_pos):
+                    next_marker_pos = m_idx
+            if next_marker_pos != -1 and (close_idx == -1 or next_marker_pos < close_idx):
+                pos = next_marker_pos
+            elif close_idx != -1:
+                pos = close_idx + 2
             else:
-                if marker == "[[BOARD:":
-                    ref_seq += 1
-                    inner = stripped[idx + len(marker) : end_pos - 2].strip()
-                    try:
-                        norm = normalize_board_action(parse_json_object(inner), idx=ref_seq)
-                    except Exception:
-                        norm = None
-                    if isinstance(norm, dict) and norm.get("op") in _INLINE_REF_OPS:
-                        ref_id = (
-                            str(norm.get("table_id") or "trace_1")
-                            if norm.get("op") == "trace_step"
-                            else str(norm.get("id") or f"step_{ref_seq}")
-                        )
-                        out.append(f" [↗ #{ref_id}](board:{ref_id}) ")
-                pos = end_pos
-        stripped = "".join(out)
+                break
+        else:
+            if marker == "[[BOARD:":
+                ref_seq += 1
+                inner = stripped[idx + len(marker) : end_pos - 2].strip()
+                try:
+                    norm = normalize_board_action(parse_json_object(inner), idx=ref_seq)
+                except Exception:
+                    norm = None
+                if isinstance(norm, dict) and norm.get("op") in _INLINE_REF_OPS:
+                    ref_id = (
+                        str(norm.get("table_id") or "trace_1")
+                        if norm.get("op") == "trace_step"
+                        else str(norm.get("id") or f"step_{ref_seq}")
+                    )
+                    out.append(f" [↗ #{ref_id}](board:{ref_id}) ")
+            pos = end_pos
+    stripped = "".join(out)
     stripped = re.sub(r"[ \t]{2,}", " ", stripped)
     return re.sub(r"\n{3,}", "\n\n", stripped).strip()
 
@@ -1726,6 +1820,7 @@ def extract_professor_directives(text: str) -> Dict[str, Any]:
             "spawn_simulation": None,
             "lookup_section": None,
             "escalate_global": None,
+            "ui_actions": [],
             "lesson_complete": False,
         }
 
@@ -1772,6 +1867,7 @@ def extract_professor_directives(text: str) -> Dict[str, Any]:
                     "lookup_section",
                     "lesson_complete",
                     "verified_concepts",
+                    "ui_action",
                 }:
                     break
             seg = wrap_bare_latex_in_prose(re.sub(r"\s+", " ", "".join(trailing)).strip())
@@ -1787,6 +1883,7 @@ def extract_professor_directives(text: str) -> Dict[str, Any]:
     escalate_global = next((ev["escalate_global"] for ev in streamed if ev.get("type") == "escalate_global"), None)
     stage_directives = [ev["stage"] for ev in streamed if ev.get("type") == "stage_directive" and isinstance(ev.get("stage"), dict)]
     tool_calls = [ev["tool_call"] for ev in streamed if ev.get("type") == "tool_call" and isinstance(ev.get("tool_call"), dict)]
+    ui_actions = [ev["ui_action"] for ev in streamed if ev.get("type") == "ui_action" and isinstance(ev.get("ui_action"), dict)]
     lesson_complete = any(ev.get("type") == "lesson_complete" for ev in streamed)
     spoken_text = "".join(ev["content"] for ev in streamed if ev.get("type") == "token_delta").strip()
 
@@ -1799,6 +1896,7 @@ def extract_professor_directives(text: str) -> Dict[str, Any]:
         "board_actions": board_actions,
         "stage_directives": stage_directives,
         "tool_calls": tool_calls,
+        "ui_actions": ui_actions,
         "checkpoint": checkpoint,
         "spawn_simulation": spawn_simulation,
         "lookup_section": lookup_section,
@@ -2146,3 +2244,22 @@ def slice_section_into_beats(
     for idx, beat in enumerate(final_beats, 1):
         beat["beat_id"] = f"beat_{idx}"
     return final_beats
+
+
+def scope_telemetry_for_course(
+    workspace_telemetry: Optional[Dict[str, Any]],
+    course_id: str,
+) -> Optional[Dict[str, Any]]:
+    """Return a copy of workspace_telemetry with course-scoped fields cleared when course_id mismatches."""
+    if not isinstance(workspace_telemetry, dict) or not workspace_telemetry:
+        return None
+    scoped = dict(workspace_telemetry)
+    cid = str(course_id or "").strip()
+    wt_cid = str(scoped.get("course_id") or "").strip()
+    if cid and wt_cid and wt_cid != cid:
+        scoped["course_id"] = cid
+        scoped["discipline_category"] = None
+        scoped["project_enabled"] = False
+        scoped["project_frozen"] = False
+        scoped["project_title"] = None
+    return scoped

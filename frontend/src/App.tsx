@@ -4,20 +4,35 @@ import { AppHeader } from "./components/layout/AppHeader";
 import { LemmaAvatar } from "./components/common/LemmaAvatar";
 import { CourseUploadModal } from "./components/canvas/CourseUploadModal";
 import { MainCanvas, type OmniBoardTab } from "./components/canvas/MainCanvas";
+import type { SimulationParamSyncRequest } from "./components/canvas/SimulationSandbox";
 import type { ReaderJumpTarget } from "./components/canvas/StudentReferenceReader";
+import { UIActionConfirmModal } from "./components/common/UIActionConfirmModal";
+import { UIActionUndoBar } from "./components/common/UIActionUndoBar";
 import { TutorCompanion } from "./components/tutor/TutorCompanion";
+import { ImplicitHintBanner } from "./components/tutor/ImplicitHintBanner";
 import { useGuidedStepper } from "./hooks/useGuidedStepper";
+import { useWorkspaceTelemetry } from "./hooks/useWorkspaceTelemetry";
+import { useImplicitObserver } from "./hooks/useImplicitObserver";
+import { useUIActionBus } from "./hooks/useUIActionBus";
+import type {
+  CourseStage2LiveState,
+  UIActionHandlers,
+  UIActionLiveState,
+} from "./services/uiActionDispatcher";
 import {
   clearActiveSession,
   clearChatHistory,
   DEFAULT_USER_ID,
   deleteCourse,
   deleteDocument,
+  deleteProviderKey,
   deleteUserProfile,
   fetchActiveSession,
   fetchChatHistory,
   fetchCourseDetails,
   fetchCourseGraph,
+  fetchCourseMode,
+  fetchCourseProject,
   fetchCourses,
   fetchDocumentBriefing,
   fetchDocumentDetails,
@@ -27,6 +42,7 @@ import {
   fetchDueFsrsCards,
   fetchHealth,
   fetchIngestionStatus,
+  fetchProjectSuggestions,
   fetchUsers,
   generateQuiz,
   generateSectionSimulation,
@@ -34,10 +50,14 @@ import {
   markConceptsLearned,
   prioritizeDocumentSection,
   resetUserProfile,
+  selectCourseProject,
   sendChatMessage,
   setUserLanguage,
   submitFsrsReview,
+  switchCourseMode,
+  toggleCourseProject,
   updateCourse,
+  updateCourseDiscipline,
   upsertUserProfile,
 } from "./services/api";
 import { detectSpeechLang, useI18n, type AppLanguage } from "./i18n";
@@ -51,24 +71,48 @@ import {
   removeBoardSheetClient,
   visualActionToBoardActionClient,
 } from "./utils/boardState";
+import {
+  applyGuardedProjectSuggestionsState,
+  applyGuardedStage2CourseState,
+  computeProjectActionPlan,
+  computeStage2MergeGuardFlags,
+  deriveProjectSelectionUndoMeta,
+  guardCourseListStage2Fields,
+  mergeCourseModeAndProject,
+  mergeGuardedCourseDetails,
+  patchCourseBgExtractionFields,
+  patchCourseDepthModeFields,
+  patchCourseDisciplineFields,
+  readStage2SeqSnapshot,
+  resolveEffectiveCourseDepth,
+  resolveEffectiveDisciplineCategory,
+  type Stage2SeqSnapshot,
+} from "./utils/stage2CourseState";
 import type {
   ActiveLessonSession,
+  BgExtractionStatus,
   BoardActionItem,
   BoardSnapshotData,
   BoardStateData,
   ChatHistoryTurnItem,
   ChatMessage,
+  CourseModeState,
   CourseNavigateTarget,
+  CourseProjectState,
   CourseWorkspaceItem,
   CurriculumStepItem,
   DepthMode,
+  DisciplineCategory,
   DocumentDetails,
   DocumentSummary,
   FsrsDueCardItem,
   GradingResultData,
+  GraphScope,
   HealthStatus,
+  ImplicitObservationPayload,
   IngestionStatusData,
   InteractiveSimulationData,
+  ProjectSelectionMode,
   KnowledgeGraphData,
   LessonSummaryCardData,
   MatchedCourseRef,
@@ -81,6 +125,7 @@ import type {
   StageLockMode,
   StageMode,
   StudioTheme,
+  UIActionWSEvent,
   UserProfileItem,
   VisualActionPayload,
   VisualFigure,
@@ -407,6 +452,30 @@ export const App: React.FC = () => {
     sourceFile?: string;
   } | null>(null);
 
+  const [selectedGraphNodeId, setSelectedGraphNodeId] = useState<string>("");
+  const [graphScope, setGraphScope] = useState<GraphScope>("section");
+  const [quizAnswers, setQuizAnswers] = useState<Record<string, number>>({});
+  const [currentQuizQuestionIdx, setCurrentQuizQuestionIdx] = useState<number>(0);
+  const [quizQuestionFocusSeq, setQuizQuestionFocusSeq] = useState<number>(0);
+  const [revealedFsrsConceptId, setRevealedFsrsConceptId] = useState<string | null>(null);
+  const [courseSearchQuery, setCourseSearchQuery] = useState<string>("");
+  const [boardDrawingMode, setBoardDrawingMode] = useState<boolean>(false);
+  const [boardSyncSeq, setBoardSyncSeq] = useState<number>(0);
+  const [inkCommand, setInkCommand] = useState<{
+    seq: number;
+    op: "clear";
+    sheetId?: string;
+    clearedBySheet?: Record<string, number>;
+  } | null>(null);
+  const [simParamSyncRequest, setSimParamSyncRequest] =
+    useState<SimulationParamSyncRequest | null>(null);
+  const [isCourseOutlineOpen, setIsCourseOutlineOpen] = useState<boolean>(false);
+  const [isProjectPanelOpen, setIsProjectPanelOpen] = useState<boolean>(false);
+  const [isUpdatingProject, setIsUpdatingProject] = useState<boolean>(false);
+  const [projectSuggestionIdByCourse, setProjectSuggestionIdByCourse] = useState<Record<string, string>>({});
+  const [isLLMModalOpen, setIsLLMModalOpen] = useState<boolean>(false);
+  const [llmRefreshSeq, setLlmRefreshSeq] = useState<number>(0);
+
   const [sessionId] = useState<string>(() => `session_${Math.random().toString(36).substring(2, 9)}`);
   const wsClientRef = useRef<ReturnType<typeof createWebSocketClient> | null>(null);
   const pendingStepRef = useRef<CurriculumStepItem | undefined>(undefined);
@@ -417,6 +486,68 @@ export const App: React.FC = () => {
   const sectionBoardsRef = useRef<Record<string, BoardStateData>>({});
   const loadedDocHistoryKeyRef = useRef<string>("");
   const selectedCourseIdRef = useRef<string>(selectedCourseId);
+  const projectSuggestionIdByCourseRef = useRef<Record<string, string>>({});
+  const stage2MutationSeqRef = useRef<Record<string, number>>({});
+  const coursesRef = useRef<CourseWorkspaceItem[]>(courses);
+  const updateCoursesState = useCallback(
+    (
+      updater:
+        | CourseWorkspaceItem[]
+        | ((prev: CourseWorkspaceItem[]) => CourseWorkspaceItem[])
+    ) => {
+      if (typeof updater === "function") {
+        coursesRef.current = updater(coursesRef.current);
+        setCourses((prev) => {
+          const next = updater(prev);
+          coursesRef.current = next;
+          return next;
+        });
+      } else {
+        coursesRef.current = updater;
+        setCourses(updater);
+      }
+    },
+    []
+  );
+  const captureStage2SeqSnapshot = useCallback(
+    (courseId: string): Stage2SeqSnapshot =>
+      readStage2SeqSnapshot(stage2MutationSeqRef.current, courseId),
+    []
+  );
+  const handleMergeCourseStage2State = useCallback(
+    (
+      courseId: string,
+      modeState?: CourseModeState | null,
+      projectState?: CourseProjectState | null,
+      capturedSeqs?: Stage2SeqSnapshot
+    ) => {
+      if (!courseId) return;
+      const guard = computeStage2MergeGuardFlags(
+        stage2MutationSeqRef.current,
+        courseId,
+        capturedSeqs
+      );
+      updateCoursesState((prev) =>
+        applyGuardedStage2CourseState(
+          prev,
+          courseId,
+          {
+            ...(modeState !== undefined ? { mode_state: modeState } : {}),
+            ...(projectState !== undefined ? { project_state: projectState } : {}),
+          },
+          guard
+        )
+      );
+      if (
+        modeState?.depth_mode &&
+        courseId === selectedCourseIdRef.current &&
+        !guard.preserveDepthMode
+      ) {
+        setDepthMode(modeState.depth_mode);
+      }
+    },
+    [updateCoursesState]
+  );
   const activeCourse = useMemo(
     () => courses.find((c) => c.course_id === selectedCourseId) || null,
     [courses, selectedCourseId]
@@ -426,6 +557,9 @@ export const App: React.FC = () => {
     section: "",
     tier: "section",
   });
+  useEffect(() => {
+    coursesRef.current = courses;
+  }, [courses]);
   useEffect(() => {
     selectedCourseIdRef.current = selectedCourseId;
   }, [selectedCourseId]);
@@ -444,14 +578,112 @@ export const App: React.FC = () => {
   const streamingBoardNarrationRef = useRef<{ itemId: string; allowAppend: boolean } | null>(null);
   const isTtsEnabledRef = useRef(false);
   const ambientCopilotRef = useRef(ambientCopilotEnabled);
+  const hasMountedAmbientSyncRef = useRef(false);
   const courseViewModeRef = useRef(courseViewMode);
   const simulationRef = useRef(simulation);
   const simSettleTimerRef = useRef<number | null>(null);
   const readerSeqRef = useRef(0);
   const pinSeqRef = useRef(0);
+  const inkSeqRef = useRef(0);
+  const inkClearedBySheetRef = useRef<Record<string, number>>({});
+  const simSyncSeqRef = useRef(0);
   const stepperModeRef = useRef<"lesson" | "chat" | null>(null);
   const deferredSettlementRef = useRef<(() => void) | null>(null);
   const lessonStreamNetworkActiveRef = useRef(false);
+  const implicitObsHandlersRef = useRef<Set<(obs: ImplicitObservationPayload) => void>>(
+    new Set()
+  );
+  const subscribeImplicitObservation = useCallback(
+    (handler: (obs: ImplicitObservationPayload) => void) => {
+      implicitObsHandlersRef.current.add(handler);
+      return () => {
+        implicitObsHandlersRef.current.delete(handler);
+      };
+    },
+    []
+  );
+  const uiActionEventHandlersRef = useRef<Set<(ev: UIActionWSEvent) => void>>(
+    new Set()
+  );
+  const subscribeUIActionEvent = useCallback(
+    (handler: (ev: UIActionWSEvent) => void) => {
+      uiActionEventHandlersRef.current.add(handler);
+      return () => {
+        uiActionEventHandlersRef.current.delete(handler);
+      };
+    },
+    []
+  );
+  const syncWorkspaceTelemetryWs = useCallback(
+    (uid: string, snapshot: import("./types").LiveWorkspaceTelemetry) => {
+      if (wsClientRef.current?.isConnected) {
+        wsClientRef.current.sendWorkspaceTelemetry(uid, snapshot);
+      }
+    },
+    []
+  );
+  const effectiveTelemetryDiscipline = useMemo(
+    () =>
+      activeCourse?.mode_state
+        ? resolveEffectiveDisciplineCategory(activeCourse.mode_state)
+        : null,
+    [activeCourse]
+  );
+  const workspaceTelemetry = useWorkspaceTelemetry({
+    userId: activeUserId,
+    language: lang,
+    studioTheme,
+    courseId: selectedCourseId,
+    documentName: selectedDocument,
+    sectionName: selectedSection,
+    subsectionIdx: activeSubsectionIdx,
+    courseViewMode,
+    depthMode,
+    disciplineCategory: effectiveTelemetryDiscipline,
+    projectEnabled: Boolean(activeCourse?.project_state?.enabled),
+    projectFrozen: Boolean(activeCourse?.project_state?.frozen),
+    projectTitle: activeCourse?.project_state?.workspace?.title ?? null,
+    activeTab: activeOmniTab,
+    quizSubMode,
+    stageLock,
+    isTutorCollapsed,
+    isReaderOpen,
+    boardState,
+    activeBoardItemId,
+    quizQuestions,
+    gradingResult,
+    dueFsrsCount: dueFsrsCards.length,
+    simulation,
+    latestWidgetState,
+    activeSession,
+    onSyncWorkspaceTelemetry: syncWorkspaceTelemetryWs,
+  });
+  const handleSendMessageRef = useRef<
+    ((query: string, mode?: "AUTO_QA" | "GLOBAL_QA" | "LOCAL_QA" | "LEARNING") => Promise<void>) | null
+  >(null);
+  const uiActionBusRef = useRef<{
+    dispatchLocalAction: (rawAction: unknown) => Promise<void>;
+  } | null>(null);
+  const implicitObserver = useImplicitObserver({
+    userId: activeUserId,
+    language: lang,
+    isThinking,
+    isLessonStreaming,
+    ambientCopilotEnabled,
+    getTelemetrySnapshot: workspaceTelemetry.getTelemetrySnapshot,
+    sendTelemetrySignal: (signal) => {
+      wsClientRef.current?.sendTelemetrySignal(signal);
+    },
+    subscribeImplicitObservation,
+    onAcceptPrompt: (prompt, obs) => {
+      if (Array.isArray(obs?.suggested_ui_actions) && obs.suggested_ui_actions.length > 0) {
+        for (const ua of obs.suggested_ui_actions) {
+          void uiActionBusRef.current?.dispatchLocalAction(ua);
+        }
+      }
+      void handleSendMessageRef.current?.(prompt, "AUTO_QA");
+    },
+  });
 
   useEffect(() => {
     if (appliedProfileLangUidRef.current === activeUserId) return;
@@ -487,6 +719,14 @@ export const App: React.FC = () => {
     } catch {
       // Ignore storage errors
     }
+    if (!hasMountedAmbientSyncRef.current) {
+      hasMountedAmbientSyncRef.current = true;
+      return;
+    }
+    wsClientRef.current?.sendAmbientCopilotToggle(
+      ambientCopilotEnabled,
+      activeUserRef.current
+    );
   }, [ambientCopilotEnabled]);
 
   useEffect(() => {
@@ -842,16 +1082,25 @@ export const App: React.FC = () => {
 
   const loadCourses = useCallback(async (uidOverride?: string): Promise<CourseWorkspaceItem[]> => {
     const uid = uidOverride || activeUserRef.current;
+    const seqSnap = { ...stage2MutationSeqRef.current };
     try {
       const list = await fetchCourses(uid);
       if (activeUserRef.current !== uid) return list;
-      setCourses(list);
+      updateCoursesState((prev) =>
+        guardCourseListStage2Fields(list, prev, (cid, field) => {
+          const inflight = Boolean(stage2MutationSeqRef.current[`${cid}::${field}_inflight`]);
+          const seqAdvanced =
+            (stage2MutationSeqRef.current[`${cid}::${field}`] || 0) !==
+            (seqSnap[`${cid}::${field}`] || 0);
+          return inflight || seqAdvanced;
+        })
+      );
       return list;
     } catch (err) {
       console.warn("Could not load courses:", err);
       return [];
     }
-  }, []);
+  }, [updateCoursesState]);
 
   const loadHealth = useCallback(async () => {
     try {
@@ -874,13 +1123,22 @@ export const App: React.FC = () => {
   }, []);
 
   const loadDocuments = useCallback(async () => {
+    const seqSnap = { ...stage2MutationSeqRef.current };
     try {
       const [docs, courseList] = await Promise.all([
         fetchDocuments(),
         fetchCourses(activeUserRef.current).catch(() => [] as CourseWorkspaceItem[]),
       ]);
       setDocuments(docs);
-      setCourses(courseList);
+      updateCoursesState((prev) =>
+        guardCourseListStage2Fields(courseList, prev, (cid, field) => {
+          const inflight = Boolean(stage2MutationSeqRef.current[`${cid}::${field}_inflight`]);
+          const seqAdvanced =
+            (stage2MutationSeqRef.current[`${cid}::${field}`] || 0) !==
+            (seqSnap[`${cid}::${field}`] || 0);
+          return inflight || seqAdvanced;
+        })
+      );
 
       const curCid = selectedCourseIdRef.current;
       if (curCid) {
@@ -903,7 +1161,7 @@ export const App: React.FC = () => {
       console.warn("Could not load documents:", err);
       setDocuments([]);
     }
-  }, []);
+  }, [updateCoursesState]);
 
   const handleSelectDocument = (docName: string) => {
     loadedDocHistoryKeyRef.current = "";
@@ -912,8 +1170,12 @@ export const App: React.FC = () => {
     setCourseViewMode("section");
     setMessages([]);
     setQuizQuestions([]);
+    setQuizAnswers({});
+    setCurrentQuizQuestionIdx(0);
     setGradingResult(null);
     setBriefing(null);
+    setSelectedGraphNodeId("");
+    setRevealedFsrsConceptId(null);
     setPrerequisiteCheck(null);
     setActiveSession(null);
     setSimulation(null);
@@ -1071,6 +1333,7 @@ export const App: React.FC = () => {
         const scopeKey = cid || fileName;
         const docKey = `${uid}::${scopeKey}`;
         const shouldReloadDocStream = loadedDocHistoryKeyRef.current !== docKey;
+        const capturedSeqs = cid ? captureStage2SeqSnapshot(cid) : undefined;
         const [turns, sess] = await Promise.all([
           shouldReloadDocStream
             ? fetchChatHistory({
@@ -1088,7 +1351,15 @@ export const App: React.FC = () => {
         if (reqSeq !== historyReqSeqRef.current || isStreamingRef.current || activeUserRef.current !== uid) return;
 
         setActiveSession(sess);
-        if (sess?.depth_mode === "express" || sess?.depth_mode === "deep") {
+        const modeGuarded = cid
+          ? computeStage2MergeGuardFlags(stage2MutationSeqRef.current, cid, capturedSeqs)
+              .preserveDepthMode
+          : false;
+        if (
+          (sess?.depth_mode === "express" || sess?.depth_mode === "deep") &&
+          !activeCourseRef.current?.mode_state?.depth_mode &&
+          !modeGuarded
+        ) {
           setDepthMode(sess.depth_mode);
         }
         if (sess?.board_state) {
@@ -1142,13 +1413,14 @@ export const App: React.FC = () => {
         setActiveSession(null);
       }
     },
-    [syncBoardState, syncOmniTab]
+    [captureStage2SeqSnapshot, syncBoardState, syncOmniTab]
   );
 
   const refreshSectionsAndGraphSilent = useCallback(async (fileName: string, userIdOverride?: string) => {
     const cid = selectedCourseIdRef.current;
     if (!fileName && !cid) return;
     const uid = userIdOverride || activeUserRef.current;
+    const capturedSeqs = cid ? captureStage2SeqSnapshot(cid) : undefined;
     try {
       const [details, secs, graph, courseDetails] = await Promise.all([
         fileName ? fetchDocumentDetails(fileName, uid) : Promise.resolve(null),
@@ -1164,23 +1436,34 @@ export const App: React.FC = () => {
       setSections(secs);
       setGraphData(graph);
       if (courseDetails) {
-        setCourses((prev) =>
-          prev.some((c) => c.course_id === courseDetails.course_id)
-            ? prev.map((c) => (c.course_id === courseDetails.course_id ? courseDetails : c))
-            : [courseDetails, ...prev]
+        const guard = computeStage2MergeGuardFlags(
+          stage2MutationSeqRef.current,
+          courseDetails.course_id,
+          capturedSeqs
         );
+        updateCoursesState((prev) =>
+          mergeGuardedCourseDetails(prev, courseDetails, guard)
+        );
+        if (
+          courseDetails.mode_state?.depth_mode &&
+          courseDetails.course_id === selectedCourseIdRef.current &&
+          !guard.preserveDepthMode
+        ) {
+          setDepthMode(courseDetails.mode_state.depth_mode);
+        }
       }
       void loadDueFsrs(uid, fileName, cid);
       void loadUsers();
     } catch (err) {
       console.warn("Silent background refresh warning:", err);
     }
-  }, [loadDueFsrs, loadUsers]);
+  }, [captureStage2SeqSnapshot, loadDueFsrs, loadUsers, updateCoursesState]);
 
   const refreshDocumentWorkspace = useCallback(async (fileName: string, userIdOverride?: string) => {
     const cid = selectedCourseIdRef.current;
     if (!fileName && !cid) return;
     const uid = userIdOverride || activeUserRef.current;
+    const capturedSeqs = cid ? captureStage2SeqSnapshot(cid) : undefined;
     try {
       const [details, secs, graph, ingStatus, courseDetails] = await Promise.all([
         fileName ? fetchDocumentDetails(fileName, uid) : Promise.resolve(null),
@@ -1197,11 +1480,21 @@ export const App: React.FC = () => {
       setGraphData(graph);
       setIngestionStatus(ingStatus);
       if (courseDetails) {
-        setCourses((prev) =>
-          prev.some((c) => c.course_id === courseDetails.course_id)
-            ? prev.map((c) => (c.course_id === courseDetails.course_id ? courseDetails : c))
-            : [courseDetails, ...prev]
+        const guard = computeStage2MergeGuardFlags(
+          stage2MutationSeqRef.current,
+          courseDetails.course_id,
+          capturedSeqs
         );
+        updateCoursesState((prev) =>
+          mergeGuardedCourseDetails(prev, courseDetails, guard)
+        );
+        if (
+          courseDetails.mode_state?.depth_mode &&
+          courseDetails.course_id === selectedCourseIdRef.current &&
+          !guard.preserveDepthMode
+        ) {
+          setDepthMode(courseDetails.mode_state.depth_mode);
+        }
       }
       void loadDueFsrs(uid, fileName, cid);
       void loadUsers();
@@ -1227,15 +1520,19 @@ export const App: React.FC = () => {
     } catch (err) {
       console.warn("Could not load document workspace:", err);
     }
-  }, [loadActiveSession, loadDueFsrs, loadUsers]);
+  }, [captureStage2SeqSnapshot, loadActiveSession, loadDueFsrs, loadUsers, updateCoursesState]);
 
   const handleSelectCourse = useCallback(
     async (courseId: string, preferredDocId?: string) => {
       const uid = activeUserRef.current;
       loadedDocHistoryKeyRef.current = "";
       setQuizQuestions([]);
+      setQuizAnswers({});
+      setCurrentQuizQuestionIdx(0);
       setGradingResult(null);
       setBriefing(null);
+      setSelectedGraphNodeId("");
+      setRevealedFsrsConceptId(null);
       setPrerequisiteCheck(null);
       setActiveSession(null);
       setSimulation(null);
@@ -1259,6 +1556,7 @@ export const App: React.FC = () => {
         setSelectedCourseId("");
         setSelectedDocument("");
         setSelectedSection("");
+        setIsProjectPanelOpen(false);
         setCourseViewMode("course");
         activeContextRef.current = { file: "", section: "" };
         setDocumentDetails(null);
@@ -1276,21 +1574,44 @@ export const App: React.FC = () => {
       selectedCourseIdRef.current = courseId;
       setSelectedCourseId(courseId);
       setSelectedSection("");
+      setIsProjectPanelOpen(false);
       setCourseViewMode("course");
       setMessages([]);
 
-      let targetCourse = courses.find((c) => c.course_id === courseId) || null;
-      if (!targetCourse) {
+      let targetCourse = coursesRef.current.find((c) => c.course_id === courseId) || null;
+      const capturedSeqs = captureStage2SeqSnapshot(courseId);
+      if (
+        !targetCourse ||
+        !targetCourse.mode_state ||
+        (preferredDocId && !targetCourse.documents?.length)
+      ) {
         try {
-          targetCourse = await fetchCourseDetails(courseId, uid);
-          setCourses((prev) =>
-            prev.some((c) => c.course_id === targetCourse!.course_id)
-              ? prev
-              : [targetCourse!, ...prev]
+          const fetchedCourse = await fetchCourseDetails(courseId, uid);
+          const guard = computeStage2MergeGuardFlags(
+            stage2MutationSeqRef.current,
+            fetchedCourse.course_id,
+            capturedSeqs
           );
+          updateCoursesState((prev) =>
+            mergeGuardedCourseDetails(prev, fetchedCourse, guard)
+          );
+          targetCourse =
+            coursesRef.current.find((c) => c.course_id === courseId) || fetchedCourse;
         } catch {
-          targetCourse = null;
+          // keep existing targetCourse if available
         }
+      }
+      const modeGuard = computeStage2MergeGuardFlags(
+        stage2MutationSeqRef.current,
+        courseId,
+        capturedSeqs
+      );
+      if (
+        targetCourse?.mode_state?.depth_mode &&
+        selectedCourseIdRef.current === courseId &&
+        !modeGuard.preserveDepthMode
+      ) {
+        setDepthMode(resolveEffectiveCourseDepth(targetCourse, "deep"));
       }
       const hasDocs = Boolean(targetCourse?.documents?.length);
       const nextDocId = !hasDocs
@@ -1307,7 +1628,7 @@ export const App: React.FC = () => {
         loadActiveSession(nextDocId, "", uid, courseId),
       ]);
     },
-    [courses, loadActiveSession, loadCourses, loadDueFsrs, refreshDocumentWorkspace, syncBoardState, syncOmniTab]
+    [captureStage2SeqSnapshot, loadActiveSession, loadCourses, loadDueFsrs, refreshDocumentWorkspace, syncBoardState, syncOmniTab, updateCoursesState]
   );
 
   const handleSelectCourseRef = useRef(handleSelectCourse);
@@ -1349,11 +1670,17 @@ export const App: React.FC = () => {
 
   const handleRenameCourse = useCallback(async (courseId: string, newTitle: string) => {
     const uid = activeUserRef.current;
+    const capturedSeqs = captureStage2SeqSnapshot(courseId);
     const updated = await updateCourse(courseId, { title: newTitle }, uid);
-    setCourses((prev) =>
-      prev.map((c) => (c.course_id === courseId ? updated : c))
+    const guard = computeStage2MergeGuardFlags(
+      stage2MutationSeqRef.current,
+      courseId,
+      capturedSeqs
     );
-  }, []);
+    updateCoursesState((prev) =>
+      mergeGuardedCourseDetails(prev, updated, guard)
+    );
+  }, [captureStage2SeqSnapshot, updateCoursesState]);
 
   const handleDeleteCourse = useCallback(async (courseId: string) => {
     await deleteCourse(courseId);
@@ -1392,6 +1719,523 @@ export const App: React.FC = () => {
     }
   }, [loadDocuments, refreshDocumentWorkspace, selectedDocument]);
 
+  const handleChangeDepthMode = useCallback(
+    async (nextMode: DepthMode, courseIdOverride?: string) => {
+      const cid = courseIdOverride || selectedCourseIdRef.current;
+      const uid = activeUserRef.current || DEFAULT_USER_ID;
+      if (!cid || cid === selectedCourseIdRef.current || !selectedCourseIdRef.current) {
+        setDepthMode(nextMode);
+      }
+      if (!cid) return;
+
+      const seqKey = `${cid}::mode`;
+      const nextSeq = (stage2MutationSeqRef.current[seqKey] || 0) + 1;
+      stage2MutationSeqRef.current[seqKey] = nextSeq;
+      stage2MutationSeqRef.current[`${cid}::mode_inflight`] = 1;
+
+      const prevCourse = coursesRef.current.find((c) => c.course_id === cid) || null;
+      const hadPrevModeState = Boolean(prevCourse?.mode_state);
+      const prevDepthMode = prevCourse?.mode_state?.depth_mode;
+
+      // 0s lossless UI switch: patch ONLY depth_mode inside functional updater so sibling mode_state fields compose losslessly
+      updateCoursesState((prev) =>
+        patchCourseDepthModeFields(prev, cid, {
+          depth_mode: nextMode,
+          updated_at_ms: Date.now(),
+        })
+      );
+
+      try {
+        const res = await switchCourseMode(cid, {
+          user_id: uid,
+          to_mode: nextMode,
+          document_name: activeContextRef.current.file || undefined,
+          section_name: activeContextRef.current.section || undefined,
+        });
+        if (stage2MutationSeqRef.current[seqKey] !== nextSeq) return;
+        updateCoursesState((prev) =>
+          patchCourseDepthModeFields(
+            prev,
+            cid,
+            {
+              depth_mode: res.mode_state.depth_mode,
+              bg_extraction_status: res.mode_state.bg_extraction_status,
+              bg_extraction_progress: res.mode_state.bg_extraction_progress,
+              deep_ready: res.mode_state.deep_ready,
+              updated_at_ms: res.mode_state.updated_at_ms,
+            },
+            res.mode_state
+          )
+        );
+        if (res.mode_state?.depth_mode && (cid === selectedCourseIdRef.current || !selectedCourseIdRef.current)) {
+          setDepthMode(res.mode_state.depth_mode);
+        }
+      } catch (err) {
+        if (stage2MutationSeqRef.current[seqKey] === nextSeq && hadPrevModeState && prevDepthMode) {
+          updateCoursesState((prev) =>
+            patchCourseDepthModeFields(prev, cid, {
+              depth_mode: prevDepthMode,
+              updated_at_ms: Date.now(),
+            })
+          );
+          if (cid === selectedCourseIdRef.current || !selectedCourseIdRef.current) {
+            setDepthMode(prevDepthMode);
+          }
+        }
+        console.warn("Failed to persist course depth mode switch:", err);
+        throw err;
+      } finally {
+        if (stage2MutationSeqRef.current[seqKey] === nextSeq) {
+          stage2MutationSeqRef.current[`${cid}::mode_inflight`] = 0;
+        }
+      }
+    },
+    [updateCoursesState]
+  );
+
+  const handleChangeCourseDiscipline = useCallback(
+    async (category: DisciplineCategory | null, courseIdOverride?: string) => {
+      const cid = courseIdOverride || selectedCourseIdRef.current;
+      if (!cid) return;
+      const uid = activeUserRef.current || DEFAULT_USER_ID;
+
+      const seqKey = `${cid}::discipline`;
+      const nextSeq = (stage2MutationSeqRef.current[seqKey] || 0) + 1;
+      stage2MutationSeqRef.current[seqKey] = nextSeq;
+      stage2MutationSeqRef.current[`${cid}::discipline_inflight`] = 1;
+
+      const prevCourse = coursesRef.current.find((c) => c.course_id === cid) || null;
+      const prevModeState = prevCourse?.mode_state || null;
+
+      // Optimistic client update inside functional updater: update only discipline_override (preserving depth_mode & auto-detected discipline_profile)
+      updateCoursesState((prev) =>
+        patchCourseDisciplineFields(prev, cid, {
+          discipline_override: category,
+          updated_at_ms: Date.now(),
+        })
+      );
+
+      try {
+        const res = await updateCourseDiscipline(cid, {
+          user_id: uid,
+          category,
+        });
+        if (stage2MutationSeqRef.current[seqKey] !== nextSeq) return;
+        updateCoursesState((prev) =>
+          patchCourseDisciplineFields(
+            prev,
+            cid,
+            {
+              discipline_override: res.mode_state.discipline_override ?? null,
+              discipline_profile: res.mode_state.discipline_profile,
+              recommend_no_project: res.mode_state.recommend_no_project,
+              recommend_no_project_reason: res.mode_state.recommend_no_project_reason,
+              updated_at_ms: res.mode_state.updated_at_ms,
+            },
+            res.project_state,
+            res.mode_state
+          )
+        );
+      } catch (err) {
+        if (stage2MutationSeqRef.current[seqKey] === nextSeq && prevModeState) {
+          updateCoursesState((prev) =>
+            patchCourseDisciplineFields(prev, cid, {
+              discipline_override: prevModeState.discipline_override ?? null,
+              discipline_profile: prevModeState.discipline_profile,
+              recommend_no_project: prevModeState.recommend_no_project,
+              recommend_no_project_reason: prevModeState.recommend_no_project_reason,
+              updated_at_ms: Date.now(),
+            })
+          );
+        }
+        throw err;
+      } finally {
+        if (stage2MutationSeqRef.current[seqKey] === nextSeq) {
+          stage2MutationSeqRef.current[`${cid}::discipline_inflight`] = 0;
+        }
+      }
+    },
+    [updateCoursesState]
+  );
+
+  const handleRefreshProjectSuggestions = useCallback(
+    async (courseIdOverride?: string, refresh: boolean = false) => {
+      const cid = courseIdOverride || selectedCourseIdRef.current;
+      if (!cid) return;
+      const uid = activeUserRef.current || DEFAULT_USER_ID;
+      const capturedSeqs = captureStage2SeqSnapshot(cid);
+      const res = await fetchProjectSuggestions(cid, { user_id: uid, refresh });
+      updateCoursesState((prev) =>
+        applyGuardedProjectSuggestionsState(
+          prev,
+          cid,
+          res.project_state,
+          stage2MutationSeqRef.current,
+          capturedSeqs
+        )
+      );
+    },
+    [captureStage2SeqSnapshot, updateCoursesState]
+  );
+
+  const handleSelectCourseProject = useCallback(
+    async (
+      payload: {
+        selection_mode: ProjectSelectionMode;
+        suggestion_id?: string;
+        custom_title?: string;
+        custom_summary?: string;
+      },
+      courseIdOverride?: string
+    ) => {
+      const cid = courseIdOverride || selectedCourseIdRef.current;
+      if (!cid) return;
+      const uid = activeUserRef.current || DEFAULT_USER_ID;
+
+      const seqKey = `${cid}::project`;
+      const nextSeq = (stage2MutationSeqRef.current[seqKey] || 0) + 1;
+      stage2MutationSeqRef.current[seqKey] = nextSeq;
+      stage2MutationSeqRef.current[`${cid}::project_inflight`] = 1;
+      setIsUpdatingProject(true);
+
+      const prevCourse = coursesRef.current.find((c) => c.course_id === cid) || null;
+      const prevProjectState = prevCourse?.project_state || null;
+
+      if (payload.selection_mode === "suggested" && payload.suggestion_id) {
+        projectSuggestionIdByCourseRef.current[cid] = payload.suggestion_id;
+        setProjectSuggestionIdByCourse((prev) => ({ ...prev, [cid]: payload.suggestion_id! }));
+      } else if (payload.selection_mode !== "suggested") {
+        delete projectSuggestionIdByCourseRef.current[cid];
+        setProjectSuggestionIdByCourse((prev) => {
+          if (!(cid in prev)) return prev;
+          const copy = { ...prev };
+          delete copy[cid];
+          return copy;
+        });
+      }
+
+      if (prevProjectState) {
+        const matchedSugg = payload.suggestion_id
+          ? (prevProjectState.suggestions || []).find(
+              (s) => s.suggestion_id === payload.suggestion_id
+            )
+          : undefined;
+        updateCoursesState((prev) => {
+          const curProj = prev.find((c) => c.course_id === cid)?.project_state || prevProjectState;
+          return mergeCourseModeAndProject(prev, cid, {
+            project_state: {
+              ...curProj,
+              enabled: payload.selection_mode !== "none",
+              frozen: false,
+              selection_mode: payload.selection_mode,
+              workspace:
+                payload.selection_mode === "none"
+                  ? null
+                  : curProj.workspace
+                    ? {
+                        ...curProj.workspace,
+                        title:
+                          payload.selection_mode === "custom"
+                            ? payload.custom_title || curProj.workspace.title
+                            : matchedSugg?.title || curProj.workspace.title,
+                      }
+                    : curProj.workspace,
+              updated_at_ms: Date.now(),
+            },
+          });
+        });
+      }
+
+      try {
+        const nextProjectState = await selectCourseProject(cid, {
+          user_id: uid,
+          ...payload,
+        });
+        if (stage2MutationSeqRef.current[seqKey] !== nextSeq) return;
+        updateCoursesState((prev) =>
+          mergeCourseModeAndProject(prev, cid, { project_state: nextProjectState })
+        );
+      } catch (err) {
+        if (stage2MutationSeqRef.current[seqKey] === nextSeq && prevProjectState) {
+          updateCoursesState((prev) =>
+            mergeCourseModeAndProject(prev, cid, { project_state: prevProjectState })
+          );
+        }
+        throw err;
+      } finally {
+        if (stage2MutationSeqRef.current[seqKey] === nextSeq) {
+          stage2MutationSeqRef.current[`${cid}::project_inflight`] = 0;
+          setIsUpdatingProject(false);
+        }
+      }
+    },
+    [updateCoursesState]
+  );
+
+  const handleToggleCourseProject = useCallback(
+    async (enabled: boolean, courseIdOverride?: string) => {
+      const cid = courseIdOverride || selectedCourseIdRef.current;
+      if (!cid) return;
+      const uid = activeUserRef.current || DEFAULT_USER_ID;
+
+      const seqKey = `${cid}::project`;
+      const nextSeq = (stage2MutationSeqRef.current[seqKey] || 0) + 1;
+      stage2MutationSeqRef.current[seqKey] = nextSeq;
+      stage2MutationSeqRef.current[`${cid}::project_inflight`] = 1;
+      setIsUpdatingProject(true);
+
+      const prevCourse = coursesRef.current.find((c) => c.course_id === cid) || null;
+      const prevProjectState = prevCourse?.project_state || null;
+
+      if (
+        enabled &&
+        (!prevProjectState?.workspace || prevProjectState.selection_mode === "none")
+      ) {
+        setIsProjectPanelOpen(true);
+      }
+
+      if (prevProjectState) {
+        updateCoursesState((prev) => {
+          const curProj = prev.find((c) => c.course_id === cid)?.project_state || prevProjectState;
+          return mergeCourseModeAndProject(prev, cid, {
+            project_state: {
+              ...curProj,
+              enabled,
+              frozen: enabled
+                ? false
+                : Boolean(
+                    curProj.workspace ||
+                      curProj.selection_mode === "custom" ||
+                      curProj.selection_mode === "suggested"
+                  ),
+              updated_at_ms: Date.now(),
+            },
+          });
+        });
+      }
+
+      try {
+        const nextProjectState = await toggleCourseProject(cid, {
+          user_id: uid,
+          enabled,
+        });
+        if (stage2MutationSeqRef.current[seqKey] !== nextSeq) return;
+        updateCoursesState((prev) =>
+          mergeCourseModeAndProject(prev, cid, { project_state: nextProjectState })
+        );
+        if (
+          enabled &&
+          (!nextProjectState.workspace || nextProjectState.selection_mode === "none")
+        ) {
+          setIsProjectPanelOpen(true);
+          if ((nextProjectState.suggestions || []).length === 0) {
+            void handleRefreshProjectSuggestions(cid, false).catch(() => {});
+          }
+        }
+      } catch (err) {
+        if (stage2MutationSeqRef.current[seqKey] === nextSeq && prevProjectState) {
+          updateCoursesState((prev) =>
+            mergeCourseModeAndProject(prev, cid, { project_state: prevProjectState })
+          );
+        }
+        throw err;
+      } finally {
+        if (stage2MutationSeqRef.current[seqKey] === nextSeq) {
+          stage2MutationSeqRef.current[`${cid}::project_inflight`] = 0;
+          setIsUpdatingProject(false);
+        }
+      }
+    },
+    [handleRefreshProjectSuggestions, updateCoursesState]
+  );
+
+  const handleSetCourseProject = useCallback(
+    async (opts: {
+      enabled: boolean;
+      selectionMode?: ProjectSelectionMode;
+      suggestionId?: string;
+      customTitle?: string;
+      customSummary?: string;
+      courseId?: string;
+    }) => {
+      const cid = opts.courseId || selectedCourseIdRef.current;
+      if (!cid) return;
+      const uid = activeUserRef.current || DEFAULT_USER_ID;
+
+      const seqKey = `${cid}::project`;
+      const nextSeq = (stage2MutationSeqRef.current[seqKey] || 0) + 1;
+      stage2MutationSeqRef.current[seqKey] = nextSeq;
+      stage2MutationSeqRef.current[`${cid}::project_inflight`] = 1;
+      setIsUpdatingProject(true);
+
+      const prevCourse = coursesRef.current.find((c) => c.course_id === cid) || null;
+      const prevProjectState = prevCourse?.project_state || null;
+      const plan = computeProjectActionPlan(
+        opts,
+        prevProjectState,
+        projectSuggestionIdByCourseRef.current[cid]
+      );
+
+      // Optimistic state update before async REST call (prevents syncParams race on Undo)
+      if (prevProjectState) {
+        if (plan.kind === "select_none") {
+          delete projectSuggestionIdByCourseRef.current[cid];
+          setProjectSuggestionIdByCourse((prev) => {
+            if (!(cid in prev)) return prev;
+            const copy = { ...prev };
+            delete copy[cid];
+            return copy;
+          });
+          updateCoursesState((prev) => {
+            const curProj = prev.find((c) => c.course_id === cid)?.project_state || prevProjectState;
+            return mergeCourseModeAndProject(prev, cid, {
+              project_state: {
+                ...curProj,
+                enabled: false,
+                frozen: false,
+                selection_mode: "none",
+                workspace: null,
+                updated_at_ms: Date.now(),
+              },
+            });
+          });
+        } else if (plan.kind === "toggle_freeze" || plan.kind === "select_then_freeze") {
+          updateCoursesState((prev) => {
+            const curProj = prev.find((c) => c.course_id === cid)?.project_state || prevProjectState;
+            return mergeCourseModeAndProject(prev, cid, {
+              project_state: {
+                ...curProj,
+                enabled: false,
+                frozen: true,
+                updated_at_ms: Date.now(),
+              },
+            });
+          });
+        } else if (plan.kind === "toggle_unfreeze") {
+          updateCoursesState((prev) => {
+            const curProj = prev.find((c) => c.course_id === cid)?.project_state || prevProjectState;
+            return mergeCourseModeAndProject(prev, cid, {
+              project_state: {
+                ...curProj,
+                enabled: true,
+                frozen: false,
+                updated_at_ms: Date.now(),
+              },
+            });
+          });
+        } else if (plan.kind === "select_custom") {
+          delete projectSuggestionIdByCourseRef.current[cid];
+          setProjectSuggestionIdByCourse((prev) => {
+            if (!(cid in prev)) return prev;
+            const copy = { ...prev };
+            delete copy[cid];
+            return copy;
+          });
+          updateCoursesState((prev) => {
+            const curProj = prev.find((c) => c.course_id === cid)?.project_state || prevProjectState;
+            return mergeCourseModeAndProject(prev, cid, {
+              project_state: {
+                ...curProj,
+                enabled: true,
+                frozen: false,
+                selection_mode: "custom",
+                workspace: curProj.workspace
+                  ? { ...curProj.workspace, title: plan.customTitle }
+                  : curProj.workspace,
+                updated_at_ms: Date.now(),
+              },
+            });
+          });
+        } else if (plan.kind === "select_suggested") {
+          projectSuggestionIdByCourseRef.current[cid] = plan.suggestionId;
+          setProjectSuggestionIdByCourse((prev) => ({ ...prev, [cid]: plan.suggestionId }));
+          updateCoursesState((prev) => {
+            const curProj = prev.find((c) => c.course_id === cid)?.project_state || prevProjectState;
+            return mergeCourseModeAndProject(prev, cid, {
+              project_state: {
+                ...curProj,
+                enabled: true,
+                frozen: false,
+                selection_mode: "suggested",
+                updated_at_ms: Date.now(),
+              },
+            });
+          });
+        }
+      }
+
+      try {
+        let nextProjectState: CourseProjectState;
+        if (plan.kind === "select_none") {
+          nextProjectState = await selectCourseProject(cid, {
+            user_id: uid,
+            selection_mode: "none",
+          });
+        } else if (plan.kind === "select_custom") {
+          nextProjectState = await selectCourseProject(cid, {
+            user_id: uid,
+            selection_mode: "custom",
+            custom_title: plan.customTitle,
+            custom_summary: plan.customSummary,
+          });
+        } else if (plan.kind === "select_suggested") {
+          nextProjectState = await selectCourseProject(cid, {
+            user_id: uid,
+            selection_mode: "suggested",
+            suggestion_id: plan.suggestionId,
+          });
+        } else if (plan.kind === "toggle_freeze") {
+          nextProjectState = await toggleCourseProject(cid, {
+            user_id: uid,
+            enabled: false,
+          });
+        } else if (plan.kind === "toggle_unfreeze") {
+          nextProjectState = await toggleCourseProject(cid, {
+            user_id: uid,
+            enabled: true,
+          });
+        } else {
+          // select_then_freeze: restore prior selection then freeze intact
+          if (plan.selectionMode === "custom") {
+            await selectCourseProject(cid, {
+              user_id: uid,
+              selection_mode: "custom",
+              custom_title: plan.customTitle || "Project",
+              custom_summary: plan.customSummary,
+            });
+          } else {
+            await selectCourseProject(cid, {
+              user_id: uid,
+              selection_mode: "suggested",
+              suggestion_id: plan.suggestionId,
+            });
+          }
+          nextProjectState = await toggleCourseProject(cid, {
+            user_id: uid,
+            enabled: false,
+          });
+        }
+        if (stage2MutationSeqRef.current[seqKey] !== nextSeq) return;
+        updateCoursesState((prev) =>
+          mergeCourseModeAndProject(prev, cid, { project_state: nextProjectState })
+        );
+      } catch (err) {
+        if (stage2MutationSeqRef.current[seqKey] === nextSeq && prevProjectState) {
+          updateCoursesState((prev) =>
+            mergeCourseModeAndProject(prev, cid, { project_state: prevProjectState })
+          );
+        }
+        throw err;
+      } finally {
+        if (stage2MutationSeqRef.current[seqKey] === nextSeq) {
+          stage2MutationSeqRef.current[`${cid}::project_inflight`] = 0;
+          setIsUpdatingProject(false);
+        }
+      }
+    },
+    [updateCoursesState]
+  );
+
   useEffect(() => {
     const timer = setTimeout(() => {
       const uid = activeUserRef.current;
@@ -1421,11 +2265,49 @@ export const App: React.FC = () => {
     return () => clearTimeout(timer);
   }, [selectedCourseId, selectedDocument, selectedSection, activeUserId, loadActiveSession]);
 
+  useEffect(() => {
+    if (!selectedCourseId || !activeCourse) return;
+    const bgStatus = activeCourse.mode_state?.bg_extraction_status;
+    if (bgStatus !== "pending" && bgStatus !== "processing") return;
+    const uid = activeUserRef.current || DEFAULT_USER_ID;
+    const timer = setInterval(() => {
+      const targetCid = selectedCourseId;
+      const capturedSeqs = captureStage2SeqSnapshot(targetCid);
+      void fetchCourseMode(targetCid, uid)
+        .then((res) => {
+          handleMergeCourseStage2State(
+            targetCid,
+            res.mode_state,
+            res.project_state,
+            capturedSeqs
+          );
+          if (res.mode_state?.bg_extraction_status === "completed") {
+            void loadCoursesRef.current(uid);
+          }
+        })
+        .catch(() => {});
+    }, 1500);
+    return () => clearInterval(timer);
+  }, [
+    selectedCourseId,
+    activeCourse,
+    captureStage2SeqSnapshot,
+    handleMergeCourseStage2State,
+  ]);
+
   // WebSocket Subscription
   useEffect(() => {
     const ws = createWebSocketClient(sessionId);
     wsClientRef.current = ws;
     ws.connect();
+
+    const unsubscribeImplicitObs = ws.onImplicitObservation((obs) => {
+      implicitObsHandlersRef.current.forEach((h) => h(obs));
+    });
+
+    const unsubscribeUIActions = ws.onUIActionEvent((ev) => {
+      uiActionEventHandlersRef.current.forEach((h) => h(ev));
+    });
 
     const unsubscribe = ws.subscribe((msg) => {
       const trackLiveBoardAction = (act?: BoardActionItem) => {
@@ -1455,7 +2337,11 @@ export const App: React.FC = () => {
         }
       };
 
-      if (msg.type === "WIDGET_FEEDBACK") {
+      if (msg.type === "CONNECTED") {
+        if (!ambientCopilotRef.current) {
+          ws.sendAmbientCopilotToggle(false, activeUserRef.current);
+        }
+      } else if (msg.type === "WIDGET_FEEDBACK") {
         setActiveFeedback(
           msg.payload?.hint ||
             (langRef.current === "en" ? "Context synced" : "Đã đồng bộ ngữ cảnh")
@@ -1481,20 +2367,108 @@ export const App: React.FC = () => {
           setActiveFeedback(amb.hint);
           setTimeout(() => setActiveFeedback(null), 3800);
         }
-      } else if (msg.type === "INGESTION_PROGRESS") {
-        const ingPayload = msg.payload as (IngestionStatusData & { section_status?: string }) | undefined;
+      } else if (
+        msg.type === "INGESTION_PROGRESS" ||
+        msg.type === "BG_EXTRACTION_PROGRESS" ||
+        msg.type === "COURSE_MODE_UPDATED"
+      ) {
+        const ingPayload = msg.payload as
+          | (IngestionStatusData & {
+              section_status?: string;
+              course_id?: string;
+              doc_id?: string;
+              bg_extraction_status?: BgExtractionStatus;
+              bg_extraction_progress?: number;
+              deep_ready?: boolean;
+              mode_state?: CourseModeState;
+              project_state?: CourseProjectState;
+            })
+          | undefined;
         if (ingPayload) {
-          const belongsToActiveDoc = ingPayload.file_name === activeContextRef.current.file;
+          const targetDoc = ingPayload.doc_id || ingPayload.file_name || "";
+          const targetCourseId =
+            ingPayload.course_id ||
+            (activeContextRef.current.file.startsWith("course::")
+              ? activeContextRef.current.file.slice("course::".length)
+              : "");
+          const belongsToActiveDoc = Boolean(
+            targetDoc && targetDoc === activeContextRef.current.file
+          );
           const belongsToActiveCourse = Boolean(
-            activeCourseRef.current?.documents?.some((d) => d.doc_id === ingPayload.file_name)
+            (ingPayload.course_id && ingPayload.course_id === selectedCourseIdRef.current) ||
+              activeCourseRef.current?.documents?.some((d) => d.doc_id === targetDoc)
           );
           if (belongsToActiveDoc) {
             setIngestionStatus(ingPayload);
           }
-          if (ingPayload.section_status === "ready" || ingPayload.status === "completed") {
+          if (targetCourseId && (ingPayload.mode_state || ingPayload.project_state)) {
+            handleMergeCourseStage2State(
+              targetCourseId,
+              ingPayload.mode_state,
+              ingPayload.project_state
+            );
+          } else if (
+            targetCourseId &&
+            (ingPayload.bg_extraction_status !== undefined ||
+              ingPayload.bg_extraction_progress !== undefined ||
+              ingPayload.deep_ready !== undefined ||
+              ingPayload.status === "completed")
+          ) {
+            updateCoursesState((prev) => {
+              const matchedMode = prev.find(
+                (c) => c.course_id === targetCourseId
+              )?.mode_state;
+              if (!matchedMode) return prev;
+              const nextStatus: BgExtractionStatus =
+                ingPayload.bg_extraction_status ||
+                (ingPayload.status === "completed" || ingPayload.deep_ready
+                  ? "completed"
+                  : matchedMode.bg_extraction_status);
+              const nextProg =
+                typeof ingPayload.bg_extraction_progress === "number"
+                  ? ingPayload.bg_extraction_progress
+                  : typeof ingPayload.percent === "number"
+                    ? ingPayload.percent
+                    : nextStatus === "completed"
+                      ? 100
+                      : matchedMode.bg_extraction_progress;
+              return patchCourseBgExtractionFields(prev, targetCourseId, {
+                bg_extraction_status: nextStatus,
+                bg_extraction_progress: nextProg,
+                deep_ready: Boolean(
+                  ingPayload.deep_ready ?? nextStatus === "completed"
+                ),
+                updated_at_ms: Date.now(),
+              });
+            });
+          }
+          if (
+            ingPayload.section_status === "ready" ||
+            ingPayload.status === "completed" ||
+            ingPayload.bg_extraction_status === "completed"
+          ) {
             void loadCoursesRef.current(activeUserRef.current);
+            if (belongsToActiveCourse && selectedCourseIdRef.current) {
+              const targetCid = selectedCourseIdRef.current;
+              const capturedSeqs = captureStage2SeqSnapshot(targetCid);
+              void fetchCourseMode(
+                targetCid,
+                activeUserRef.current
+              )
+                .then((res) =>
+                  handleMergeCourseStage2State(
+                    targetCid,
+                    res.mode_state,
+                    res.project_state,
+                    capturedSeqs
+                  )
+                )
+                .catch(() => {});
+            }
             if (belongsToActiveDoc || belongsToActiveCourse) {
-              void refreshSectionsAndGraphSilent(activeContextRef.current.file || ingPayload.file_name);
+              void refreshSectionsAndGraphSilent(
+                activeContextRef.current.file || targetDoc
+              );
             }
           }
         }
@@ -2419,6 +3393,8 @@ export const App: React.FC = () => {
     });
 
     return () => {
+      unsubscribeImplicitObs();
+      unsubscribeUIActions();
       unsubscribe();
       ws.disconnect();
     };
@@ -2426,6 +3402,9 @@ export const App: React.FC = () => {
     sessionId,
     refreshDocumentWorkspace,
     refreshSectionsAndGraphSilent,
+    captureStage2SeqSnapshot,
+    handleMergeCourseStage2State,
+    updateCoursesState,
     captureSnapshot,
     syncBoardState,
     syncOmniTab,
@@ -2597,6 +3576,7 @@ export const App: React.FC = () => {
         focused_element_id: resolvedFocusedId,
         language: langRef.current,
         playhead_commit: playheadCommit,
+        workspace_telemetry: workspaceTelemetry.getTelemetrySnapshot(),
       });
       return;
     }
@@ -2621,6 +3601,7 @@ export const App: React.FC = () => {
         focused_element_id: resolvedFocusedId,
         language: langRef.current,
         playhead_commit: playheadCommit,
+        workspace_telemetry: workspaceTelemetry.getTelemetrySnapshot(),
       });
 
       if (res.metadata?.session && typeof res.metadata.session === "object") {
@@ -2640,6 +3621,11 @@ export const App: React.FC = () => {
       } else if (res.metadata?.visual_actions?.length) {
         foldVisualActionsOntoBoard(res.metadata.visual_actions);
         syncOmniTab("scratchpad");
+      }
+      if (Array.isArray(res.metadata?.ui_actions) && res.metadata.ui_actions.length > 0) {
+        for (const ua of res.metadata.ui_actions) {
+          void uiActionBusRef.current?.dispatchLocalAction(ua);
+        }
       }
 
       const snap = captureSnapshot(
@@ -2847,6 +3833,7 @@ export const App: React.FC = () => {
       depthMode,
       interactive: true,
       language: langRef.current,
+      workspace_telemetry: workspaceTelemetry.getTelemetrySnapshot(),
     });
   };
 
@@ -2930,6 +3917,7 @@ export const App: React.FC = () => {
       boardAnswer: boardAnswer.trim(),
       language: langRef.current,
       playhead_commit: playheadCommit,
+      workspace_telemetry: workspaceTelemetry.getTelemetrySnapshot(),
     });
     setSelectedSocraticBox(null);
   };
@@ -2951,6 +3939,7 @@ export const App: React.FC = () => {
         const cur = boardStateRef.current;
         if (cur.sheets.some((s) => s.sheet_id === sheetId) && cur.active_sheet_id !== sheetId) {
           syncBoardState({ ...cur, active_sheet_id: sheetId });
+          setBoardSyncSeq((n) => n + 1);
         }
       }
       setActiveBoardItemId(itemId);
@@ -3031,7 +4020,7 @@ export const App: React.FC = () => {
     );
   };
 
-  const handleCreateStudentSheet = useCallback(() => {
+  const handleCreateStudentSheet = useCallback((titleOverride?: string): string => {
     setTimeTravelSnapshot(null);
     const cur = boardStateRef.current;
     const studentCount = (cur.sheets || []).filter(
@@ -3048,29 +4037,45 @@ export const App: React.FC = () => {
           sheet_kind: "student",
           source_kind: "student",
           title:
-            langRef.current === "en"
+            (titleOverride && titleOverride.trim()) ||
+            (langRef.current === "en"
               ? `My Scratchpad ${studentCount + 1}`
-              : `Nháp của em ${studentCount + 1}`,
+              : `Nháp của em ${studentCount + 1}`),
         },
       ],
       selectedSection || (langRef.current === "en" ? "Sheet 1" : "Tờ nháp 1")
     );
     syncBoardState(nextBoard);
+    setBoardSyncSeq((n) => n + 1);
     syncOmniTab("scratchpad");
     setActiveBoardItemId("");
+    return newId;
   }, [selectedSection, syncBoardState, syncOmniTab]);
 
   const handleDeleteStudentSheet = useCallback(
     (sheetId: string) => {
       syncBoardState(removeBoardSheetClient(boardStateRef.current, sheetId));
+      setBoardSyncSeq((n) => n + 1);
+      inkSeqRef.current += 1;
+      const seq = inkSeqRef.current;
+      inkClearedBySheetRef.current = {
+        ...inkClearedBySheetRef.current,
+        [sheetId]: seq,
+      };
+      setInkCommand({
+        seq,
+        op: "clear",
+        sheetId,
+        clearedBySheet: inkClearedBySheetRef.current,
+      });
     },
     [syncBoardState]
   );
 
   const handleAddStudentScratchItem = useCallback(
-    (rawInput: string) => {
+    (rawInput: string, targetSheetId?: string): string => {
       const text = rawInput.trim();
-      if (!text) return;
+      if (!text) return "";
       pinSeqRef.current += 1;
       const itemId = `stu_step_${pinSeqRef.current}`;
       const withoutCmds = text
@@ -3101,14 +4106,25 @@ export const App: React.FC = () => {
             source_kind: "student",
           };
 
+      let baseBoard = boardStateRef.current;
+      if (
+        targetSheetId &&
+        baseBoard.sheets.some((s) => s.sheet_id === targetSheetId) &&
+        baseBoard.active_sheet_id !== targetSheetId
+      ) {
+        baseBoard = { ...baseBoard, active_sheet_id: targetSheetId };
+        setBoardSyncSeq((n) => n + 1);
+      }
+
       const nextBoard = applyBoardActionsClient(
-        boardStateRef.current,
+        baseBoard,
         [newAct],
         selectedSection || (langRef.current === "en" ? "My Scratchpad" : "Nháp của em")
       );
       syncBoardState(nextBoard);
       syncOmniTab("scratchpad");
       setActiveBoardItemId(itemId);
+      return itemId;
     },
     [selectedSection, syncBoardState, syncOmniTab]
   );
@@ -3182,7 +4198,11 @@ export const App: React.FC = () => {
     setActiveBoardItemId(`trace_obs_${afterItemId || "lab"}`);
   };
 
-  const handleSpawnBoardSimulation = async (focus?: string, insertAfterId?: string) => {
+  const handleSpawnBoardSimulation = async (
+    focus?: string,
+    insertAfterId?: string,
+    isEpochCurrent?: () => boolean
+  ) => {
     if (!selectedDocument || !selectedSection) return;
     setIsLoadingSimulation(true);
     try {
@@ -3193,6 +4213,7 @@ export const App: React.FC = () => {
         focus,
         langRef.current
       );
+      if (isEpochCurrent && !isEpochCurrent()) return;
       setSimulation(sim);
       foldSimulationOntoBoard(sim, insertAfterId);
     } catch (err) {
@@ -3292,7 +4313,10 @@ export const App: React.FC = () => {
     );
   };
 
-  const handleGenerateSimulation = async () => {
+  const handleGenerateSimulation = async (
+    focusOverride?: string,
+    isEpochCurrent?: () => boolean
+  ) => {
     if (!selectedDocument || !selectedSection) return;
     setIsLoadingSimulation(true);
     try {
@@ -3300,9 +4324,10 @@ export const App: React.FC = () => {
         selectedDocument,
         selectedSection,
         activeUserRef.current,
-        undefined,
+        focusOverride,
         langRef.current
       );
+      if (isEpochCurrent && !isEpochCurrent()) return;
       setSimulation(sim);
       syncOmniTab("simulation");
     } catch (err) {
@@ -3312,8 +4337,20 @@ export const App: React.FC = () => {
     }
   };
 
+  useEffect(() => {
+    handleSendMessageRef.current = handleSendMessage;
+  });
+
   const handleSimulationChange = (widgetId: string, values: Record<string, unknown>) => {
     setLatestWidgetState((prev) => ({ ...prev, [widgetId]: values }));
+    const activeSimId = simulationRef.current?.simulation_id || "";
+    if (activeSimId === widgetId || !activeSimId) {
+      workspaceTelemetry.reportSimulationTelemetry({
+        active_simulation_id: activeSimId || widgetId,
+        title: simulationRef.current?.title || "",
+        widget_values: values,
+      });
+    }
     wsClientRef.current?.sendWidgetChange(widgetId, values, { language: langRef.current });
     if (simSettleTimerRef.current !== null) {
       window.clearTimeout(simSettleTimerRef.current);
@@ -3575,6 +4612,13 @@ export const App: React.FC = () => {
       );
       setTimeout(() => setActiveFeedback(null), 3000);
       await refreshDocumentWorkspace(selectedDocument, activeUserRef.current);
+      const targetCid = selectedCourseIdRef.current;
+      if (targetCid && activeCourseRef.current?.project_state?.enabled) {
+        const capturedSeqs = captureStage2SeqSnapshot(targetCid);
+        void fetchCourseProject(targetCid, activeUserRef.current)
+          .then((proj) => handleMergeCourseStage2State(targetCid, undefined, proj, capturedSeqs))
+          .catch(() => {});
+      }
     } catch (err) {
       console.warn("Could not mark concepts learned:", err);
     }
@@ -3600,17 +4644,27 @@ export const App: React.FC = () => {
     }
   };
 
-  const handleGenerateQuiz = async () => {
-    if (!selectedDocument || !selectedSection) return;
+  const handleGenerateQuiz = async (
+    targetSecOverride?: string,
+    isEpochCurrent?: () => boolean
+  ) => {
+    const targetSec = targetSecOverride || selectedSection;
+    if (!selectedDocument || !targetSec) return;
+    if (targetSec !== selectedSection) {
+      handleSelectSection(targetSec);
+    }
     setIsLoadingQuiz(true);
     setGradingResult(null);
+    setQuizAnswers({});
+    setCurrentQuizQuestionIdx(0);
     try {
       const res = await generateQuiz(
         selectedDocument,
-        selectedSection,
+        targetSec,
         activeUserRef.current,
         langRef.current
       );
+      if (isEpochCurrent && !isEpochCurrent()) return;
       setQuizQuestions(res.questions || []);
     } catch (err) {
       console.warn("Quiz generation failed:", err);
@@ -3643,9 +4697,13 @@ export const App: React.FC = () => {
     setStreamStatusText("");
     setActiveSession(null);
     setQuizQuestions([]);
+    setQuizAnswers({});
+    setCurrentQuizQuestionIdx(0);
     setGradingResult(null);
     setPrerequisiteCheck(null);
     setSimulation(null);
+    setSelectedGraphNodeId("");
+    setRevealedFsrsConceptId(null);
     setIsLessonStreaming(false);
     setActiveUserId(nextUid);
     void loadCourses(nextUid);
@@ -3655,13 +4713,18 @@ export const App: React.FC = () => {
     }
   };
 
-  const handleCreateUser = async (displayName: string, goal?: string) => {
+  const handleCreateUser = async (
+    displayName: string,
+    goal?: string,
+    isEpochCurrent?: () => boolean
+  ) => {
     const created = await upsertUserProfile({
       display_name: displayName,
       goal,
       preferred_language: langRef.current,
     });
     await loadUsers();
+    if (isEpochCurrent && !isEpochCurrent()) return;
     if (created?.user_id) {
       handleSelectUser(created.user_id);
       setActiveFeedback(
@@ -3741,7 +4804,7 @@ export const App: React.FC = () => {
     return res;
   };
 
-  const handleGenerateBriefing = async () => {
+  const handleGenerateBriefing = async (isEpochCurrent?: () => boolean) => {
     if (!selectedDocument) return;
     setIsLoadingBriefing(true);
     try {
@@ -3750,6 +4813,7 @@ export const App: React.FC = () => {
         activeUserRef.current,
         langRef.current
       );
+      if (isEpochCurrent && !isEpochCurrent()) return;
       setBriefing(res);
     } catch (err) {
       console.warn("Briefing generation failed:", err);
@@ -3840,6 +4904,8 @@ export const App: React.FC = () => {
     displayTitle: activeCourse?.title || undefined,
     ingestionStatus,
     progress: documentDetails?.progress,
+    isOpen: isCourseOutlineOpen,
+    onOpenChange: setIsCourseOutlineOpen,
     onSelectSection: handleSelectSection,
     onSelectSubsection: handleSelectSubsection,
     onStartSubsectionLesson: (sec: string, subIdx: number) => {
@@ -3847,6 +4913,992 @@ export const App: React.FC = () => {
     },
     onPrioritizeSection: handlePrioritizeSection,
   };
+
+  const uiActionContextRef = useRef({
+    activeUserId,
+    lang,
+    selectedCourseId,
+    selectedDocument,
+    selectedSection,
+    courseViewMode,
+    messages,
+    dueFsrsCards,
+    latestWidgetState,
+    handleSelectLanguage,
+    handleSelectCourse,
+    handleSelectDocument,
+    handleSelectUnifiedSyllabus,
+    handleSelectSection,
+    handleSelectSubsection,
+    handleMarkConceptsLearned,
+    handleFocusBoardItem,
+    handleCreateStudentSheet,
+    handleDeleteStudentSheet,
+    handleAddStudentScratchItem,
+    handleDeleteStudentScratchItem,
+    handleSubmitBoardBlank,
+    handleStreamLesson,
+    handleStartSubsectionLesson,
+    handleInterruptLesson,
+    handleResumeLesson,
+    handlePopStackFrame,
+    handleGenerateQuiz,
+    handleGenerateSimulation,
+    handleSpawnBoardSimulation,
+    handleSimulationChange,
+    handleGenerateBriefing,
+    handleOpenUploadModal,
+    handleSelectUser,
+    handleCreateUser,
+    handleDeleteCourse,
+    handleRemoveCourseDoc,
+    handleDeleteUser,
+    handleResetUser,
+    handleRestartLesson,
+    loadDocuments,
+    loadUsers,
+    loadDueFsrs,
+    loadActiveSession,
+    refreshDocumentWorkspace,
+    handleChangeDepthMode,
+    handleChangeCourseDiscipline,
+    handleSetCourseProject,
+    syncBoardState,
+    syncOmniTab,
+    getTelemetrySnapshot: workspaceTelemetry.getTelemetrySnapshot,
+    reportBoardTelemetry: workspaceTelemetry.reportBoardTelemetry,
+  });
+  useEffect(() => {
+    uiActionContextRef.current = {
+      activeUserId,
+      lang,
+      selectedCourseId,
+      selectedDocument,
+      selectedSection,
+      courseViewMode,
+      messages,
+      dueFsrsCards,
+      latestWidgetState,
+      handleSelectLanguage,
+      handleSelectCourse,
+      handleSelectDocument,
+      handleSelectUnifiedSyllabus,
+      handleSelectSection,
+      handleSelectSubsection,
+      handleMarkConceptsLearned,
+      handleFocusBoardItem,
+      handleCreateStudentSheet,
+      handleDeleteStudentSheet,
+      handleAddStudentScratchItem,
+      handleDeleteStudentScratchItem,
+      handleSubmitBoardBlank,
+      handleStreamLesson,
+      handleStartSubsectionLesson,
+      handleInterruptLesson,
+      handleResumeLesson,
+      handlePopStackFrame,
+      handleGenerateQuiz,
+      handleGenerateSimulation,
+      handleSpawnBoardSimulation,
+      handleSimulationChange,
+      handleGenerateBriefing,
+      handleOpenUploadModal,
+      handleSelectUser,
+      handleCreateUser,
+      handleDeleteCourse,
+      handleRemoveCourseDoc,
+      handleDeleteUser,
+      handleResetUser,
+      handleRestartLesson,
+      loadDocuments,
+      loadUsers,
+      loadDueFsrs,
+      loadActiveSession,
+      refreshDocumentWorkspace,
+      handleChangeDepthMode,
+      handleChangeCourseDiscipline,
+      handleSetCourseProject,
+      syncBoardState,
+      syncOmniTab,
+      getTelemetrySnapshot: workspaceTelemetry.getTelemetrySnapshot,
+      reportBoardTelemetry: workspaceTelemetry.reportBoardTelemetry,
+    };
+  });
+
+  const uiActionLiveState = useMemo<UIActionLiveState>(() => {
+    const telSnap = workspaceTelemetry.getTelemetrySnapshot();
+    const readerTel = telSnap.reader;
+    const liveSheetId =
+      telSnap.board.active_sheet_id || boardState.active_sheet_id || "";
+    const activeSimId = simulation?.simulation_id || "";
+    const simParams = activeSimId ? latestWidgetState[activeSimId] || {} : {};
+    const projectUndoMeta = deriveProjectSelectionUndoMeta(
+      activeCourse?.project_state,
+      selectedCourseId
+        ? projectSuggestionIdByCourse[selectedCourseId]
+        : undefined
+    );
+    const courseStates: Record<string, CourseStage2LiveState> = {};
+    for (const c of courses) {
+      const projMeta = deriveProjectSelectionUndoMeta(
+        c.project_state,
+        projectSuggestionIdByCourse[c.course_id]
+      );
+      courseStates[c.course_id] = {
+        depth_mode: resolveEffectiveCourseDepth(c, "deep"),
+        discipline_category: c.mode_state?.discipline_override ?? null,
+        ...projMeta,
+      };
+    }
+    return {
+      user_id: activeUserId,
+      language: lang,
+      studio_theme: studioTheme,
+      depth_mode: depthMode,
+      discipline_category: activeCourse?.mode_state?.discipline_override ?? null,
+      project_enabled: projectUndoMeta.project_enabled,
+      project_frozen: projectUndoMeta.project_frozen,
+      project_selection_mode: projectUndoMeta.project_selection_mode,
+      project_suggestion_id: projectUndoMeta.project_suggestion_id,
+      project_title: projectUndoMeta.project_title,
+      course_states: courseStates,
+      stage_lock: stageLock,
+      active_omni_tab: activeOmniTab,
+      quiz_sub_mode: quizSubMode,
+      course_view_mode: courseViewMode,
+      course_id: selectedCourseId,
+      document_name: selectedDocument,
+      section_name: selectedSection,
+      subsection_idx: activeSubsectionIdx,
+      is_tutor_collapsed: isTutorCollapsed,
+      is_tts_enabled: isTtsEnabled,
+      ambient_copilot_enabled: ambientCopilotEnabled,
+      is_course_outline_open: isCourseOutlineOpen,
+      is_llm_modal_open: isLLMModalOpen,
+      is_upload_modal_open: uploadModalState.isOpen,
+      upload_modal_mode: uploadModalState.mode,
+      upload_modal_course_id: uploadModalState.courseId,
+      course_search_query: courseSearchQuery,
+      reader: {
+        is_open: isReaderOpen,
+        mode: readerTel.mode,
+        page_number: readerTel.page_number,
+        section: readerTel.section,
+        source_file: readerTel.source_file,
+        highlighted_text: readerTel.highlighted_text,
+        zoom_pct: readerTel.zoom_pct,
+        highlight_box: readerJumpRequest?.highlightBox ?? null,
+        source_filter: readerJumpRequest?.sourceFilter ?? "all",
+      },
+      board_state:
+        liveSheetId &&
+        boardState.sheets?.some((s) => s.sheet_id === liveSheetId)
+          ? { ...boardState, active_sheet_id: liveSheetId }
+          : boardState,
+      active_sheet_id: liveSheetId,
+      active_board_item_id: activeBoardItemId,
+      drawing_mode: boardDrawingMode,
+      time_travel_snapshot: timeTravelSnapshot,
+      selected_graph_node_id: selectedGraphNodeId,
+      graph_scope: graphScope,
+      graph_data: graphData,
+      sections,
+      quiz_questions: quizQuestions,
+      quiz_answers: quizAnswers,
+      grading_result: gradingResult,
+      quiz_answered_count: Object.keys(quizAnswers).length,
+      current_question_idx: currentQuizQuestionIdx,
+      revealed_fsrs_concept_id: revealedFsrsConceptId,
+      due_fsrs_concept_ids: dueFsrsCards.map((c) => c.concept_id),
+      briefing,
+      simulation,
+      simulation_params: simParams,
+      widget_state: latestWidgetState,
+      active_session: activeSession,
+      is_lesson_streaming: isLessonStreaming,
+      stepper_auto_play: stepper.stepperState.autoPlay,
+      stepper_speed: stepper.stepperState.speed,
+      stepper_frozen:
+        stepper.stepperState.isFrozenByInput ||
+        stepper.stepperState.isFrozenByHover ||
+        (stepper.stepperState.isActive && !stepper.stepperState.isPlaying),
+    };
+  }, [
+    workspaceTelemetry,
+    simulation,
+    latestWidgetState,
+    activeUserId,
+    lang,
+    studioTheme,
+    depthMode,
+    courses,
+    activeCourse,
+    projectSuggestionIdByCourse,
+    stageLock,
+    activeOmniTab,
+    quizSubMode,
+    courseViewMode,
+    selectedCourseId,
+    selectedDocument,
+    selectedSection,
+    activeSubsectionIdx,
+    isTutorCollapsed,
+    isTtsEnabled,
+    ambientCopilotEnabled,
+    isCourseOutlineOpen,
+    isLLMModalOpen,
+    uploadModalState,
+    courseSearchQuery,
+    isReaderOpen,
+    readerJumpRequest,
+    boardState,
+    activeBoardItemId,
+    boardDrawingMode,
+    timeTravelSnapshot,
+    selectedGraphNodeId,
+    graphScope,
+    graphData,
+    sections,
+    quizQuestions,
+    quizAnswers,
+    gradingResult,
+    currentQuizQuestionIdx,
+    revealedFsrsConceptId,
+    dueFsrsCards,
+    briefing,
+    activeSession,
+    isLessonStreaming,
+    stepper.stepperState.autoPlay,
+    stepper.stepperState.speed,
+    stepper.stepperState.isFrozenByInput,
+    stepper.stepperState.isFrozenByHover,
+    stepper.stepperState.isActive,
+    stepper.stepperState.isPlaying,
+  ]);
+
+  const uiActionLiveStateRef = useRef<UIActionLiveState>(uiActionLiveState);
+  useEffect(() => {
+    uiActionLiveStateRef.current = uiActionLiveState;
+  }, [uiActionLiveState]);
+
+  const { getTelemetrySnapshot } = workspaceTelemetry;
+  const resolveUIActionLiveState = useCallback((): UIActionLiveState => {
+    const base = uiActionLiveStateRef.current;
+    const tel = getTelemetrySnapshot();
+    const liveSheetId =
+      tel.board.active_sheet_id ||
+      base.active_sheet_id ||
+      base.board_state?.active_sheet_id ||
+      "";
+    const hasLiveSheet = Boolean(
+      liveSheetId &&
+        base.board_state?.sheets?.some((s) => s.sheet_id === liveSheetId)
+    );
+    const liveCourseStates: Record<string, CourseStage2LiveState> = {};
+    for (const c of coursesRef.current) {
+      const projMeta = deriveProjectSelectionUndoMeta(
+        c.project_state,
+        projectSuggestionIdByCourseRef.current[c.course_id]
+      );
+      liveCourseStates[c.course_id] = {
+        depth_mode: resolveEffectiveCourseDepth(c, "deep"),
+        discipline_category: c.mode_state?.discipline_override ?? null,
+        ...projMeta,
+      };
+    }
+    return {
+      ...base,
+      course_states: liveCourseStates,
+      reader: {
+        ...base.reader,
+        is_open: tel.reader.is_open,
+        mode: tel.reader.mode,
+        page_number: tel.reader.page_number,
+        section: tel.reader.section,
+        source_file: tel.reader.source_file,
+        highlighted_text: tel.reader.highlighted_text,
+        zoom_pct: tel.reader.zoom_pct,
+        highlight_box:
+          tel.reader.crop_box !== undefined
+            ? tel.reader.crop_box
+            : base.reader.highlight_box,
+      },
+      active_sheet_id: liveSheetId,
+      active_board_item_id:
+        tel.board.active_item_id || base.active_board_item_id,
+      board_state: hasLiveSheet
+        ? { ...base.board_state, active_sheet_id: liveSheetId }
+        : base.board_state,
+    };
+  }, [getTelemetrySnapshot]);
+
+  const uiActionHandlers = useMemo<UIActionHandlers>(
+    () => ({
+      setActiveOmniTab: (tab) => {
+        uiActionContextRef.current.syncOmniTab(tab);
+      },
+      setQuizSubMode: (mode) => {
+        setQuizSubMode(mode);
+      },
+      setDepthMode: (mode, courseId) =>
+        uiActionContextRef.current.handleChangeDepthMode(mode, courseId),
+      setCourseDiscipline: (category, courseId) =>
+        uiActionContextRef.current.handleChangeCourseDiscipline(category, courseId),
+      setCourseProject: (opts) =>
+        uiActionContextRef.current.handleSetCourseProject(opts),
+      setStudioTheme: (theme) => {
+        setStudioTheme(theme);
+      },
+      setLanguage: (nextLang) => {
+        uiActionContextRef.current.handleSelectLanguage(nextLang);
+      },
+      setStageLock: (lock) => {
+        setStageLock(lock);
+      },
+      setIsTutorCollapsed: (collapsed) => {
+        setIsTutorCollapsed(collapsed);
+      },
+      setIsTtsEnabled: (enabled) => {
+        setIsTtsEnabled(enabled);
+        stepperRef.current.setAutoPlay(enabled);
+      },
+      setAmbientCopilotEnabled: (enabled) => {
+        setAmbientCopilotEnabled(enabled);
+      },
+      openReader: (target) => {
+        readerSeqRef.current += 1;
+        setReaderJumpRequest({
+          seq: readerSeqRef.current,
+          mode: target.mode,
+          pageNumber: target.pageNumber,
+          section: target.section ?? uiActionContextRef.current.selectedSection,
+          sourceFile: target.sourceFile,
+          highlightText: target.highlightText,
+          highlightBox: target.highlightBox,
+          zoomPct: target.zoomPct,
+          sourceFilter: target.sourceFilter,
+        });
+        setIsReaderOpen(true);
+      },
+      closeReader: () => {
+        setIsReaderOpen(false);
+      },
+      selectCourse: (courseId, preferredDocId) =>
+        uiActionContextRef.current.handleSelectCourse(courseId, preferredDocId),
+      selectDocument: (docName) => {
+        uiActionContextRef.current.handleSelectDocument(docName);
+      },
+      selectUnifiedSyllabus: async (courseId) => {
+        if (courseId && courseId !== selectedCourseIdRef.current) {
+          await uiActionContextRef.current.handleSelectCourse(
+            courseId,
+            `course::${courseId}`
+          );
+        } else {
+          uiActionContextRef.current.handleSelectUnifiedSyllabus();
+        }
+      },
+      selectSection: (section) => {
+        uiActionContextRef.current.handleSelectSection(section);
+      },
+      selectSubsection: (section, subIdx) => {
+        uiActionContextRef.current.handleSelectSubsection(section, subIdx);
+      },
+      setCourseViewMode: (mode) => {
+        setCourseViewMode(mode);
+      },
+      setCourseOutlineOpen: (open) => {
+        setIsCourseOutlineOpen(open);
+      },
+      filterCourses: async (query, navigateToHub) => {
+        if (navigateToHub && selectedCourseIdRef.current) {
+          await uiActionContextRef.current.handleSelectCourse("");
+        }
+        setCourseSearchQuery(query);
+      },
+      selectGraphNode: (nodeId, openTab) => {
+        setSelectedGraphNodeId(nodeId);
+        if (openTab) {
+          uiActionContextRef.current.syncOmniTab("graph");
+        }
+      },
+      setGraphScope: (scope, openTab) => {
+        setGraphScope(scope);
+        if (openTab) {
+          uiActionContextRef.current.syncOmniTab("graph");
+        }
+      },
+      markConceptsLearned: (conceptIds) =>
+        uiActionContextRef.current.handleMarkConceptsLearned(conceptIds),
+      focusBoardItem: (itemId, sheetId) => {
+        uiActionContextRef.current.handleFocusBoardItem(itemId, sheetId);
+      },
+      switchBoardSheet: (sheetId) => {
+        const cur = boardStateRef.current;
+        const targetSheet = cur.sheets.find((s) => s.sheet_id === sheetId);
+        if (targetSheet) {
+          uiActionContextRef.current.syncBoardState({
+            ...cur,
+            active_sheet_id: sheetId,
+          });
+          setBoardSyncSeq((n) => n + 1);
+          const curBoardTel =
+            uiActionContextRef.current.getTelemetrySnapshot().board;
+          uiActionContextRef.current.reportBoardTelemetry({
+            ...curBoardTel,
+            active_sheet_id: sheetId,
+            active_sheet_kind:
+              targetSheet.sheet_kind === "student" ||
+              sheetId.startsWith("stu_sheet_")
+                ? "student"
+                : targetSheet.sheet_kind === "side" ||
+                    sheetId.startsWith("sheet_side_")
+                  ? "side"
+                  : "teacher",
+            items_count: targetSheet.items?.length || 0,
+          });
+        }
+        uiActionContextRef.current.syncOmniTab("scratchpad");
+      },
+      createStudentSheet: (title) =>
+        uiActionContextRef.current.handleCreateStudentSheet(title),
+      addStudentScratchItem: (rawInput, sheetId) =>
+        uiActionContextRef.current.handleAddStudentScratchItem(rawInput, sheetId),
+      setDrawingMode: (enabled) => {
+        setBoardDrawingMode(enabled);
+        if (enabled) {
+          uiActionContextRef.current.syncOmniTab("scratchpad");
+        }
+      },
+      submitBoardBlank: (answer, blankId) => {
+        const sheets = boardStateRef.current.sheets || [];
+        let matchedItem: BoardActionItem | undefined;
+        if (blankId) {
+          for (const sh of sheets) {
+            matchedItem = sh.items.find((it) => it.id === blankId);
+            if (matchedItem) break;
+          }
+        } else {
+          const liveSheetId =
+            uiActionContextRef.current.getTelemetrySnapshot().board
+              .active_sheet_id || boardStateRef.current.active_sheet_id;
+          const activeSh =
+            sheets.find((sh) => sh.sheet_id === liveSheetId) || sheets[0];
+          matchedItem = [...(activeSh?.items || [])]
+            .reverse()
+            .find((it) => it.op === "fill_blank" && !it.filled_correct);
+        }
+        uiActionContextRef.current.handleSubmitBoardBlank(answer, matchedItem);
+      },
+      startLesson: ({ section, subsectionIdx, prerequisiteMode }) => {
+        if (subsectionIdx !== undefined) {
+          uiActionContextRef.current.handleStartSubsectionLesson(
+            subsectionIdx,
+            false,
+            section
+          );
+        } else {
+          uiActionContextRef.current.handleStreamLesson(
+            undefined,
+            prerequisiteMode || "auto",
+            section
+          );
+        }
+      },
+      interruptLesson: () => {
+        uiActionContextRef.current.handleInterruptLesson();
+      },
+      resumeLesson: (action, studentReply, boardAnswer) => {
+        uiActionContextRef.current.handleResumeLesson(
+          action,
+          studentReply,
+          boardAnswer
+        );
+      },
+      popStackFrame: () => {
+        uiActionContextRef.current.handlePopStackFrame();
+      },
+      generateQuiz: (section, isEpochCurrent) => {
+        setQuizSubMode("quiz");
+        uiActionContextRef.current.syncOmniTab("quiz");
+        return uiActionContextRef.current.handleGenerateQuiz(
+          section,
+          isEpochCurrent
+        );
+      },
+      focusQuizQuestion: (questionIdx, scroll = true) => {
+        setQuizSubMode("quiz");
+        uiActionContextRef.current.syncOmniTab("quiz");
+        setCurrentQuizQuestionIdx(questionIdx);
+        if (scroll) {
+          setQuizQuestionFocusSeq((n) => n + 1);
+        }
+      },
+      openFsrsReview: async (courseId) => {
+        if (courseId && courseId !== selectedCourseIdRef.current) {
+          await uiActionContextRef.current.handleSelectCourse(courseId);
+        }
+        setQuizSubMode("fsrs");
+        uiActionContextRef.current.syncOmniTab("quiz");
+        await uiActionContextRef.current.loadDueFsrs(
+          activeUserRef.current,
+          activeContextRef.current.file,
+          courseId ?? selectedCourseIdRef.current
+        );
+      },
+      revealFsrsCard: (conceptId, openTab = true) => {
+        if (openTab) {
+          setQuizSubMode("fsrs");
+          uiActionContextRef.current.syncOmniTab("quiz");
+        }
+        if (conceptId === "__first__") {
+          setRevealedFsrsConceptId(
+            uiActionContextRef.current.dueFsrsCards[0]?.concept_id ?? null
+          );
+        } else {
+          setRevealedFsrsConceptId(conceptId);
+        }
+      },
+      generateSimulation: (focus, isEpochCurrent) =>
+        uiActionContextRef.current.handleGenerateSimulation(
+          focus,
+          isEpochCurrent
+        ),
+      spawnBoardSimulation: (focus, insertAfterId, isEpochCurrent) =>
+        uiActionContextRef.current.handleSpawnBoardSimulation(
+          focus,
+          insertAfterId,
+          isEpochCurrent
+        ),
+      setSimulationParams: (values, simulationId, opts) => {
+        const targetSimId =
+          simulationId || simulationRef.current?.simulation_id || "";
+        if (targetSimId) {
+          const nextValues = opts?.replace
+            ? { ...values }
+            : {
+                ...(uiActionContextRef.current.latestWidgetState[targetSimId] ||
+                  {}),
+                ...values,
+              };
+          uiActionContextRef.current.handleSimulationChange(
+            targetSimId,
+            nextValues
+          );
+          simSyncSeqRef.current += 1;
+          setSimParamSyncRequest({
+            seq: simSyncSeqRef.current,
+            simulationId: targetSimId,
+            values: nextValues,
+          });
+        } else {
+          simSyncSeqRef.current += 1;
+          setSimParamSyncRequest({
+            seq: simSyncSeqRef.current,
+            values: { ...values },
+          });
+        }
+      },
+      generateBriefing: (isEpochCurrent) => {
+        setQuizSubMode("quiz");
+        uiActionContextRef.current.syncOmniTab("quiz");
+        return uiActionContextRef.current.handleGenerateBriefing(isEpochCurrent);
+      },
+      stepperControl: ({ command, speed, autoPlay }) => {
+        const st = stepperRef.current;
+        switch (command) {
+          case "play":
+            st.unfreeze("manual");
+            if (!st.stepperState.isPlaying) st.togglePlay();
+            break;
+          case "pause":
+            st.freeze("manual");
+            break;
+          case "toggle_play":
+            st.togglePlay();
+            break;
+          case "prev":
+            st.stepPrev();
+            break;
+          case "next":
+            st.stepNext();
+            break;
+          case "show_all":
+            st.showAllNow();
+            break;
+          case "advance_gate":
+            st.advanceGate();
+            break;
+          case "toggle_autoplay":
+            st.toggleAutoPlay();
+            break;
+          case "set_autoplay":
+            if (typeof autoPlay === "boolean") st.setAutoPlay(autoPlay);
+            break;
+          case "set_speed":
+            if (speed === 1 || speed === 1.5) st.setSpeed(speed);
+            break;
+          default:
+            break;
+        }
+      },
+      setLLMModalOpen: (open) => {
+        setIsLLMModalOpen(open);
+      },
+      openUploadModal: (mode, courseId) => {
+        uiActionContextRef.current.handleOpenUploadModal(mode, courseId);
+      },
+      closeUploadModal: () => {
+        setUploadModalState((prev) => ({ ...prev, isOpen: false }));
+      },
+      switchUserProfile: (userId) => {
+        uiActionContextRef.current.handleSelectUser(userId);
+      },
+      createUserProfile: (displayName, goal, isEpochCurrent) =>
+        uiActionContextRef.current.handleCreateUser(
+          displayName,
+          goal,
+          isEpochCurrent
+        ),
+      enterTimeTravel: (messageId, snapshot) => {
+        if (snapshot) {
+          setTimeTravelSnapshot(snapshot);
+          return;
+        }
+        const msgs = uiActionContextRef.current.messages;
+        const matched = messageId
+          ? msgs.find(
+              (m) => m.id === messageId && Boolean(m.metadata?.board_snapshot)
+            )
+          : [...msgs]
+              .reverse()
+              .find((m) => Boolean(m.metadata?.board_snapshot));
+        if (matched?.metadata?.board_snapshot) {
+          setTimeTravelSnapshot(matched.metadata.board_snapshot);
+        } else {
+          setTimeTravelSnapshot({
+            boardState: structuredClone(boardStateRef.current),
+            activeTab: activeOmniTabRef.current,
+            capturedAtLabel: new Date().toLocaleTimeString(),
+          });
+        }
+      },
+      exitTimeTravel: () => {
+        setTimeTravelSnapshot(null);
+      },
+      deleteCourse: async (courseId, { backendAlreadyExecuted }) => {
+        if (!backendAlreadyExecuted) {
+          await uiActionContextRef.current.handleDeleteCourse(courseId);
+          return;
+        }
+        const uid = activeUserRef.current;
+        if (selectedCourseIdRef.current === courseId) {
+          await uiActionContextRef.current.handleSelectCourse("");
+        } else {
+          await uiActionContextRef.current.loadDocuments();
+        }
+        void uiActionContextRef.current.loadDueFsrs(
+          uid,
+          activeContextRef.current.file,
+          selectedCourseIdRef.current
+        );
+      },
+      deleteDocument: async (fileName, { backendAlreadyExecuted }) => {
+        if (!backendAlreadyExecuted) {
+          await deleteDocument(fileName);
+        }
+        await uiActionContextRef.current.loadDocuments();
+        const cid = selectedCourseIdRef.current;
+        if (cid && activeContextRef.current.file === fileName) {
+          const updated = await fetchCourseDetails(
+            cid,
+            activeUserRef.current
+          ).catch(() => null);
+          if ((updated?.documents?.length || 0) > 0) {
+            uiActionContextRef.current.handleSelectUnifiedSyllabus();
+          } else {
+            uiActionContextRef.current.handleSelectDocument("");
+          }
+        } else if (activeContextRef.current.file === fileName) {
+          uiActionContextRef.current.handleSelectDocument("");
+        }
+      },
+      removeCourseDoc: async (docId, _courseId, { backendAlreadyExecuted }) => {
+        if (!backendAlreadyExecuted) {
+          await uiActionContextRef.current.handleRemoveCourseDoc(docId);
+          return;
+        }
+        const cid = selectedCourseIdRef.current;
+        const uid = activeUserRef.current;
+        await uiActionContextRef.current.loadDocuments();
+        if (cid) {
+          const updated = await fetchCourseDetails(cid, uid).catch(() => null);
+          const remainingCount = updated?.documents?.length || 0;
+          if (remainingCount === 0) {
+            setSelectedDocument("");
+            activeContextRef.current = { file: "", section: "" };
+            setDocumentDetails(null);
+            setSections([]);
+            setSelectedSection("");
+            setGraphData({ file_name: "", nodes: [], edges: [] });
+          } else if (activeContextRef.current.file === docId) {
+            const nextDocId = `course::${cid}`;
+            setSelectedDocument(nextDocId);
+            activeContextRef.current = { file: nextDocId, section: "" };
+            void uiActionContextRef.current.refreshDocumentWorkspace(
+              nextDocId,
+              uid
+            );
+          } else if (activeContextRef.current.file.startsWith("course::")) {
+            void uiActionContextRef.current.refreshDocumentWorkspace(
+              activeContextRef.current.file,
+              uid
+            );
+          }
+        }
+      },
+      clearChatHistory: async (opts, { backendAlreadyExecuted }) => {
+        const ctx = uiActionContextRef.current;
+        const uid = activeUserRef.current;
+        const isGlobalHubView =
+          !selectedCourseIdRef.current && !activeContextRef.current.file;
+        const resolvedFile =
+          opts.targetFile !== undefined
+            ? opts.targetFile
+            : isGlobalHubView
+              ? ""
+              : activeContextRef.current.file;
+        const resolvedSec =
+          opts.targetSection !== undefined
+            ? opts.targetSection
+            : isGlobalHubView || ctx.courseViewMode === "course"
+              ? ""
+              : activeContextRef.current.section;
+        const resolvedCourse =
+          opts.courseId !== undefined
+            ? opts.courseId
+            : isGlobalHubView
+              ? ""
+              : selectedCourseIdRef.current;
+
+        if (!backendAlreadyExecuted) {
+          await clearChatHistory({
+            userId: uid,
+            targetFile: resolvedFile,
+            targetSection: resolvedSec,
+            courseId: resolvedCourse,
+          });
+        }
+        loadedDocHistoryKeyRef.current = "";
+        await ctx.loadActiveSession(
+          resolvedFile,
+          resolvedSec,
+          uid,
+          resolvedCourse
+        );
+        if (opts.scope === "all" || (!resolvedSec && !resolvedFile && !resolvedCourse)) {
+          setMessages([]);
+        } else if (resolvedSec) {
+          setMessages((prev) =>
+            prev.filter(
+              (m) => (m.metadata?.section_scope || "") !== resolvedSec
+            )
+          );
+        }
+        setStreamStatusText("");
+      },
+      clearActiveSession: async (opts, { backendAlreadyExecuted }) => {
+        const fn = opts.fileName || activeContextRef.current.file;
+        const sec = opts.sectionName || activeContextRef.current.section;
+        if (!backendAlreadyExecuted && fn && sec) {
+          await clearActiveSession(fn, sec, activeUserRef.current);
+        }
+        setActiveSession(null);
+        setPrerequisiteCheck(null);
+        setSelectedSocraticBox(null);
+      },
+      deleteUserProfile: async (userId, { backendAlreadyExecuted }) => {
+        if (!backendAlreadyExecuted) {
+          await uiActionContextRef.current.handleDeleteUser(userId);
+          return;
+        }
+        await uiActionContextRef.current.loadUsers();
+        if (activeUserRef.current === userId) {
+          uiActionContextRef.current.handleSelectUser(DEFAULT_USER_ID);
+        }
+      },
+      resetUserProfile: async (userId, { backendAlreadyExecuted }) => {
+        const targetUid = userId || activeUserRef.current;
+        if (!backendAlreadyExecuted) {
+          await uiActionContextRef.current.handleResetUser(targetUid);
+          return;
+        }
+        setMessages([]);
+        setActiveSession(null);
+        setDueFsrsCards([]);
+        await uiActionContextRef.current.loadUsers();
+        if (activeContextRef.current.file) {
+          await uiActionContextRef.current.refreshDocumentWorkspace(
+            activeContextRef.current.file,
+            targetUid
+          );
+        }
+      },
+      deleteStudentSheet: (sheetId) => {
+        uiActionContextRef.current.handleDeleteStudentSheet(sheetId);
+      },
+      deleteStudentScratchItem: (itemId, sheetId) => {
+        let targetSheetId = sheetId || "";
+        if (!targetSheetId) {
+          const found = boardStateRef.current.sheets.find((sh) =>
+            sh.items.some((it) => it.id === itemId)
+          );
+          targetSheetId =
+            found?.sheet_id || boardStateRef.current.active_sheet_id;
+        }
+        if (targetSheetId) {
+          uiActionContextRef.current.handleDeleteStudentScratchItem(
+            targetSheetId,
+            itemId
+          );
+        }
+      },
+      clearBoardInk: (sheetId) => {
+        inkSeqRef.current += 1;
+        const seq = inkSeqRef.current;
+        const key = sheetId || "*";
+        inkClearedBySheetRef.current = {
+          ...inkClearedBySheetRef.current,
+          [key]: seq,
+        };
+        setInkCommand({
+          seq,
+          op: "clear",
+          sheetId: sheetId || undefined,
+          clearedBySheet: inkClearedBySheetRef.current,
+        });
+      },
+      overwriteBoardItem: ({ itemId, sheetId, patch }) => {
+        const cur = structuredClone(boardStateRef.current);
+        const sheets = cur.sheets || [];
+        let updated = false;
+        for (const sh of sheets) {
+          if (sheetId && sh.sheet_id !== sheetId) continue;
+          const existing = sh.items.find((it) => it.id === itemId);
+          if (existing) {
+            const nextAct: BoardActionItem = {
+              ...existing,
+              ...patch,
+              id: itemId,
+            } as BoardActionItem;
+            const nextBoard = applyBoardActionsClient(
+              cur,
+              [nextAct],
+              activeContextRef.current.section || "Sheet 1"
+            );
+            uiActionContextRef.current.syncBoardState(nextBoard);
+            setActiveBoardItemId(itemId);
+            uiActionContextRef.current.syncOmniTab("scratchpad");
+            updated = true;
+            break;
+          }
+        }
+        if (!updated && itemId) {
+          const fallbackAct: BoardActionItem = {
+            op: "note",
+            id: itemId,
+            ...patch,
+          } as BoardActionItem;
+          const nextBoard = applyBoardActionsClient(
+            cur,
+            [fallbackAct],
+            activeContextRef.current.section || "Sheet 1"
+          );
+          uiActionContextRef.current.syncBoardState(nextBoard);
+          setActiveBoardItemId(itemId);
+          uiActionContextRef.current.syncOmniTab("scratchpad");
+        }
+      },
+      restartLesson: async ({ backendAlreadyExecuted }) => {
+        if (!backendAlreadyExecuted) {
+          await uiActionContextRef.current.handleRestartLesson();
+          return;
+        }
+        setActiveSession(null);
+        uiActionContextRef.current.handleStreamLesson(
+          pendingStepRef.current,
+          "auto"
+        );
+      },
+      deleteLLMKey: async (provider, keyId, { backendAlreadyExecuted }) => {
+        if (!backendAlreadyExecuted) {
+          await deleteProviderKey(provider, keyId);
+        }
+        setLlmRefreshSeq((n) => n + 1);
+      },
+      restoreBoardState: (board, activeItemId) => {
+        uiActionContextRef.current.syncBoardState(structuredClone(board));
+        setBoardSyncSeq((n) => n + 1);
+        if (activeItemId !== undefined) {
+          setActiveBoardItemId(activeItemId);
+        }
+      },
+      restoreQuizState: ({ questions, answers, gradingResult: gr, currentIdx }) => {
+        setQuizQuestions(questions);
+        setQuizAnswers(answers);
+        setGradingResult(gr);
+        setCurrentQuizQuestionIdx(currentIdx);
+      },
+      restoreSimulationState: ({
+        simulation: sim,
+        widgetState,
+        simulationParams,
+      }) => {
+        setSimulation(sim);
+        setLatestWidgetState(widgetState);
+        if (sim?.simulation_id) {
+          simSyncSeqRef.current += 1;
+          setSimParamSyncRequest({
+            seq: simSyncSeqRef.current,
+            simulationId: sim.simulation_id,
+            values: simulationParams,
+          });
+        }
+      },
+      restoreBriefingState: (b) => {
+        setBriefing(b);
+      },
+      restoreActiveSession: (sess) => {
+        setActiveSession(sess);
+      },
+      restoreGraphAndSections: ({ graphData: gd, sections: secs }) => {
+        setGraphData(gd);
+        setSections(secs);
+      },
+      restoreCourseSearchQuery: (query) => {
+        setCourseSearchQuery(query);
+      },
+    }),
+    []
+  );
+
+  const uiActionBus = useUIActionBus({
+    userId: activeUserId,
+    language: lang,
+    liveState: uiActionLiveState,
+    resolveLiveState: resolveUIActionLiveState,
+    handlers: uiActionHandlers,
+    subscribeUIActionEvent,
+    sendUIActionConfirm: (payload) => {
+      wsClientRef.current?.sendUIActionConfirm(payload);
+    },
+    sendUIActionResult: (payload) => {
+      wsClientRef.current?.sendUIActionResult(payload);
+    },
+  });
+  useEffect(() => {
+    uiActionBusRef.current = uiActionBus;
+  });
 
   const isCollapsedCheckpointMode = Boolean(
     isTutorCollapsed &&
@@ -3897,7 +5949,19 @@ export const App: React.FC = () => {
         isReaderOpen={isReaderOpen}
         onToggleReader={handleToggleReader}
         depthMode={depthMode}
-        onDepthModeChange={setDepthMode}
+        onDepthModeChange={(mode) => {
+          void handleChangeDepthMode(mode).catch(() => {});
+        }}
+        courseModeState={activeCourse?.mode_state ?? null}
+        courseProjectState={activeCourse?.project_state ?? null}
+        onDisciplineChange={(category) => {
+          void handleChangeCourseDiscipline(category).catch(() => {});
+        }}
+        onToggleCourseProject={(enabled) => {
+          void handleToggleCourseProject(enabled).catch(() => {});
+        }}
+        isProjectPanelOpen={isProjectPanelOpen}
+        onToggleProjectPanel={() => setIsProjectPanelOpen((v) => !v)}
         onStartLesson={() => handleStreamLesson(undefined, "auto")}
         teachLabel={teachLabel}
         onSpawnSimulation={() => {
@@ -3905,6 +5969,9 @@ export const App: React.FC = () => {
         }}
         isLoadingSimulation={isLoadingSimulation}
         sectionAgenda={activeSession?.section_agenda || []}
+        isLLMModalOpen={isLLMModalOpen}
+        onLLMModalOpenChange={setIsLLMModalOpen}
+        llmRefreshSeq={llmRefreshSeq}
       />
 
       <main className="relative flex-1 min-h-0 w-full flex flex-col lg:flex-row bg-[var(--surface-primary)] lg:h-[calc(100dvh-48px)]">
@@ -3984,7 +6051,10 @@ export const App: React.FC = () => {
               }
             }}
             dueFsrsCount={dueFsrsCards.length}
-            currentSectionDetail={sections.find((s) => s.section === selectedSection) || null}
+            sections={sections}
+            currentSectionDetail={
+              sections.find((s) => s.section.trim() === selectedSection.trim()) || null
+            }
             currentBoardState={boardState}
             graphData={graphData}
             gradingResult={gradingResult}
@@ -4001,6 +6071,10 @@ export const App: React.FC = () => {
             }}
             onClearSectionChat={handleClearSectionChat}
             onInputFocusChange={handleInputFocusChange}
+            implicitObservation={isTutorCollapsed ? null : implicitObserver.activeObservation}
+            onAcceptImplicitHint={implicitObserver.acceptObservation}
+            onDismissImplicitHint={implicitObserver.dismissObservation}
+            suppressTestIds={isTutorCollapsed}
           />
         </div>
 
@@ -4118,7 +6192,24 @@ export const App: React.FC = () => {
               onCheckpointStruggle={handleCheckpointStruggle}
               ingestionStatus={ingestionStatus}
               depthMode={depthMode}
-              onDepthModeChange={setDepthMode}
+              onDepthModeChange={(mode) => {
+                void handleChangeDepthMode(mode).catch(() => {});
+              }}
+              courseModeState={activeCourse?.mode_state ?? null}
+              courseProjectState={activeCourse?.project_state ?? null}
+              disciplineCategory={effectiveTelemetryDiscipline}
+              isProjectPanelOpen={isProjectPanelOpen}
+              onCloseProjectPanel={() => setIsProjectPanelOpen(false)}
+              onRefreshProjectSuggestions={(refresh) =>
+                handleRefreshProjectSuggestions(undefined, refresh)
+              }
+              onSelectCourseProject={(payload) =>
+                handleSelectCourseProject(payload)
+              }
+              onToggleCourseProject={(enabled) =>
+                handleToggleCourseProject(enabled)
+              }
+              isUpdatingProject={isUpdatingProject}
               activeSession={activeSession}
               activeSubsectionIdx={activeSubsectionIdx}
               completedSubKeys={completedSubKeys}
@@ -4182,6 +6273,46 @@ export const App: React.FC = () => {
                 );
               }}
               onQuickInputFocusChange={handleInputFocusChange}
+              onBoardTelemetryChange={workspaceTelemetry.reportBoardTelemetry}
+              onGraphTelemetryChange={workspaceTelemetry.reportGraphTelemetry}
+              onQuizTelemetryChange={workspaceTelemetry.reportQuizTelemetry}
+              onMisconceptionNodeClick={(payload) => {
+                implicitObserver.reportMisconceptionNodeClick({
+                  nodeId: payload.nodeId,
+                  nodeLabel: payload.nodeLabel,
+                  hasMisconception: payload.hasMisconception,
+                  misconceptionDetail: payload.misconceptionDetail,
+                });
+              }}
+              onQuizHesitation={(payload) => {
+                implicitObserver.reportQuizHesitation({
+                  documentName: selectedDocument,
+                  sectionName: selectedSection,
+                  questionIdx: payload.questionIdx,
+                  questionText: payload.questionText,
+                  conceptId: payload.conceptId,
+                  questionFlips: payload.questionFlips,
+                  totalChanges: payload.totalChanges,
+                });
+              }}
+              selectedGraphNodeId={selectedGraphNodeId}
+              onSelectedGraphNodeChange={setSelectedGraphNodeId}
+              graphScope={graphScope}
+              onGraphScopeChange={setGraphScope}
+              quizAnswers={quizAnswers}
+              onQuizAnswersChange={setQuizAnswers}
+              currentQuestionIdx={currentQuizQuestionIdx}
+              onCurrentQuestionIdxChange={setCurrentQuizQuestionIdx}
+              quizQuestionFocusSeq={quizQuestionFocusSeq}
+              revealedFsrsConceptId={revealedFsrsConceptId}
+              onRevealedFsrsConceptChange={setRevealedFsrsConceptId}
+              courseSearchQuery={courseSearchQuery}
+              onCourseSearchQueryChange={setCourseSearchQuery}
+              boardDrawingMode={boardDrawingMode}
+              onBoardDrawingModeChange={setBoardDrawingMode}
+              boardSyncSeq={boardSyncSeq}
+              inkCommand={inkCommand}
+              simParamSyncRequest={simParamSyncRequest}
             />
           </div>
 
@@ -4220,6 +6351,31 @@ export const App: React.FC = () => {
                     onPinFigureToBoard={handlePinFigureFromReader}
                     onMarkConceptsLearned={handleMarkConceptsLearned}
                     onMagicAction={handleReaderMagicAction}
+                    onReaderTelemetryChange={workspaceTelemetry.reportReaderTelemetry}
+                    onReaderDwellUpdate={(payload) => {
+                      const entities = new Set(
+                        [...payload.mainEntities, ...payload.anchorNodes]
+                          .map((item) => item.trim().toLowerCase())
+                          .filter(Boolean)
+                      );
+                      const hasGraphNeed = (graphData?.nodes || []).some((node) => {
+                        const match =
+                          entities.has(node.id.toLowerCase()) ||
+                          entities.has((node.canonical_name || "").toLowerCase()) ||
+                          entities.has((node.label || "").toLowerCase());
+                        return match && (Boolean(node.has_misconception) || !node.learned);
+                      });
+                      implicitObserver.reportPageDwell({
+                        documentName: payload.documentName,
+                        mode: payload.mode,
+                        pageNumber: payload.pageNumber,
+                        sectionName: payload.sectionName,
+                        dwellSeconds: payload.dwellSeconds,
+                        isOpen: true,
+                        isVisible: payload.isVisible,
+                        isEligible: payload.isEligible || hasGraphNeed,
+                      });
+                    }}
                   />
                 </React.Suspense>
               </div>
@@ -4230,25 +6386,33 @@ export const App: React.FC = () => {
 
       {/* Centered Floating Omni-Composer & Expand Pill when Tutor column is collapsed */}
       {isTutorCollapsed && (
-        <form
-          onSubmit={(e) => {
-            e.preventDefault();
-            if (!canSubmitCollapsedComposer) return;
-            if (isCollapsedCheckpointMode) {
-              handleResumeLesson("answer", collapsedDraft.trim());
-            } else if (anchoredBoardItem) {
-              void handleSendMessage(collapsedDraft.trim(), "LOCAL_QA", {
-                focusedElementId: anchoredBoardItem.id,
-              });
-              setComposerAnchoredItemId("");
-            } else {
-              void handleSendMessage(collapsedDraft.trim(), "AUTO_QA");
-            }
-            setCollapsedDraft("");
-            handleInputFocusChange(false, false);
-          }}
-          className="fixed bottom-4 left-1/2 -translate-x-1/2 z-40 w-[min(640px,calc(100vw-2rem))] rounded-2xl backdrop-blur-md bg-[var(--surface-elevated)]/95 border border-[var(--border-strong)] shadow-popover px-2.5 py-2 flex items-center gap-2"
-        >
+        <div className="fixed bottom-4 left-1/2 -translate-x-1/2 z-40 w-[min(640px,calc(100vw-2rem))] space-y-2">
+          <ImplicitHintBanner
+            compact
+            observation={implicitObserver.activeObservation}
+            language={lang}
+            onAskLemma={implicitObserver.acceptObservation}
+            onDismiss={implicitObserver.dismissObservation}
+          />
+          <form
+            onSubmit={(e) => {
+              e.preventDefault();
+              if (!canSubmitCollapsedComposer) return;
+              if (isCollapsedCheckpointMode) {
+                handleResumeLesson("answer", collapsedDraft.trim());
+              } else if (anchoredBoardItem) {
+                void handleSendMessage(collapsedDraft.trim(), "LOCAL_QA", {
+                  focusedElementId: anchoredBoardItem.id,
+                });
+                setComposerAnchoredItemId("");
+              } else {
+                void handleSendMessage(collapsedDraft.trim(), "AUTO_QA");
+              }
+              setCollapsedDraft("");
+              handleInputFocusChange(false, false);
+            }}
+            className="w-full rounded-2xl backdrop-blur-md bg-[var(--surface-elevated)]/95 border border-[var(--border-strong)] shadow-popover px-2.5 py-2 flex items-center gap-2"
+          >
           <button
             type="button"
             onClick={() => setIsTutorCollapsed(false)}
@@ -4286,6 +6450,7 @@ export const App: React.FC = () => {
 
           <input
             id="tutor-chat-input"
+            data-testid="tutor-chat-input"
             name="tutor_query"
             aria-label={tx("Nhập câu hỏi cho Gia sư", "Ask the Tutor")}
             type="text"
@@ -4306,6 +6471,7 @@ export const App: React.FC = () => {
 
           <button
             type="submit"
+            data-testid="tutor-send-btn"
             disabled={!canSubmitCollapsedComposer}
             aria-label={tx("Gửi tin nhắn", "Send message")}
             className="p-2 rounded-xl bg-[var(--accent-ink)] text-white disabled:opacity-30 disabled:cursor-not-allowed shrink-0 transition-opacity hover:opacity-90"
@@ -4313,6 +6479,7 @@ export const App: React.FC = () => {
             <Send className="w-3.5 h-3.5" strokeWidth={1.75} />
           </button>
         </form>
+        </div>
       )}
 
       {uploadModalState.isOpen && (
@@ -4323,10 +6490,22 @@ export const App: React.FC = () => {
           activeUserId={activeUserId}
           initialMode={uploadModalState.mode}
           initialCourseId={uploadModalState.courseId}
+          onModeOrProjectUpdated={handleMergeCourseStage2State}
           onCompleted={async (result) => {
             await loadDocuments();
             if (result.courseId) {
-              await handleSelectCourse(result.courseId);
+              await loadCourses(activeUserId);
+              handleMergeCourseStage2State(
+                result.courseId,
+                result.courseMode,
+                result.projectState
+              );
+              if (selectedCourseIdRef.current) {
+                await handleSelectCourse(
+                  result.courseId,
+                  result.firstDocId ? `course::${result.courseId}` : undefined
+                );
+              }
             }
             setActiveFeedback(
               result.uploadedCount === 0
@@ -4341,6 +6520,22 @@ export const App: React.FC = () => {
           }}
         />
       )}
+
+      <UIActionUndoBar
+        entry={uiActionBus.latestUndoEntry}
+        undoCount={uiActionBus.undoCount}
+        language={lang}
+        onUndo={uiActionBus.undoLatest}
+        onDismiss={uiActionBus.dismissUndo}
+      />
+
+      <UIActionConfirmModal
+        pending={uiActionBus.activePendingConfirmation}
+        pendingCount={uiActionBus.pendingCount}
+        language={lang}
+        onApprove={uiActionBus.approvePendingConfirmation}
+        onCancel={uiActionBus.cancelPendingConfirmation}
+      />
     </div>
   );
 };

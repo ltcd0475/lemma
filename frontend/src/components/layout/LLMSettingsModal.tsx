@@ -28,6 +28,7 @@ import { useI18n } from "../../i18n";
 
 interface LLMSettingsModalProps {
   isOpen: boolean;
+  refreshSeq?: number;
   onClose: () => void;
   onConfigChanged?: (state: LLMSettingsState) => void;
 }
@@ -36,6 +37,7 @@ const PRIMARY_PROVIDERS = ["gemini", "openai", "claude", "deepseek"];
 
 export const LLMSettingsModal: React.FC<LLMSettingsModalProps> = ({
   isOpen,
+  refreshSeq = 0,
   onClose,
   onConfigChanged,
 }) => {
@@ -110,7 +112,7 @@ export const LLMSettingsModal: React.FC<LLMSettingsModalProps> = ({
     return () => {
       cancelled = true;
     };
-  }, [isOpen, applyServerState]);
+  }, [isOpen, refreshSeq, applyServerState]);
 
   const visibleProviders = useMemo<LLMProviderMeta[]>(() => {
     if (!state) return [];

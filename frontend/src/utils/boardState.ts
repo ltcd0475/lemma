@@ -4,10 +4,17 @@ import type {
   BoardStateData,
   VisualActionPayload,
   VisualFigure,
-} from "../types";
-import { getStoredAppLanguage, type AppLanguage } from "../i18n";
+} from "../types/index.ts";
+import type { AppLanguage } from "../i18n/core.ts";
 
-const isEnLang = () => getStoredAppLanguage() === "en";
+const isEnLang = (): boolean => {
+  if (typeof window === "undefined") return false;
+  try {
+    return (window.localStorage.getItem("omni_tutor_lang_v1") || "").trim().toLowerCase().startsWith("en");
+  } catch {
+    return false;
+  }
+};
 
 export function visualActionToBoardActionClient(
   vis: VisualActionPayload | null | undefined,
@@ -384,6 +391,25 @@ export function buildStudySheetMarkdown(params: {
         lines.push(`- **[${tx("Khối sơ đồ", "Node")} \`${item.id}\`]**: ${item.label || item.concept_id || ""}`);
       } else if (item.op === "connect") {
         lines.push(`  - \`${item.from_id}\` → \`${item.to_id}\` ${item.label ? `(*${item.label}*)` : ""}`);
+      } else if (item.op === "diagram_flow") {
+        const isArg =
+          item.style === "argument" ||
+          item.style === "case_comparison" ||
+          item.style === "dialectic";
+        const defaultFlowTitle = isArg
+          ? tx("Sơ đồ lập luận & phản biện", "Argument & Counter-Argument Flow")
+          : tx("Sơ đồ luồng biến đổi", "Concept Flow Diagram");
+        lines.push(`\n${stepPrefix}**${item.title || defaultFlowTitle}**`);
+        for (const n of item.nodes || []) {
+          lines.push(`- \`${n.id}\`: **${n.label}**${n.sublabel ? ` — ${n.sublabel}` : ""}`);
+        }
+        for (const ed of item.edges || []) {
+          lines.push(`  - \`${ed.from}\` → \`${ed.to}\`${ed.label ? ` (*${ed.label}*)` : ""}`);
+        }
+        if (item.narration) {
+          lines.push(`- *${tx("Lời giảng", "Explanation")}:* ${item.narration}`);
+        }
+        lines.push("");
       } else if (item.op === "trace_table") {
         const headers = item.headers || [];
         if (headers.length > 0) {
@@ -397,7 +423,15 @@ export function buildStudySheetMarkdown(params: {
           lines.push("");
         }
       } else if (item.op === "note") {
-        lines.push(`> ${stepPrefix}**${item.title || tx("Ghi chú", "Note")}:** ${item.text || ""}`);
+        const tonePrefix =
+          item.tone === "counterargument" || item.tone === "rebuttal"
+            ? `[${tx("Tình huống phản biện", "Counter-Argument Case")}] `
+            : item.tone === "case_study"
+              ? `[${tx("Tình huống thực tiễn", "Case Study")}] `
+              : item.tone === "citation"
+                ? `[${tx("Dẫn chứng học thuật", "Citation Evidence")}] `
+                : "";
+        lines.push(`> ${stepPrefix}${tonePrefix}**${item.title || tx("Ghi chú", "Note")}:** ${item.text || item.narration || ""}`);
       } else if (item.op === "fill_blank") {
         const val = item.filled_value || item.expected || "[?]";
         lines.push(`- ${stepPrefix}**${item.title || tx("Bài tập trên bảng", "Board Exercise")}:** ${item.markdown || item.text || ""}`);
@@ -405,11 +439,17 @@ export function buildStudySheetMarkdown(params: {
         lines.push(`  - ${tx("Đáp án / bài làm", "Answer / Work")}: ${val}`);
       } else if (item.op === "pin_excerpt") {
         const locParts = [
+          item.source_label || "",
           item.page_number ? `${tx("Trang", "Page")} ${item.page_number}` : "",
           item.section_ref || "",
         ].filter(Boolean);
         const locLabel = locParts.length > 0 ? ` (${locParts.join(" · ")})` : "";
-        const prefix = item.source_kind === "student" ? tx("Trích đoạn em hỏi", "Student Excerpt") : tx("Trích giáo trình", "Textbook Excerpt");
+        const prefix =
+          item.source_kind === "student"
+            ? tx("Trích đoạn em hỏi", "Student Excerpt")
+            : item.style === "citation_compare"
+              ? tx("Trích dẫn đối chiếu", "Comparative Citation")
+              : tx("Trích giáo trình", "Textbook Excerpt");
         lines.push(`\n> **📌 ${prefix}${item.title ? `: ${item.title}` : ""}${locLabel}**`);
         const body = (item.markdown || item.text || "").trim();
         for (const bl of body.split("\n")) {

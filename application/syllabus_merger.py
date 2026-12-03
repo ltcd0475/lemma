@@ -623,16 +623,22 @@ class CourseSyllabusBuilder:
                         adj[i].add(j)
                         indeg[j] += 1
 
-        # Tie-breaker priority: minimum relative position inside files, preferring deep_theory anchor doc
-        def _priority_key(idx: int) -> Tuple[float, int, str]:
+        # Tie-breaker priority: attachment doc_order, earliest-doc rel_pos & seq_id, then cluster idx & unit_id
+        def _priority_key(idx: int) -> Tuple[int, float, int, int, str]:
             slices = units[idx].get("_raw_slices") or units[idx].get("source_slices") or []
             if not slices:
-                return (0.0, idx, units[idx].get("unit_id", ""))
-            min_rel = min(float(s.get("rel_pos", 0.0) or 0.0) for s in slices)
-            min_seq = min(int(s.get("seq_id", 0) or 0) for s in slices)
-            return (min_rel, min_seq, str(units[idx].get("unit_id") or ""))
+                return (idx, 0.0, idx, idx, str(units[idx].get("unit_id") or ""))
+            doc_orders = [
+                (int(s["doc_order"]) if s.get("doc_order") is not None else idx, s)
+                for s in slices
+            ]
+            min_doc_order = min(do for do, _ in doc_orders)
+            earliest_slices = [s for do, s in doc_orders if do == min_doc_order]
+            min_rel = min(float(s.get("rel_pos", 0.0) or 0.0) for s in earliest_slices)
+            min_seq = min(int(s.get("seq_id", 0) or 0) for s in earliest_slices)
+            return (min_doc_order, min_rel, min_seq, idx, str(units[idx].get("unit_id") or ""))
 
-        heap: List[Tuple[Tuple[float, int, str], int]] = []
+        heap: List[Tuple[Tuple[int, float, int, int, str], int]] = []
         for i in range(n):
             if indeg[i] == 0:
                 heapq.heappush(heap, (_priority_key(i), i))
@@ -835,10 +841,13 @@ class CourseSyllabusBuilder:
                     "display_name": s["display_name"],
                     "section": s["section"],
                     "role": s["role"],
+                    "doc_order": s["doc_order"],
                     "seq_id": s["seq_id"],
+                    "rel_pos": s["rel_pos"],
                     "start_page": s.get("start_page"),
                     "end_page": s.get("end_page"),
                     "main_entities": s.get("main_entities") or [],
+                    "ingestion_status": str(s.get("ingestion_status") or "ready"),
                     "is_supplementary_new": sup_flag,
                 })
 
@@ -896,6 +905,83 @@ class CourseSyllabusBuilder:
             except Exception:
                 pass
         return syllabus_obj
+
+    @staticmethod
+    def extract_ordered_chapters(syllabus: Optional[Dict[str, Any]]) -> List[Dict[str, Any]]:
+        """Extract ordered chapter descriptors from a Unified Syllabus for Milestone alignment."""
+        if not isinstance(syllabus, dict):
+            return []
+        toc = syllabus.get("table_of_contents")
+        units = [u for u in (syllabus.get("units") or []) if isinstance(u, dict)]
+        units_by_title: Dict[str, Dict[str, Any]] = {
+            str(u.get("title") or "").strip(): u
+            for u in units
+            if str(u.get("title") or "").strip()
+        }
+
+        ordered_chapters: List[Dict[str, Any]] = []
+        seen_chapters: Dict[str, Dict[str, Any]] = {}
+
+        if isinstance(toc, dict) and toc:
+            for raw_chap, raw_secs in toc.items():
+                chap_name = str(raw_chap or "").strip() or "Chương tổng quan"
+                sec_list = [str(s).strip() for s in (raw_secs or []) if str(s).strip()] if isinstance(raw_secs, list) else []
+                entry = seen_chapters.get(chap_name)
+                if entry is None:
+                    entry = {
+                        "chapter": chap_name,
+                        "sections": [],
+                        "unit_ids": [],
+                        "doc_ids": [],
+                        "units": [],
+                    }
+                    seen_chapters[chap_name] = entry
+                    ordered_chapters.append(entry)
+                for sec in sec_list:
+                    if sec not in entry["sections"]:
+                        entry["sections"].append(sec)
+                    u = units_by_title.get(sec)
+                    if u is not None:
+                        uid = str(u.get("unit_id") or "").strip()
+                        if uid and uid not in entry["unit_ids"]:
+                            entry["unit_ids"].append(uid)
+                        if u not in entry["units"]:
+                            entry["units"].append(u)
+                        for sl in (u.get("source_slices") or []):
+                            if isinstance(sl, dict):
+                                did = str(sl.get("doc_id") or "").strip()
+                                if did and did not in entry["doc_ids"]:
+                                    entry["doc_ids"].append(did)
+
+        # Include any units whose chapter wasn't listed in TOC
+        for u in units:
+            chap_name = str(u.get("chapter") or "").strip() or "Chương tổng quan"
+            sec_title = str(u.get("title") or "").strip()
+            entry = seen_chapters.get(chap_name)
+            if entry is None:
+                entry = {
+                    "chapter": chap_name,
+                    "sections": [],
+                    "unit_ids": [],
+                    "doc_ids": [],
+                    "units": [],
+                }
+                seen_chapters[chap_name] = entry
+                ordered_chapters.append(entry)
+            if sec_title and sec_title not in entry["sections"]:
+                entry["sections"].append(sec_title)
+            uid = str(u.get("unit_id") or "").strip()
+            if uid and uid not in entry["unit_ids"]:
+                entry["unit_ids"].append(uid)
+            if u not in entry["units"]:
+                entry["units"].append(u)
+            for sl in (u.get("source_slices") or []):
+                if isinstance(sl, dict):
+                    did = str(sl.get("doc_id") or "").strip()
+                    if did and did not in entry["doc_ids"]:
+                        entry["doc_ids"].append(did)
+
+        return ordered_chapters
 
     @staticmethod
     def _dedupe_slice_paragraphs(slice_items: List[Dict[str, Any]]) -> Tuple[str, float]:
@@ -1072,7 +1158,14 @@ class CourseSyllabusBuilder:
         """Compose deduplicated, role-synthesized teaching material for one Unified Section."""
         slices = list(unit.get("source_slices") or [])
         role_rank = {"skeleton": 0, "deep_theory": 1, "practice": 2}
-        sorted_slices = sorted(slices, key=lambda s: (role_rank.get(s.get("role", "deep_theory"), 1), s.get("seq_id", 0)))
+        sorted_slices = sorted(
+            slices,
+            key=lambda s: (
+                role_rank.get(s.get("role", "deep_theory"), 1),
+                int(s["doc_order"]) if s.get("doc_order") is not None else 0,
+                int(s["seq_id"]) if s.get("seq_id") is not None else 0,
+            ),
+        )
 
         loaded: List[Dict[str, Any]] = []
         merged_entities: List[str] = []

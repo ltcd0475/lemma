@@ -1,7 +1,8 @@
 """Document library and ingestion routes."""
 
 import asyncio
-from typing import Any, Dict, List, Optional
+import json
+from typing import Any, Dict, List, Optional, get_args
 from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel, Field
 
@@ -14,6 +15,8 @@ from application.contracts import (
 )
 from application.exceptions import OperationFailedError, ResourceNotFoundError, ValidationError
 from application.facade import LearningApplication
+from core.extension_contracts import DisciplineCategory, ProjectSelectionMode
+from core.schemas import DepthMode
 
 router = APIRouter(prefix="/api", tags=["documents"])
 
@@ -59,6 +62,36 @@ class CourseCreatePayload(BaseModel):
 class CourseUpdatePayload(BaseModel):
     title: Optional[str] = Field(default=None, description="Updated course title")
     description: Optional[str] = Field(default=None, description="Updated description")
+
+
+class CourseModeSwitchPayload(BaseModel):
+    user_id: str = Field(default="guest_01")
+    to_mode: DepthMode
+    document_name: str = Field(default="")
+    section_name: str = Field(default="")
+
+
+class CourseDisciplinePayload(BaseModel):
+    user_id: str = Field(default="guest_01")
+    category: Optional[DisciplineCategory]
+
+
+class ProjectSuggestionsPayload(BaseModel):
+    user_id: str = Field(default="guest_01")
+    refresh: bool = Field(default=False)
+
+
+class ProjectSelectPayload(BaseModel):
+    user_id: str = Field(default="guest_01")
+    selection_mode: ProjectSelectionMode
+    suggestion_id: Optional[str] = Field(default=None)
+    custom_title: Optional[str] = Field(default=None)
+    custom_summary: Optional[str] = Field(default=None)
+
+
+class ProjectTogglePayload(BaseModel):
+    user_id: str = Field(default="guest_01")
+    enabled: bool
 
 
 @router.get("/courses")
@@ -198,6 +231,158 @@ def get_course_syllabus(
         raise HTTPException(status_code=500, detail=f"Failed to build unified course syllabus: {str(exc)}")
 
 
+@router.get("/courses/{course_id}/mode")
+def get_course_mode(
+    course_id: str,
+    user_id: str = "guest_01",
+    facade: LearningApplication = Depends(get_learning_app),
+) -> Dict[str, Any]:
+    """Return course-level depth mode, discipline profile, background extraction state, and project state."""
+    try:
+        clean_uid = user_id.strip() or "guest_01"
+        mode_state = facade.get_course_mode_state(course_id=course_id, user_id=clean_uid)
+        project_state = facade.get_course_project_state(course_id=course_id, user_id=clean_uid)
+        return {"mode_state": mode_state, "project_state": project_state}
+    except ResourceNotFoundError as not_found:
+        raise HTTPException(status_code=404, detail=str(not_found))
+    except (ValueError, ValidationError) as val_err:
+        raise HTTPException(status_code=400, detail=str(val_err))
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"Failed to load course mode: {str(exc)}")
+
+
+@router.post("/courses/{course_id}/mode/switch")
+def switch_course_mode(
+    course_id: str,
+    payload: CourseModeSwitchPayload,
+    facade: LearningApplication = Depends(get_learning_app),
+) -> Dict[str, Any]:
+    """Switch a course between Express and Deep in 0s without losing progress, board sheets, or FSRS."""
+    try:
+        return facade.switch_course_depth_mode(
+            course_id=course_id,
+            user_id=payload.user_id.strip() or "guest_01",
+            to_mode=payload.to_mode,
+            document_name=payload.document_name,
+            section_name=payload.section_name,
+        )
+    except ResourceNotFoundError as not_found:
+        raise HTTPException(status_code=404, detail=str(not_found))
+    except (ValueError, ValidationError) as val_err:
+        raise HTTPException(status_code=400, detail=str(val_err))
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"Failed to switch course mode: {str(exc)}")
+
+
+@router.patch("/courses/{course_id}/discipline")
+def update_course_discipline(
+    course_id: str,
+    payload: CourseDisciplinePayload,
+    facade: LearningApplication = Depends(get_learning_app),
+) -> Dict[str, Any]:
+    """Apply or clear 1-tap manual discipline override at the course level."""
+    try:
+        return facade.set_course_discipline(
+            course_id=course_id,
+            category=payload.category,
+            user_id=payload.user_id.strip() or "guest_01",
+        )
+    except ResourceNotFoundError as not_found:
+        raise HTTPException(status_code=404, detail=str(not_found))
+    except (ValueError, ValidationError) as val_err:
+        raise HTTPException(status_code=400, detail=str(val_err))
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"Failed to update course discipline: {str(exc)}")
+
+
+@router.get("/courses/{course_id}/project")
+def get_course_project(
+    course_id: str,
+    user_id: str = "guest_01",
+    facade: LearningApplication = Depends(get_learning_app),
+) -> Dict[str, Any]:
+    """Return course-level Project suggestions, chapter-aligned Milestones, and freeze state."""
+    try:
+        return facade.get_course_project_state(
+            course_id=course_id,
+            user_id=user_id.strip() or "guest_01",
+        )
+    except ResourceNotFoundError as not_found:
+        raise HTTPException(status_code=404, detail=str(not_found))
+    except (ValueError, ValidationError) as val_err:
+        raise HTTPException(status_code=400, detail=str(val_err))
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"Failed to load course project state: {str(exc)}")
+
+
+@router.post("/courses/{course_id}/project/suggestions")
+def generate_course_project_suggestions(
+    course_id: str,
+    payload: Optional[ProjectSuggestionsPayload] = None,
+    facade: LearningApplication = Depends(get_learning_app),
+) -> Dict[str, Any]:
+    """Generate 3 discipline-tailored Project suggestions for a course."""
+    try:
+        uid = (payload.user_id if payload else "guest_01").strip() or "guest_01"
+        refresh = bool(payload.refresh) if payload else False
+        return facade.generate_project_suggestions(
+            course_id=course_id,
+            user_id=uid,
+            refresh=refresh,
+        )
+    except ResourceNotFoundError as not_found:
+        raise HTTPException(status_code=404, detail=str(not_found))
+    except (ValueError, ValidationError) as val_err:
+        raise HTTPException(status_code=400, detail=str(val_err))
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"Failed to generate project suggestions: {str(exc)}")
+
+
+@router.post("/courses/{course_id}/project/select")
+def select_course_project(
+    course_id: str,
+    payload: ProjectSelectPayload,
+    facade: LearningApplication = Depends(get_learning_app),
+) -> Dict[str, Any]:
+    """Select a suggested project, custom topic, or No Project, and auto-tick completed chapters."""
+    try:
+        return facade.select_course_project(
+            course_id=course_id,
+            user_id=payload.user_id.strip() or "guest_01",
+            selection_mode=payload.selection_mode,
+            suggestion_id=payload.suggestion_id or "",
+            custom_title=payload.custom_title or "",
+            custom_summary=payload.custom_summary or "",
+        )
+    except ResourceNotFoundError as not_found:
+        raise HTTPException(status_code=404, detail=str(not_found))
+    except (ValueError, ValidationError) as val_err:
+        raise HTTPException(status_code=400, detail=str(val_err))
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"Failed to select course project: {str(exc)}")
+
+
+@router.post("/courses/{course_id}/project/toggle")
+def toggle_course_project(
+    course_id: str,
+    payload: ProjectTogglePayload,
+    facade: LearningApplication = Depends(get_learning_app),
+) -> Dict[str, Any]:
+    """Enable (unfreeze + auto-tick) or disable (lossless freeze) a course project."""
+    try:
+        return facade.toggle_course_project(
+            course_id=course_id,
+            user_id=payload.user_id.strip() or "guest_01",
+            enabled=payload.enabled,
+        )
+    except ResourceNotFoundError as not_found:
+        raise HTTPException(status_code=404, detail=str(not_found))
+    except (ValueError, ValidationError) as val_err:
+        raise HTTPException(status_code=400, detail=str(val_err))
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"Failed to toggle course project: {str(exc)}")
+
+
 @router.get("/documents")
 def list_documents(
     facade: LearningApplication = Depends(get_learning_app),
@@ -290,6 +475,36 @@ def get_document_details(
         raise HTTPException(status_code=404, detail=f"Document not found or error loading: {str(exc)}")
 
 
+_VALID_DEPTH_CHOICES = set(get_args(DepthMode))
+_VALID_DISCIPLINES = set(get_args(DisciplineCategory))
+
+
+def _resolve_course_stage2_payload(
+    facade: LearningApplication,
+    course_id: str,
+    user_id: str,
+) -> tuple[Optional[Dict[str, Any]], Optional[Dict[str, Any]]]:
+    if not course_id:
+        return None, None
+    mode_state: Optional[Dict[str, Any]] = None
+    project_state: Optional[Dict[str, Any]] = None
+    try:
+        if hasattr(facade, "get_course_mode_state"):
+            ms = facade.get_course_mode_state(course_id, user_id=user_id)
+            if isinstance(ms, dict):
+                mode_state = ms
+    except Exception:
+        mode_state = None
+    try:
+        if hasattr(facade, "get_course_project_state"):
+            ps = facade.get_course_project_state(course_id, user_id=user_id)
+            if isinstance(ps, dict):
+                project_state = ps
+    except Exception:
+        project_state = None
+    return mode_state, project_state
+
+
 @router.post("/ingest")
 async def ingest_document(
     request: Request,
@@ -304,6 +519,9 @@ async def ingest_document(
     target_course_id = str(request.query_params.get("course_id") or "").strip()
     target_course_title = str(request.query_params.get("course_title") or "").strip()
     target_display_name = str(request.query_params.get("display_name") or "").strip()
+    raw_depth_choice: Any = request.query_params.get("depth_choice")
+    raw_discipline_override: Any = request.query_params.get("discipline_override")
+    raw_ingestion_config: Any = request.query_params.get("ingestion_config")
 
     raw_file_bytes: bytes | None = None
     if "multipart/form-data" in content_type:
@@ -318,6 +536,12 @@ async def ingest_document(
             target_course_title = str(form.get("course_title") or "").strip()
         if form.get("display_name"):
             target_display_name = str(form.get("display_name") or "").strip()
+        if raw_depth_choice is None and form.get("depth_choice") is not None:
+            raw_depth_choice = form.get("depth_choice")
+        if raw_discipline_override is None and form.get("discipline_override") is not None:
+            raw_discipline_override = form.get("discipline_override")
+        if raw_ingestion_config is None and form.get("ingestion_config") is not None:
+            raw_ingestion_config = form.get("ingestion_config")
         uploaded_file = form.get("file")
         if uploaded_file and hasattr(uploaded_file, "read"):
             target_name = getattr(uploaded_file, "filename", "uploaded_doc.md")
@@ -348,6 +572,12 @@ async def ingest_document(
                 target_course_title = str(body.get("course_title") or "").strip()
             if body.get("display_name"):
                 target_display_name = str(body.get("display_name") or "").strip()
+            if raw_depth_choice is None and "depth_choice" in body:
+                raw_depth_choice = body.get("depth_choice")
+            if raw_discipline_override is None and "discipline_override" in body:
+                raw_discipline_override = body.get("discipline_override")
+            if raw_ingestion_config is None and "ingestion_config" in body:
+                raw_ingestion_config = body.get("ingestion_config")
         except Exception:
             raise HTTPException(status_code=400, detail="Invalid JSON or form payload.")
 
@@ -368,7 +598,65 @@ async def ingest_document(
     if len(target_content.encode("utf-8")) > MAX_INGEST_FILE_SIZE:
         raise HTTPException(status_code=413, detail="Document exceeds maximum allowed size of 50MB.")
 
-    is_async_mode = str(async_raw or "").strip().lower() in {"1", "true", "yes"}
+    parsed_ingestion_config: Optional[Dict[str, Any]] = None
+    if raw_ingestion_config is not None and raw_ingestion_config != "":
+        if isinstance(raw_ingestion_config, dict):
+            parsed_ingestion_config = dict(raw_ingestion_config)
+        elif isinstance(raw_ingestion_config, str):
+            try:
+                loaded_cfg = json.loads(raw_ingestion_config)
+            except Exception:
+                raise HTTPException(status_code=400, detail="Invalid JSON in ingestion_config.")
+            if not isinstance(loaded_cfg, dict):
+                raise HTTPException(status_code=400, detail="ingestion_config must be a JSON object.")
+            parsed_ingestion_config = loaded_cfg
+        else:
+            raise HTTPException(status_code=400, detail="ingestion_config must be a JSON object.")
+
+    norm_depth_choice: Optional[str] = None
+    if raw_depth_choice is not None and str(raw_depth_choice).strip() != "":
+        norm_depth_choice = str(raw_depth_choice).strip().lower()
+        if norm_depth_choice not in _VALID_DEPTH_CHOICES:
+            raise HTTPException(status_code=400, detail=f"Invalid depth_choice: {raw_depth_choice}")
+    elif parsed_ingestion_config and parsed_ingestion_config.get("depth_choice") is not None:
+        cfg_depth = str(parsed_ingestion_config.get("depth_choice") or "").strip().lower()
+        if cfg_depth and cfg_depth not in _VALID_DEPTH_CHOICES:
+            raise HTTPException(status_code=400, detail=f"Invalid depth_choice in ingestion_config: {cfg_depth}")
+        norm_depth_choice = cfg_depth or None
+
+    norm_discipline_override: Optional[str] = None
+    if raw_discipline_override is not None and str(raw_discipline_override).strip() != "":
+        norm_discipline_override = str(raw_discipline_override).strip().lower()
+        if norm_discipline_override not in _VALID_DISCIPLINES:
+            raise HTTPException(status_code=400, detail=f"Invalid discipline_override: {raw_discipline_override}")
+    elif parsed_ingestion_config and parsed_ingestion_config.get("discipline_override") is not None:
+        cfg_disc = str(parsed_ingestion_config.get("discipline_override") or "").strip().lower()
+        if cfg_disc and cfg_disc not in _VALID_DISCIPLINES:
+            raise HTTPException(status_code=400, detail=f"Invalid discipline_override in ingestion_config: {cfg_disc}")
+        norm_discipline_override = cfg_disc or None
+
+    has_stage2_ingest_opts = (norm_depth_choice is not None) or (parsed_ingestion_config is not None)
+    if parsed_ingestion_config is None and (norm_depth_choice is not None or norm_discipline_override is not None):
+        parsed_ingestion_config = {}
+    if parsed_ingestion_config is not None:
+        if norm_depth_choice is not None:
+            parsed_ingestion_config["depth_choice"] = norm_depth_choice
+        if norm_discipline_override is not None:
+            parsed_ingestion_config["discipline_override"] = norm_discipline_override
+        parsed_ingestion_config["extract_visual_figures"] = True
+        parsed_ingestion_config["build_full_dag"] = True
+
+    if isinstance(async_raw, bool):
+        is_async_mode = async_raw
+    else:
+        async_str = ("" if async_raw is None else str(async_raw)).strip().lower()
+        if async_str in {"0", "false", "no"}:
+            is_async_mode = False
+        elif async_str in {"1", "true", "yes"}:
+            is_async_mode = True
+        else:
+            is_async_mode = has_stage2_ingest_opts
+
     try:
         ingest_req: Optional[IngestDocumentRequest] = None
         _course_meta: Dict[str, str] = {
@@ -377,15 +665,29 @@ async def ingest_document(
             "display_name": target_display_name or target_name,
         }
         if hasattr(facade, "prepare_ingest_request"):
-            prep_res = facade.prepare_ingest_request(
-                raw_name=target_name,
-                content=target_content,
-                file_bytes=raw_file_bytes,
-                user_id=target_user_id,
-                course_id=target_course_id,
-                course_title=target_course_title,
-                display_name=target_display_name,
-            )
+            try:
+                prep_res = facade.prepare_ingest_request(
+                    raw_name=target_name,
+                    content=target_content,
+                    file_bytes=raw_file_bytes,
+                    user_id=target_user_id,
+                    course_id=target_course_id,
+                    course_title=target_course_title,
+                    display_name=target_display_name,
+                    depth_choice=norm_depth_choice,
+                    discipline_override=norm_discipline_override,
+                    ingestion_config=parsed_ingestion_config,
+                )
+            except TypeError:
+                prep_res = facade.prepare_ingest_request(
+                    raw_name=target_name,
+                    content=target_content,
+                    file_bytes=raw_file_bytes,
+                    user_id=target_user_id,
+                    course_id=target_course_id,
+                    course_title=target_course_title,
+                    display_name=target_display_name,
+                )
             if isinstance(prep_res, tuple) and len(prep_res) == 2:
                 ingest_req, _course_meta = prep_res
         if ingest_req is None:
@@ -397,7 +699,13 @@ async def ingest_document(
                 course_id=target_course_id,
                 course_title=target_course_title,
                 display_name=target_display_name,
+                ingestion_config=parsed_ingestion_config,
+                depth_choice=norm_depth_choice,
+                discipline_override=norm_discipline_override,
             )
+
+        resolved_cid = str(_course_meta.get("course_id") or getattr(ingest_req, "course_id", "") or "").strip()
+
         if is_async_mode and hasattr(facade, "ingest_fast_start"):
             ws_manager.bind_loop(asyncio.get_running_loop())
             ingestion_svc = getattr(facade, "ingestion", None)
@@ -407,32 +715,44 @@ async def ingest_document(
                 except Exception:
                     pass
             job_info = facade.ingest_fast_start(ingest_req)
-            return {
+            course_mode, project_state = _resolve_course_stage2_payload(facade, resolved_cid, target_user_id)
+            resp: Dict[str, Any] = {
                 "status": "processing",
                 "file_name": ingest_req.file_name,
                 "doc_id": ingest_req.file_name,
-                "course_id": _course_meta.get("course_id", ""),
+                "course_id": resolved_cid,
                 "course_title": _course_meta.get("course_title", ""),
                 "display_name": _course_meta.get("display_name", target_name),
                 "ingestion": job_info,
                 "message": f"Instant-start ready for {target_name}",
             }
+            if course_mode is not None:
+                resp["course_mode"] = course_mode
+            if project_state is not None:
+                resp["project_state"] = project_state
+            return resp
 
         events = list(facade.ingest(ingest_req))
         errors = [e.message for e in events if e.kind.value == "error"]
         if errors:
             raise HTTPException(status_code=500, detail=f"Ingestion error: {'; '.join(errors)}")
 
-        return {
+        course_mode, project_state = _resolve_course_stage2_payload(facade, resolved_cid, target_user_id)
+        resp_sync: Dict[str, Any] = {
             "status": "success",
             "file_name": ingest_req.file_name,
             "doc_id": ingest_req.file_name,
-            "course_id": _course_meta.get("course_id", ""),
+            "course_id": resolved_cid,
             "course_title": _course_meta.get("course_title", ""),
             "display_name": _course_meta.get("display_name", target_name),
             "events_count": len(events),
             "message": f"Successfully ingested {target_name}",
         }
+        if course_mode is not None:
+            resp_sync["course_mode"] = course_mode
+        if project_state is not None:
+            resp_sync["project_state"] = project_state
+        return resp_sync
     except HTTPException:
         raise
     except ValidationError as val_err:

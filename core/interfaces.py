@@ -140,3 +140,17 @@ class IGraphStore(ABC):
     def clear_lesson_session(self, user_id: str, file_name: str, section_title: str) -> None:
         """Delete a completed or cancelled mid-lesson checkpoint session."""
         pass
+
+
+from core.extension_contracts import (
+    ICodeWorkbenchEvaluator,
+    IProjectStudioService,
+)
+
+__all__ = [
+    "ILLMService",
+    "IVectorStore",
+    "IGraphStore",
+    "IProjectStudioService",
+    "ICodeWorkbenchEvaluator",
+]

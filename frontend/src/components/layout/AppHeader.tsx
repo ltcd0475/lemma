@@ -33,8 +33,11 @@ import {
   X,
 } from "lucide-react";
 import type {
+  CourseModeState,
+  CourseProjectState,
   CourseWorkspaceItem,
   DepthMode,
+  DisciplineCategory,
   DocumentProgress,
   DocumentSummary,
   HealthStatus,
@@ -49,6 +52,13 @@ import type { OmniBoardTab } from "../canvas/MainCanvas";
 import { CourseOutlinePopover } from "../canvas/CourseOutlinePopover";
 import { deleteDocument, fetchLLMSettings, uploadDocument } from "../../services/api";
 import { useI18n, type AppLanguage } from "../../i18n";
+import {
+  ALL_DISCIPLINE_CATEGORY_LIST,
+  getBgExtractionDisplayState,
+  getDisciplineLabel,
+  getDisciplineShortLabel,
+  resolveEffectiveDisciplineCategory,
+} from "../../utils/stage2CourseState";
 import { LLMSettingsModal } from "./LLMSettingsModal";
 import { LemmaAvatar } from "../common/LemmaAvatar";
 
@@ -62,6 +72,8 @@ export interface HeaderOutlineProps {
   displayTitle?: string;
   ingestionStatus: IngestionStatusData | null;
   progress?: DocumentProgress;
+  isOpen?: boolean;
+  onOpenChange?: (open: boolean) => void;
   onSelectSection: (section: string) => void;
   onSelectSubsection: (section: string, subIdx: number) => void;
   onStartSubsectionLesson: (section: string, subIdx: number) => void;
@@ -102,11 +114,20 @@ interface AppHeaderProps {
   onToggleReader?: () => void;
   depthMode?: DepthMode;
   onDepthModeChange?: (mode: DepthMode) => void;
+  courseModeState?: CourseModeState | null;
+  courseProjectState?: CourseProjectState | null;
+  onDisciplineChange?: (category: DisciplineCategory | null) => void;
+  onToggleCourseProject?: (enabled: boolean) => void;
+  isProjectPanelOpen?: boolean;
+  onToggleProjectPanel?: () => void;
   onStartLesson?: () => void;
   teachLabel?: string;
   onSpawnSimulation?: () => void;
   isLoadingSimulation?: boolean;
   sectionAgenda?: SectionAgendaItem[];
+  isLLMModalOpen?: boolean;
+  onLLMModalOpenChange?: (open: boolean) => void;
+  llmRefreshSeq?: number;
 }
 
 export const AppHeader: React.FC<AppHeaderProps> = ({
@@ -143,11 +164,20 @@ export const AppHeader: React.FC<AppHeaderProps> = ({
   onToggleReader,
   depthMode = "deep",
   onDepthModeChange,
+  courseModeState = null,
+  courseProjectState = null,
+  onDisciplineChange,
+  onToggleCourseProject,
+  isProjectPanelOpen = false,
+  onToggleProjectPanel,
   onStartLesson,
   teachLabel = "",
   onSpawnSimulation,
   isLoadingSimulation = false,
   sectionAgenda = [],
+  isLLMModalOpen: controlledIsLLMModalOpen,
+  onLLMModalOpenChange,
+  llmRefreshSeq = 0,
 }) => {
   const { lang, setLang, tx } = useI18n();
   const [isUploadOpen, setIsUploadOpen] = useState(false);
@@ -160,7 +190,12 @@ export const AppHeader: React.FC<AppHeaderProps> = ({
   const [isCourseMenuOpen, setIsCourseMenuOpen] = useState(false);
   const [isTeachMenuOpen, setIsTeachMenuOpen] = useState(false);
   const [isProfileMenuOpen, setIsProfileMenuOpen] = useState(false);
-  const [isLLMModalOpen, setIsLLMModalOpen] = useState(false);
+  const [localIsLLMModalOpen, setLocalIsLLMModalOpen] = useState(false);
+  const isLLMModalOpen = controlledIsLLMModalOpen ?? localIsLLMModalOpen;
+  const setIsLLMModalOpen = (next: boolean) => {
+    setLocalIsLLMModalOpen(next);
+    onLLMModalOpenChange?.(next);
+  };
   const [llmSummary, setLlmSummary] = useState<{ model: string; usableKeys: number } | null>(null);
 
   const headerRef = useRef<HTMLElement>(null);
@@ -174,7 +209,7 @@ export const AppHeader: React.FC<AppHeaderProps> = ({
         });
       })
       .catch(() => {});
-  }, []);
+  }, [llmRefreshSeq]);
 
   useEffect(() => {
     const handleOutside = (e: MouseEvent) => {
@@ -215,6 +250,32 @@ export const AppHeader: React.FC<AppHeaderProps> = ({
   const resolvedCourse =
     activeCourse || courses.find((c) => c.course_id === selectedCourseId) || null;
   const inWorkspace = Boolean(selectedCourseId || selectedDocument);
+  const effectiveModeState = courseModeState ?? resolvedCourse?.mode_state ?? null;
+  const effectiveProjectState = courseProjectState ?? resolvedCourse?.project_state ?? null;
+  const effectiveDiscipline = resolveEffectiveDisciplineCategory(effectiveModeState);
+  const autoDetectedDiscipline =
+    effectiveModeState?.discipline_profile?.category ?? effectiveDiscipline;
+  const bgState = getBgExtractionDisplayState(effectiveModeState);
+  const resolvedBgStatus =
+    bgState.status !== "idle"
+      ? bgState.status
+      : outlineProps?.ingestionStatus?.status === "completed"
+        ? "completed"
+        : outlineProps?.ingestionStatus?.status === "processing"
+          ? "processing"
+          : "idle";
+  const resolvedBgProgress =
+    bgState.status !== "idle"
+      ? bgState.progress
+      : outlineProps?.ingestionStatus
+        ? Math.round(outlineProps.ingestionStatus.percent || 0)
+        : 0;
+  const completedMilestonesCount = (
+    effectiveProjectState?.workspace?.milestones || []
+  ).filter((m) => m.status === "completed").length;
+  const totalMilestonesCount = (
+    effectiveProjectState?.workspace?.milestones || []
+  ).length;
 
   const handleFileUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
@@ -376,7 +437,7 @@ export const AppHeader: React.FC<AppHeaderProps> = ({
       >
         <div className="mx-auto max-w-[1680px] h-full flex items-center justify-between gap-2">
           {/* LEFT ZONE: Brand / Course & Files Popover / 3-Tier Outline */}
-          <div className="flex items-center gap-1.5 min-w-0">
+          <div className="flex-1 min-w-0 flex items-center gap-1.5">
             <button
               type="button"
               onClick={() => {
@@ -389,16 +450,28 @@ export const AppHeader: React.FC<AppHeaderProps> = ({
                   ? tx("Quay về Sảnh các môn học", "Back to Course Hub")
                   : "Lemma — Quiet Monograph Studio"
               }
-              className="inline-flex items-center gap-2 rounded-lg p-0.5 pr-1.5 hover:bg-[var(--surface-subtle)] transition-colors shrink-0"
+              className="inline-flex items-center gap-2 rounded-lg p-0.5 pr-1 hover:bg-[var(--surface-subtle)] transition-colors shrink-0"
             >
               <LemmaAvatar size="sm" shape="rounded" />
-              <span className="hidden sm:inline text-sm font-bold tracking-[-0.02em] text-[var(--ink-primary)]">
+              <span
+                className={
+                  inWorkspace
+                    ? "hidden 2xl:inline text-sm font-bold tracking-[-0.02em] text-[var(--ink-primary)]"
+                    : "hidden sm:inline text-sm font-bold tracking-[-0.02em] text-[var(--ink-primary)]"
+                }
+              >
                 Lemma
               </span>
             </button>
 
             {onSelectCourse ? (
-              <div className="relative min-w-0">
+              <div
+                className={`relative min-w-0 ${
+                  inWorkspace
+                    ? "max-w-[125px] xl:max-w-[145px] 2xl:max-w-[240px]"
+                    : "max-w-[180px] sm:max-w-[240px]"
+                }`}
+              >
                 <button
                   type="button"
                   onClick={() => {
@@ -408,7 +481,7 @@ export const AppHeader: React.FC<AppHeaderProps> = ({
                     setIsCourseMenuOpen((v) => !v);
                   }}
                   aria-expanded={isCourseMenuOpen}
-                  className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg hover:bg-[var(--surface-subtle)] text-xs font-medium text-[var(--ink-primary)] min-w-0 max-w-[180px] sm:max-w-[240px] transition-colors"
+                  className="inline-flex items-center gap-1 px-2 py-1 rounded-lg hover:bg-[var(--surface-subtle)] text-xs font-medium text-[var(--ink-primary)] max-w-full min-w-0 transition-colors"
                   title={
                     resolvedCourse?.title || tx("Không gian các môn học", "Learning Space · Courses")
                   }
@@ -417,7 +490,13 @@ export const AppHeader: React.FC<AppHeaderProps> = ({
                     {resolvedCourse?.title || tx("Tất cả môn học", "Courses")}
                   </span>
                   {resolvedCourse && (
-                    <span className="hidden sm:inline text-[10px] font-mono tabular-nums text-[var(--ink-muted)] shrink-0">
+                    <span
+                      className={
+                        inWorkspace
+                          ? "hidden 2xl:inline text-[10px] font-mono tabular-nums text-[var(--ink-muted)] shrink-0"
+                          : "hidden sm:inline text-[10px] font-mono tabular-nums text-[var(--ink-muted)] shrink-0"
+                      }
+                    >
                       ({resolvedCourse.doc_count})
                     </span>
                   )}
@@ -683,6 +762,9 @@ export const AppHeader: React.FC<AppHeaderProps> = ({
                   displayTitle={outlineProps.displayTitle}
                   ingestionStatus={outlineProps.ingestionStatus}
                   progress={outlineProps.progress}
+                  projectState={effectiveProjectState}
+                  isOpen={outlineProps.isOpen}
+                  onOpenChange={outlineProps.onOpenChange}
                   onSelectSection={outlineProps.onSelectSection}
                   onSelectSubsection={outlineProps.onSelectSubsection}
                   onStartSubsectionLesson={outlineProps.onStartSubsectionLesson}
@@ -694,7 +776,7 @@ export const AppHeader: React.FC<AppHeaderProps> = ({
 
           {/* CENTER ZONE: Whisper Board · Graph · Review Segmented Control + Text Reader */}
           {inWorkspace && onOmniTabChange && (
-            <div className="hidden md:flex items-center gap-1.5 shrink-0">
+            <div className="hidden md:flex items-center gap-1 2xl:gap-1.5 shrink-0 relative z-10">
               <nav
                 aria-label={tx("Chế độ bảng", "Workspace Mode")}
                 className="inline-flex items-center p-0.5 rounded-full bg-[var(--surface-subtle)] border border-[var(--border-hairline)]"
@@ -705,11 +787,12 @@ export const AppHeader: React.FC<AppHeaderProps> = ({
                     <button
                       key={t.id}
                       type="button"
+                      data-testid={`omni-tab-${t.id}`}
                       onClick={() => {
                         if (isTimeTravel && onExitTimeTravel) onExitTimeTravel();
                         onOmniTabChange(t.id);
                       }}
-                      className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-[11px] whitespace-nowrap transition-all duration-150 ${
+                      className={`inline-flex items-center gap-1 2xl:gap-1.5 px-2 2xl:px-2.5 py-1 rounded-full text-[11px] whitespace-nowrap transition-all duration-150 ${
                         isActive
                           ? "bg-[var(--surface-elevated)] text-[var(--ink-primary)] font-semibold shadow-sm"
                           : "text-[var(--ink-muted)] hover:text-[var(--ink-primary)] font-medium"
@@ -736,8 +819,9 @@ export const AppHeader: React.FC<AppHeaderProps> = ({
               {onToggleReader && outlineProps?.selectedSection && outlineProps.sections.length > 0 && (
                 <button
                   type="button"
+                  data-testid="header-reader-toggle-btn"
                   onClick={onToggleReader}
-                  className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-full border text-[11px] font-medium whitespace-nowrap transition-colors ${
+                  className={`inline-flex items-center gap-1 px-2 2xl:px-2.5 py-1 rounded-full border text-[11px] font-medium whitespace-nowrap transition-colors ${
                     isReaderOpen
                       ? "bg-[var(--accent-soft)] border-[var(--accent-border)] text-[var(--accent-ink)] font-semibold"
                       : "bg-transparent border-[var(--border-hairline)] text-[var(--ink-muted)] hover:text-[var(--ink-primary)] hover:bg-[var(--surface-subtle)]"
@@ -751,15 +835,169 @@ export const AppHeader: React.FC<AppHeaderProps> = ({
             </div>
           )}
 
-          {/* RIGHT ZONE: [▶ Teach | ▾] Split CTA + 3-Theme Switcher + Unified Learner & System Popover */}
-          <div className="flex items-center gap-1.5 shrink-0">
+          {/* RIGHT ZONE: Stage 2 Course Controls + [▶ Teach | ▾] + Theme + Profile */}
+          <div className="flex items-center gap-1 2xl:gap-1.5 shrink-0">
+            {inWorkspace && onDepthModeChange && (
+              <div
+                role="group"
+                aria-label={tx("Chế độ độ sâu toàn môn", "Course Depth Mode")}
+                className="inline-flex items-center p-0.5 rounded-full bg-[var(--surface-subtle)] border border-[var(--border-hairline)]"
+              >
+                <button
+                  type="button"
+                  data-testid="depth-mode-deep"
+                  aria-pressed={depthMode === "deep"}
+                  onClick={() => onDepthModeChange("deep")}
+                  className={`px-1.5 2xl:px-2 py-0.5 rounded-full text-[10.5px] 2xl:text-[11px] font-semibold transition-colors whitespace-nowrap ${
+                    depthMode === "deep"
+                      ? "bg-[var(--surface-elevated)] text-[var(--ink-primary)] shadow-sm"
+                      : "text-[var(--ink-muted)] hover:text-[var(--ink-primary)]"
+                  }`}
+                >
+                  {tx("Deep", "Deep")}
+                </button>
+                <button
+                  type="button"
+                  data-testid="depth-mode-express"
+                  aria-pressed={depthMode === "express"}
+                  onClick={() => onDepthModeChange("express")}
+                  className={`px-1.5 2xl:px-2 py-0.5 rounded-full text-[10.5px] 2xl:text-[11px] font-semibold transition-colors whitespace-nowrap ${
+                    depthMode === "express"
+                      ? "bg-[var(--surface-elevated)] text-[var(--accent-ink)] shadow-sm"
+                      : "text-[var(--ink-muted)] hover:text-[var(--ink-primary)]"
+                  }`}
+                >
+                  {tx("Express", "Express")}
+                </button>
+              </div>
+            )}
+
+            {inWorkspace && resolvedCourse && (
+              <>
+                <span
+                  data-testid="bg-extraction-status-badge"
+                  data-status={resolvedBgStatus}
+                  title={
+                    resolvedBgStatus === "completed"
+                      ? tx("Xây nền ngầm hoàn tất — chuyển Deep/Express tức thì 0 giây", "Background extraction complete — 0s lossless switch ready")
+                      : tx(`Đang trích xuất hình vẽ & đồ thị ngầm (${resolvedBgProgress}%)`, `Extracting figures & graph in background (${resolvedBgProgress}%)`)
+                  }
+                  className={`hidden sm:inline-flex items-center gap-1 px-1.5 2xl:px-2 py-0.5 rounded-full border text-[10.5px] font-medium whitespace-nowrap tabular-nums ${
+                    resolvedBgStatus === "completed"
+                      ? "bg-[#F0FDF4] border-[#BBF7D0] text-[#15803D]"
+                      : resolvedBgStatus === "processing" || resolvedBgStatus === "pending"
+                        ? "bg-[#EFF6FF] border-[#BFDBFE] text-[#1D4ED8]"
+                        : "bg-[var(--surface-subtle)] border-[var(--border-hairline)] text-[var(--ink-muted)]"
+                  }`}
+                >
+                  {resolvedBgStatus === "completed" ? (
+                    <>
+                      <CheckCircle2 className="w-3 h-3 shrink-0" strokeWidth={2} />
+                      <span className="hidden 2xl:inline">{tx("Sẵn sàng 0s", "Deep Ready")}</span>
+                      <span className="2xl:hidden">100%</span>
+                    </>
+                  ) : resolvedBgStatus === "processing" || resolvedBgStatus === "pending" ? (
+                    <>
+                      <Loader2 className="w-3 h-3 animate-spin shrink-0" strokeWidth={2} />
+                      <span>{tx(`Nền ${resolvedBgProgress}%`, `BG ${resolvedBgProgress}%`)}</span>
+                    </>
+                  ) : (
+                    <span>{tx("Nền chờ", "BG Idle")}</span>
+                  )}
+                </span>
+
+                <div className="inline-flex items-center gap-1 rounded-full bg-[var(--surface-subtle)] border border-[var(--border-hairline)] pl-1.5 pr-1 py-0.5">
+                  <span
+                    data-testid="course-discipline-badge"
+                    title={getDisciplineLabel(effectiveDiscipline, lang)}
+                    className="hidden lg:inline text-[10.5px] font-semibold text-[var(--ink-primary)] max-w-[74px] 2xl:max-w-[100px] truncate"
+                  >
+                    {getDisciplineShortLabel(effectiveDiscipline, lang)}
+                  </span>
+                  <select
+                    data-testid="course-discipline-select"
+                    aria-label={tx("Chọn đặc thù ngành học", "Select course discipline")}
+                    value={effectiveModeState?.discipline_override ?? ""}
+                    onChange={(e) => {
+                      const val = e.target.value;
+                      onDisciplineChange?.(val ? (val as DisciplineCategory) : null);
+                    }}
+                    className="bg-transparent text-[10.5px] font-medium text-[var(--accent-ink)] focus:outline-none cursor-pointer max-w-[76px] xl:max-w-[84px] 2xl:max-w-[112px]"
+                  >
+                    <option value="">
+                      {tx("Tự động", "Auto")}: {getDisciplineShortLabel(autoDetectedDiscipline, lang)}
+                    </option>
+                    {ALL_DISCIPLINE_CATEGORY_LIST.map((cat) => (
+                      <option key={cat} value={cat}>
+                        {getDisciplineLabel(cat, lang)}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+
+                {onToggleCourseProject && (
+                  <button
+                    type="button"
+                    data-testid="course-project-toggle-btn"
+                    aria-pressed={Boolean(effectiveProjectState?.enabled)}
+                    onClick={() => onToggleCourseProject(!effectiveProjectState?.enabled)}
+                    title={
+                      effectiveProjectState?.enabled
+                        ? tx("Tạm đóng băng Project (không mất dữ liệu)", "Freeze Project (preserve progress)")
+                        : effectiveProjectState?.frozen
+                          ? tx("Khôi phục Project đang đóng băng", "Resume frozen Project")
+                          : tx("Bật Project cho môn học", "Enable Course Project")
+                    }
+                    className={`inline-flex items-center gap-1 px-1.5 2xl:px-2 py-0.5 rounded-full border text-[10.5px] font-semibold whitespace-nowrap transition-colors ${
+                      effectiveProjectState?.enabled
+                        ? "bg-[#EFF6FF] border-[#93C5FD] text-[#1D4ED8]"
+                        : effectiveProjectState?.frozen
+                          ? "bg-[#FFFBEB] border-[#FDE68A] text-[#92400E]"
+                          : "bg-[var(--surface-subtle)] border-[var(--border-hairline)] text-[var(--ink-muted)] hover:text-[var(--ink-primary)]"
+                    }`}
+                  >
+                    <span>
+                      {effectiveProjectState?.enabled
+                        ? tx("Project: Bật", "Project: On")
+                        : effectiveProjectState?.frozen
+                          ? tx("Project: Đóng băng", "Project: Frozen")
+                          : tx("Project: Tắt", "Project: Off")}
+                    </span>
+                  </button>
+                )}
+
+                {onToggleProjectPanel && (
+                  <button
+                    type="button"
+                    data-testid="course-project-panel-btn"
+                    aria-expanded={isProjectPanelOpen}
+                    onClick={onToggleProjectPanel}
+                    title={tx("Mở bảng gợi ý Project & Milestone theo chương", "Open Course Project & Milestone Panel")}
+                    className={`inline-flex items-center gap-1 px-1.5 2xl:px-2 py-0.5 rounded-full border text-[10.5px] font-semibold whitespace-nowrap transition-colors ${
+                      isProjectPanelOpen
+                        ? "bg-[var(--ink-primary)] border-[var(--ink-primary)] text-[var(--surface-primary)]"
+                        : "bg-[var(--surface-subtle)] border-[var(--border-hairline)] text-[var(--ink-primary)] hover:bg-[var(--accent-soft)] hover:text-[var(--accent-ink)]"
+                    }`}
+                  >
+                    <Layers className="w-3 h-3 shrink-0" strokeWidth={1.75} />
+                    <span>{tx("Project", "Project")}</span>
+                    {totalMilestonesCount > 0 && (
+                      <span className="font-mono tabular-nums text-[10px] opacity-85">
+                        {completedMilestonesCount}/{totalMilestonesCount}
+                      </span>
+                    )}
+                  </button>
+                )}
+              </>
+            )}
+
             {inWorkspace && outlineProps?.selectedSection && onStartLesson && (
               <div className="relative flex items-center">
                 <div className="inline-flex items-center rounded-full bg-[var(--accent-primary)] text-white overflow-hidden shadow-sm">
                   <button
                     type="button"
                     onClick={onStartLesson}
-                    className="inline-flex items-center gap-1.5 pl-3 pr-2 py-1.5 text-[11px] font-semibold whitespace-nowrap hover:bg-[var(--accent-hover)] transition-colors"
+                    className="inline-flex items-center gap-1 2xl:gap-1.5 pl-2.5 pr-1.5 2xl:pl-3 2xl:pr-2 py-1 2xl:py-1.5 text-[11px] font-semibold whitespace-nowrap hover:bg-[var(--accent-hover)] transition-colors"
                   >
                     <Play className="w-3 h-3" strokeWidth={2.2} />
                     <span>{teachLabel || tx("Giảng bài", "Teach")}</span>
@@ -772,7 +1010,7 @@ export const AppHeader: React.FC<AppHeaderProps> = ({
                       setIsProfileMenuOpen(false);
                       setIsTeachMenuOpen((v) => !v);
                     }}
-                    className="pl-1 pr-2 py-1.5 border-l border-white/20 hover:bg-[var(--accent-hover)] transition-colors"
+                    className="pl-1 pr-1.5 2xl:pr-2 py-1 2xl:py-1.5 border-l border-white/20 hover:bg-[var(--accent-hover)] transition-colors"
                   >
                     <ChevronDown className="w-3 h-3" strokeWidth={2} />
                   </button>
@@ -879,7 +1117,7 @@ export const AppHeader: React.FC<AppHeaderProps> = ({
                       aria-pressed={active}
                       title={opt.label}
                       aria-label={opt.label}
-                      className={`p-1.5 rounded-full transition-colors ${
+                      className={`p-1 2xl:p-1.5 rounded-full transition-colors ${
                         active
                           ? "bg-[var(--surface-elevated)] text-[var(--ink-primary)] shadow-sm"
                           : "text-[var(--ink-muted)] hover:text-[var(--ink-primary)]"
@@ -906,10 +1144,10 @@ export const AppHeader: React.FC<AppHeaderProps> = ({
                   setConfirmProfileAction(null);
                   setProfileError(null);
                 }}
-                className="inline-flex items-center gap-1.5 pl-2 pr-2.5 py-1 rounded-full border border-[var(--border-hairline)] bg-[var(--surface-subtle)] hover:bg-[var(--surface-muted)] text-[11px] font-medium text-[var(--ink-primary)] transition-colors"
+                className="inline-flex items-center gap-1 2xl:gap-1.5 pl-1.5 pr-2 2xl:pl-2 2xl:pr-2.5 py-1 rounded-full border border-[var(--border-hairline)] bg-[var(--surface-subtle)] hover:bg-[var(--surface-muted)] text-[11px] font-medium text-[var(--ink-primary)] transition-colors"
               >
                 <Users className="w-3.5 h-3.5 text-[var(--accent-ink)] shrink-0" strokeWidth={1.75} />
-                <span className="max-w-[82px] truncate hidden sm:inline font-semibold">
+                <span className="max-w-[60px] 2xl:max-w-[82px] truncate hidden sm:inline font-semibold">
                   {activeUser.display_name}
                 </span>
                 <span className={`w-1.5 h-1.5 rounded-full shrink-0 ${pulseDot}`} />
@@ -1309,6 +1547,7 @@ export const AppHeader: React.FC<AppHeaderProps> = ({
 
       <LLMSettingsModal
         isOpen={isLLMModalOpen}
+        refreshSeq={llmRefreshSeq}
         onClose={() => setIsLLMModalOpen(false)}
         onConfigChanged={(s: LLMSettingsState) => {
           setLlmSummary({

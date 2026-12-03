@@ -13,6 +13,9 @@ class IngestDocumentRequest:
     course_id: str = ""
     course_title: str = ""
     display_name: str = ""
+    ingestion_config: dict[str, Any] | None = None
+    depth_choice: str | None = None
+    discipline_override: str | None = None
 
 
 @dataclass(frozen=True)
@@ -23,6 +26,8 @@ class LessonRequest:
     step_data: dict[str, Any] = field(default_factory=dict)
     language: str = "vi"
     cancel_event: Any = None
+    workspace_telemetry: dict[str, Any] = field(default_factory=dict)
+    course_id: str = ""
 
 
 @dataclass(frozen=True)
@@ -37,6 +42,7 @@ class ResumeLessonRequest:
     language: str = "vi"
     cancel_event: Any = None
     playhead_commit: dict[str, Any] = field(default_factory=dict)
+    workspace_telemetry: dict[str, Any] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -64,6 +70,15 @@ class QuestionRequest:
     language: str = "vi"
     course_id: str = ""
     playhead_commit: dict[str, Any] = field(default_factory=dict)
+    workspace_telemetry: dict[str, Any] = field(default_factory=dict)
+
+
+@dataclass(frozen=True)
+class UIActionConfirmRequest:
+    user_id: str
+    action_id: str
+    approved: bool
+    session_id: str = ""
 
 
 @dataclass(frozen=True)

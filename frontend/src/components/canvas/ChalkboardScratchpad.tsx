@@ -24,6 +24,8 @@ import {
   PenTool,
   Play,
   Plus,
+  Quote,
+  Scale,
   Scissors,
   Send,
   SkipForward,
@@ -38,13 +40,17 @@ import {
 import { resolveAssetUrl } from "../../services/api";
 import type {
   BoardActionItem,
+  BoardSheetKind,
   BoardStateData,
+  BoardTelemetry,
+  DisciplineCategory,
   GraphNodeItem,
   SectionDetail,
   StudioTheme,
   VisualActionPayload,
   VisualFigure,
 } from "../../types";
+import { resolveBoardDisciplineStyle } from "../../utils/stage2CourseState";
 import type { GuidedStepperState } from "../../hooks/useGuidedStepper";
 import { FormattedContent } from "../common/FormattedContent";
 import { KatexMath } from "../common/KatexMath";
@@ -54,6 +60,7 @@ import {
   MatrixOpCard,
   VectorSpaceCard,
 } from "./BoardVisualRenderers";
+import type { SimulationParamSyncRequest } from "./SimulationSandbox";
 import { useI18n } from "../../i18n";
 
 const SimulationSandbox = React.lazy(() =>
@@ -110,6 +117,18 @@ interface ChalkboardScratchpadProps {
   onQuickInputFocusChange?: (focused: boolean, hasDraft: boolean) => void;
   onFocusStepInComposer?: (item: BoardActionItem) => void;
   studioTheme?: StudioTheme;
+  disciplineCategory?: DisciplineCategory | null;
+  onBoardTelemetryChange?: (board: BoardTelemetry) => void;
+  boardDrawingMode?: boolean;
+  onBoardDrawingModeChange?: (enabled: boolean) => void;
+  boardSyncSeq?: number;
+  inkCommand?: {
+    seq: number;
+    op: "clear";
+    sheetId?: string;
+    clearedBySheet?: Record<string, number>;
+  } | null;
+  simParamSyncRequest?: SimulationParamSyncRequest | null;
 }
 
 function clamp1000(val: number): number {
@@ -716,23 +735,39 @@ export const ChalkboardScratchpad: React.FC<ChalkboardScratchpadProps> = ({
   onQuickInputFocusChange,
   onFocusStepInComposer,
   studioTheme = "swiss",
+  disciplineCategory = null,
+  onBoardTelemetryChange,
+  boardDrawingMode,
+  onBoardDrawingModeChange,
+  boardSyncSeq = 0,
+  inkCommand = null,
+  simParamSyncRequest = null,
 }) => {
   const { lang, tx, resolveConceptLabel } = useI18n();
+  const boardDisciplineStyle = resolveBoardDisciplineStyle(disciplineCategory);
+  const isArgumentBoard = boardDisciplineStyle === "argument_case";
   void onQuickAskOnBoard;
   void onQuickInputFocusChange;
   const [sheetSelection, setSheetSelection] = useState<{
     chosenId: string;
     forActiveId: string;
+    forSyncSeq: number;
   } | null>(null);
   const [isSheetMenuOpen, setIsSheetMenuOpen] = useState(false);
   const [selectedItemId, setSelectedItemId] = useState<string>("");
   const [blankInputMap, setBlankInputMap] = useState<Record<string, string>>({});
   const [focusedBlankId, setFocusedBlankId] = useState<string>("");
   const [scratchDraft, setScratchDraft] = useState<string>("");
-  const [drawingMode, setDrawingMode] = useState<boolean>(false);
+  const [localDrawingMode, setLocalDrawingMode] = useState<boolean>(false);
+  const drawingMode = boardDrawingMode ?? localDrawingMode;
+  const setDrawingMode = (next: boolean | ((prev: boolean) => boolean)) => {
+    const resolved = typeof next === "function" ? next(drawingMode) : next;
+    setLocalDrawingMode(resolved);
+    onBoardDrawingModeChange?.(resolved);
+  };
   const [inkTool, setInkTool] = useState<"pen" | "eraser">("pen");
   const [penColor, setPenColor] = useState<string>("#1D4ED8");
-  const [inkSheets, setInkSheets] = useState<Record<string, boolean>>({});
+  const [inkSheets, setInkSheets] = useState<Record<string, number>>({});
   const [inkRevision, setInkRevision] = useState<number>(0);
 
   const sheetMenuRef = useRef<HTMLDivElement | null>(null);
@@ -774,7 +809,9 @@ export const ChalkboardScratchpad: React.FC<ChalkboardScratchpadProps> = ({
   const sheets = boardState.sheets || [];
   const activeSheetId = boardState.active_sheet_id || sheets[0]?.sheet_id || "sheet_1";
   const effectiveSheetId =
-    sheetSelection && sheetSelection.forActiveId === activeSheetId
+    sheetSelection &&
+    sheetSelection.forActiveId === activeSheetId &&
+    sheetSelection.forSyncSeq === boardSyncSeq
       ? sheetSelection.chosenId
       : activeSheetId;
   const activeSheet =
@@ -783,10 +820,75 @@ export const ChalkboardScratchpad: React.FC<ChalkboardScratchpadProps> = ({
     sheets[0];
 
   const currentViewSheetId = activeSheet?.sheet_id || "sheet_1";
+
+  useEffect(() => {
+    if (!inkCommand || inkCommand.seq <= 0 || inkCommand.op !== "clear") return;
+    const targetSheetId = inkCommand.sheetId || currentViewSheetId;
+    if (targetSheetId === currentViewSheetId) {
+      const canvas = inkCanvasRef.current;
+      const ctx = canvas?.getContext("2d");
+      if (canvas && ctx) {
+        ctx.globalCompositeOperation = "source-over";
+        ctx.clearRect(0, 0, canvas.width, canvas.height);
+      }
+    }
+    delete sheetInkMapRef.current[targetSheetId];
+  }, [inkCommand, currentViewSheetId]);
   const isCurrentStudentSheet = Boolean(
     activeSheet?.sheet_kind === "student" || currentViewSheetId.startsWith("stu_sheet_")
   );
-  const hasInkOnActiveSheet = Boolean(inkSheets[currentViewSheetId]);
+  const activeClearedSeq = Math.max(
+    inkCommand?.clearedBySheet?.["*"] ?? 0,
+    inkCommand?.clearedBySheet?.[currentViewSheetId] ?? 0
+  );
+  const hasInkOnActiveSheet = (inkSheets[currentViewSheetId] ?? 0) > activeClearedSeq;
+
+  const activeSheetKind: BoardSheetKind =
+    activeSheet?.sheet_kind === "student" ||
+    activeSheet?.sheet_kind === "side" ||
+    activeSheet?.sheet_kind === "teacher"
+      ? activeSheet.sheet_kind
+      : isCurrentStudentSheet
+        ? "student"
+        : currentViewSheetId.startsWith("sheet_side_") ||
+            (activeSheet?.title || "").startsWith("Nháp phụ:") ||
+            (activeSheet?.title || "").startsWith("Side:")
+          ? "side"
+          : "teacher";
+  const validSelectedItemId =
+    selectedItemId && activeSheet?.items?.some((it) => it.id === selectedItemId)
+      ? selectedItemId
+      : "";
+  const effectiveActiveItemId = validSelectedItemId || activeBoardItemId || "";
+  const sheetsCount = sheets.length;
+  const itemsCount = activeSheet?.items?.length || 0;
+
+  const onBoardTelemetryRef = useRef(onBoardTelemetryChange);
+  useEffect(() => {
+    onBoardTelemetryRef.current = onBoardTelemetryChange;
+  }, [onBoardTelemetryChange]);
+  const lastBoardTelKeyRef = useRef<string>("");
+
+  useEffect(() => {
+    const key = `${currentViewSheetId}|${activeSheetKind}|${effectiveActiveItemId}|${sheetsCount}|${itemsCount}|${drawingMode}`;
+    if (key === lastBoardTelKeyRef.current) return;
+    lastBoardTelKeyRef.current = key;
+    onBoardTelemetryRef.current?.({
+      active_sheet_id: currentViewSheetId,
+      active_sheet_kind: activeSheetKind,
+      active_item_id: effectiveActiveItemId,
+      sheets_count: sheetsCount,
+      items_count: itemsCount,
+      drawing_mode: drawingMode,
+    });
+  }, [
+    currentViewSheetId,
+    activeSheetKind,
+    effectiveActiveItemId,
+    sheetsCount,
+    itemsCount,
+    drawingMode,
+  ]);
 
   useEffect(() => {
     if (!activeBoardItemId) return;
@@ -897,7 +999,7 @@ export const ChalkboardScratchpad: React.FC<ChalkboardScratchpadProps> = ({
       ctx.clearRect(0, 0, canvas.width, canvas.height);
     }
     delete sheetInkMapRef.current[currentViewSheetId];
-    setInkSheets((prev) => ({ ...prev, [currentViewSheetId]: false }));
+    setInkSheets((prev) => ({ ...prev, [currentViewSheetId]: 0 }));
     setInkRevision((r) => r + 1);
   };
 
@@ -1025,7 +1127,12 @@ export const ChalkboardScratchpad: React.FC<ChalkboardScratchpadProps> = ({
     : `${tx("Tờ", "Sheet")} 1`;
 
   return (
-    <div className="relative flex flex-col h-full bg-[var(--surface-primary)]">
+    <div
+      data-testid="chalkboard-container"
+      data-discipline-style={boardDisciplineStyle}
+      data-discipline-category={disciplineCategory || "general"}
+      className="relative flex flex-col h-full bg-[var(--surface-primary)]"
+    >
       {/* Floating Top-Left Sheet Switcher & Ink Pill */}
       <div
         ref={sheetMenuRef}
@@ -1034,6 +1141,7 @@ export const ChalkboardScratchpad: React.FC<ChalkboardScratchpadProps> = ({
         <div className="relative">
           <button
             type="button"
+            data-testid="chalkboard-sheet-menu-btn"
             onClick={() => setIsSheetMenuOpen((v) => !v)}
             className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full hover:bg-[var(--surface-subtle)] text-[11px] font-semibold text-[var(--ink-primary)] transition-colors"
           >
@@ -1071,8 +1179,13 @@ export const ChalkboardScratchpad: React.FC<ChalkboardScratchpadProps> = ({
                   >
                     <button
                       type="button"
+                      data-testid={`chalkboard-sheet-option-${sheet.sheet_id}`}
                       onClick={() => {
-                        setSheetSelection({ chosenId: sheet.sheet_id, forActiveId: activeSheetId });
+                        setSheetSelection({
+                          chosenId: sheet.sheet_id,
+                          forActiveId: activeSheetId,
+                          forSyncSeq: boardSyncSeq,
+                        });
                         setIsSheetMenuOpen(false);
                       }}
                       className="flex items-center gap-1.5 min-w-0 flex-1 text-left"
@@ -1123,6 +1236,7 @@ export const ChalkboardScratchpad: React.FC<ChalkboardScratchpadProps> = ({
 
         <button
           id="toggle-pen-mode-btn"
+          data-testid="chalkboard-pen-toggle-btn"
           type="button"
           onClick={() => {
             setDrawingMode((v) => !v);
@@ -1191,6 +1305,25 @@ export const ChalkboardScratchpad: React.FC<ChalkboardScratchpadProps> = ({
           <span className="inline-flex items-center gap-1.5 pl-2 pr-1 text-[11px] font-medium text-[var(--accent-ink)]">
             <span className="w-1.5 h-1.5 rounded-full bg-[var(--accent-ink)] animate-ping" />
             <span>{tx("Đang viết", "Live")}</span>
+          </span>
+        )}
+        {disciplineCategory && (
+          <span
+            title={tx("Phong cách bảng thích ứng theo ngành học", "Discipline-adapted board style")}
+            className="hidden sm:inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-[var(--surface-subtle)] border border-[var(--border-hairline)] text-[10px] font-medium text-[var(--ink-muted)]"
+          >
+            {isArgumentBoard ? (
+              <Scale className="w-2.5 h-2.5 text-[var(--accent-ink)]" strokeWidth={1.9} />
+            ) : (
+              <Sparkles className="w-2.5 h-2.5 text-[var(--accent-ink)]" strokeWidth={1.9} />
+            )}
+            <span>
+              {isArgumentBoard
+                ? tx("Lập luận & Trích dẫn", "Arguments & Citations")
+                : boardDisciplineStyle === "stem_symbolic"
+                  ? tx("Công thức & Mô phỏng", "Formulas & Simulation")
+                  : tx("Bảng tổng hợp", "Balanced Board")}
+            </span>
           </span>
         )}
       </div>
@@ -1307,7 +1440,10 @@ export const ChalkboardScratchpad: React.FC<ChalkboardScratchpadProps> = ({
             ctx.lineJoin = "round";
             isDrawingRef.current = true;
             if (inkTool !== "eraser") {
-              setInkSheets((prev) => ({ ...prev, [currentViewSheetId]: true }));
+              setInkSheets((prev) => ({
+                ...prev,
+                [currentViewSheetId]: (inkCommand?.seq ?? 0) + 1,
+              }));
             }
           }}
           onPointerMove={(e) => {
@@ -1389,10 +1525,15 @@ export const ChalkboardScratchpad: React.FC<ChalkboardScratchpadProps> = ({
                       {(lang === "en" && hookQuestion && isEnQuery(hookQuestion)) ||
                         (lang === "vi" && hookQuestion && !isEnQuery(hookQuestion))
                         ? hookQuestion
-                        : tx(
-                          `Điều gì quyết định bản chất của ${firstConcept}, và khi thông số thay đổi thì trạng thái sẽ biến thiên ra sao?`,
-                          `What governs ${firstConcept}, and how does its state transform as parameters vary?`
-                        )}
+                        : isArgumentBoard
+                          ? tx(
+                            `Luận điểm cốt lõi của ${firstConcept} là gì, và những dẫn chứng hoặc tình huống phản biện nào làm thay đổi kết luận?`,
+                            `What is the core thesis of ${firstConcept}, and which citations or counter-arguments reshape the conclusion?`
+                          )
+                          : tx(
+                            `Điều gì quyết định bản chất của ${firstConcept}, và khi thông số thay đổi thì trạng thái sẽ biến thiên ra sao?`,
+                            `What governs ${firstConcept}, and how does its state transform as parameters vary?`
+                          )}
                     </p>
                   </div>
 
@@ -1410,20 +1551,37 @@ export const ChalkboardScratchpad: React.FC<ChalkboardScratchpadProps> = ({
                   )}
 
                   <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 text-left pt-1">
-                    <button
-                      type="button"
-                      onClick={() => onSpawnBoardSimulation?.()}
-                      disabled={!onSpawnBoardSimulation}
-                      className="group p-4 rounded-2xl bg-[var(--surface-elevated)] hover:bg-[var(--accent-soft)] border border-[var(--border-hairline)] hover:border-[var(--accent-border)] transition-all space-y-1.5 disabled:opacity-45"
-                    >
-                      <div className="inline-flex items-center gap-1.5 text-xs font-bold text-[var(--ink-primary)] group-hover:text-[var(--accent-ink)]">
-                        <FlaskConical className="w-4 h-4 text-[var(--accent-ink)] shrink-0" strokeWidth={1.75} />
-                        <span>{tx("Chạm Mô phỏng trước", "Explore Simulation First")}</span>
-                      </div>
-                      <p className="text-[11px] text-[var(--ink-muted)] leading-relaxed">
-                        {tx("Kéo thanh trượt để thấy trực giác hình học trước khi học công thức.", "Adjust interactive sliders to build geometric intuition before formulas.")}
-                      </p>
-                    </button>
+                    {isArgumentBoard ? (
+                      <button
+                        type="button"
+                        onClick={() => onStartLesson?.()}
+                        disabled={!onStartLesson}
+                        className="group p-4 rounded-2xl bg-[var(--surface-elevated)] hover:bg-[var(--accent-soft)] border border-[var(--border-hairline)] hover:border-[var(--accent-border)] transition-all space-y-1.5 disabled:opacity-45"
+                      >
+                        <div className="inline-flex items-center gap-1.5 text-xs font-bold text-[var(--ink-primary)] group-hover:text-[var(--accent-ink)]">
+                          <Scale className="w-4 h-4 text-[var(--accent-ink)] shrink-0" strokeWidth={1.75} />
+                          <span>{tx("Sơ đồ Lập luận", "Explore Argument Map")}</span>
+                        </div>
+                        <p className="text-[11px] text-[var(--ink-muted)] leading-relaxed">
+                          {tx("Đối chiếu luận điểm, trích dẫn nguồn và tình huống phản biện.", "Compare claims, comparative citations, and counter-argument cases.")}
+                        </p>
+                      </button>
+                    ) : (
+                      <button
+                        type="button"
+                        onClick={() => onSpawnBoardSimulation?.()}
+                        disabled={!onSpawnBoardSimulation}
+                        className="group p-4 rounded-2xl bg-[var(--surface-elevated)] hover:bg-[var(--accent-soft)] border border-[var(--border-hairline)] hover:border-[var(--accent-border)] transition-all space-y-1.5 disabled:opacity-45"
+                      >
+                        <div className="inline-flex items-center gap-1.5 text-xs font-bold text-[var(--ink-primary)] group-hover:text-[var(--accent-ink)]">
+                          <FlaskConical className="w-4 h-4 text-[var(--accent-ink)] shrink-0" strokeWidth={1.75} />
+                          <span>{tx("Chạm Mô phỏng trước", "Explore Simulation First")}</span>
+                        </div>
+                        <p className="text-[11px] text-[var(--ink-muted)] leading-relaxed">
+                          {tx("Kéo thanh trượt để thấy trực giác hình học trước khi học công thức.", "Adjust interactive sliders to build geometric intuition before formulas.")}
+                        </p>
+                      </button>
+                    )}
 
                     <button
                       type="button"
@@ -1433,10 +1591,16 @@ export const ChalkboardScratchpad: React.FC<ChalkboardScratchpadProps> = ({
                     >
                       <div className="inline-flex items-center gap-1.5 text-xs font-bold">
                         <Play className="w-4 h-4 shrink-0" strokeWidth={2} />
-                        <span>{tx("Nghe Thầy giảng từng bước", "Step-by-Step Lesson")}</span>
+                        <span>
+                          {isArgumentBoard
+                            ? tx("Phân tích tình huống & Dẫn chứng", "Case & Argument Walkthrough")
+                            : tx("Nghe Thầy giảng từng bước", "Step-by-Step Lesson")}
+                        </span>
                       </div>
                       <p className="text-[11px] text-white/85 leading-relaxed">
-                        {tx("Dẫn dắt từng dòng biến đổi kết hợp giọng giảng trên bảng.", "Walk through derivations step by step with live chalkboard annotations.")}
+                        {isArgumentBoard
+                          ? tx("Dựng sơ đồ lập luận, trích dẫn đối chiếu và tình huống phản biện.", "Build argument flows, comparative citations, and counter-argument cases.")
+                          : tx("Dẫn dắt từng dòng biến đổi kết hợp giọng giảng trên bảng.", "Walk through derivations step by step with live chalkboard annotations.")}
                       </p>
                     </button>
 
@@ -1451,10 +1615,16 @@ export const ChalkboardScratchpad: React.FC<ChalkboardScratchpadProps> = ({
                     >
                       <div className="inline-flex items-center gap-1.5 text-xs font-bold text-[var(--ink-primary)]">
                         <Edit3 className="w-4 h-4 text-[var(--ink-primary)] shrink-0" strokeWidth={1.75} />
-                        <span>{tx("Tự nháp giải thử", "Try on Scratchpad")}</span>
+                        <span>
+                          {isArgumentBoard
+                            ? tx("Tự nháp phản biện", "Draft Counter-Argument")
+                            : tx("Tự nháp giải thử", "Try on Scratchpad")}
+                        </span>
                       </div>
                       <p className="text-[11px] text-[var(--ink-muted)] leading-relaxed">
-                        {tx("Tự gõ biểu thức hoặc viết bút tay để Thầy chấm ngay trên nháp.", "Write formulas or ink sketches for instant feedback from the Tutor.")}
+                        {isArgumentBoard
+                          ? tx("Ghi nhanh luận điểm phản biện hoặc dẫn chứng để Thầy góp ý ngay.", "Jot down your rebuttal or citation analysis for instant Tutor feedback.")
+                          : tx("Tự gõ biểu thức hoặc viết bút tay để Thầy chấm ngay trên nháp.", "Write formulas or ink sketches for instant feedback from the Tutor.")}
                       </p>
                     </button>
                   </div>
@@ -1536,9 +1706,16 @@ export const ChalkboardScratchpad: React.FC<ChalkboardScratchpadProps> = ({
                       )}
                     </div>
                     <div className="flex-1 min-w-0">
-                      <div className="p-4 rounded-2xl bg-[var(--surface-subtle)]/75 border border-transparent hover:border-[var(--border-hairline)] transition-all space-y-3">
+                      <div
+                        data-discipline-style={boardDisciplineStyle}
+                        className="p-4 rounded-2xl bg-[var(--surface-subtle)]/75 border border-transparent hover:border-[var(--border-hairline)] transition-all space-y-3"
+                      >
                       <div className="flex items-center gap-2 text-[11px] font-mono uppercase tracking-wider text-[var(--accent-ink)] font-semibold">
-                        <span>{tx("Sơ đồ khái niệm & Liên kết Neo4j", "Concept Map & Graph Links")}</span>
+                        <span>
+                          {isArgumentBoard
+                            ? tx("Sơ đồ Lập luận & Đối chiếu", "Argument & Evidence Map")
+                            : tx("Sơ đồ khái niệm & Liên kết Neo4j", "Concept Map & Graph Links")}
+                        </span>
                       </div>
 
                       <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-3 gap-2.5">
@@ -1651,6 +1828,7 @@ export const ChalkboardScratchpad: React.FC<ChalkboardScratchpadProps> = ({
               const wrapSpineRow = (inner: React.ReactNode) => (
                 <div
                   key={item.id}
+                  data-testid={`chalkboard-item-${item.id}`}
                   ref={(el) => {
                     itemRefs.current[item.id] = el;
                   }}
@@ -1706,6 +1884,7 @@ export const ChalkboardScratchpad: React.FC<ChalkboardScratchpadProps> = ({
                     item={item}
                     isActiveStep={isActiveStep}
                     isStreaming={isStreaming}
+                    disciplineStyle={boardDisciplineStyle}
                     onSelect={toggleCardSelection}
                     onAskStep={() => (onFocusStepInComposer ? onFocusStepInComposer(item) : onAskBoardElement(item))}
                   />
@@ -1778,6 +1957,7 @@ export const ChalkboardScratchpad: React.FC<ChalkboardScratchpadProps> = ({
                         latestValues={
                           simData.simulation_id ? latestWidgetValues[simData.simulation_id] : undefined
                         }
+                        paramSyncRequest={simParamSyncRequest}
                         onGenerateSimulation={() =>
                           onSpawnBoardSimulation?.(item.title || simData.title, item.id)
                         }
@@ -1819,7 +1999,11 @@ export const ChalkboardScratchpad: React.FC<ChalkboardScratchpadProps> = ({
 
               if (item.op === "pin_excerpt") {
                 const isStudentPin = item.source_kind === "student";
+                const isComparativeCitation =
+                  !isStudentPin &&
+                  (item.style === "citation_compare" || isArgumentBoard);
                 const locText = [
+                  item.source_label || "",
                   item.page_number ? `${tx("Tr.", "p.")} ${item.page_number}` : "",
                   item.section_ref || "",
                 ]
@@ -1841,8 +2025,18 @@ export const ChalkboardScratchpad: React.FC<ChalkboardScratchpadProps> = ({
                             : "bg-[var(--accent-soft)] text-[var(--accent-ink)]"
                             }`}
                         >
-                          <BookOpen className="w-3 h-3" strokeWidth={1.75} />
-                          <span>{isStudentPin ? tx("Đoạn em ghim hỏi", "Your Pinned Excerpt") : tx("Trích giáo trình", "Textbook Excerpt")}</span>
+                          {isComparativeCitation ? (
+                            <Quote className="w-3 h-3" strokeWidth={1.75} />
+                          ) : (
+                            <BookOpen className="w-3 h-3" strokeWidth={1.75} />
+                          )}
+                          <span>
+                            {isStudentPin
+                              ? tx("Đoạn em ghim hỏi", "Your Pinned Excerpt")
+                              : isComparativeCitation
+                                ? tx("Trích dẫn đối chiếu", "Comparative Citation")
+                                : tx("Trích giáo trình", "Textbook Excerpt")}
+                          </span>
                         </span>
                         {item.title && (
                           <span className="text-xs font-semibold text-[var(--ink-primary)] truncate">
@@ -2195,7 +2389,12 @@ export const ChalkboardScratchpad: React.FC<ChalkboardScratchpadProps> = ({
                     <div className="flex flex-wrap items-center justify-between gap-2">
                       <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-[var(--ink-primary)]">
                         <PenTool className="w-3.5 h-3.5 text-[var(--accent-ink)]" strokeWidth={1.75} />
-                        <span>{item.title || tx("Bài tập tương tác trên bảng", "Interactive Board Exercise")}</span>
+                        <span>
+                          {item.title ||
+                            (isArgumentBoard
+                              ? tx("Câu hỏi phân tích & phản biện", "Argument & Case Checkpoint")
+                              : tx("Bài tập tương tác trên bảng", "Interactive Board Exercise"))}
+                        </span>
                       </span>
                       {item.filled_correct ? (
                         <span className="inline-flex items-center gap-1 text-xs font-semibold text-emerald-600">
@@ -2270,7 +2469,9 @@ export const ChalkboardScratchpad: React.FC<ChalkboardScratchpadProps> = ({
                             }}
                             placeholder={
                               item.blank_placeholder ||
-                              tx("Nhập đáp án điền vào chỗ khuyết [?] hoặc lời giải ngắn...", "Type your answer for [?] or a short solution...")
+                              (isArgumentBoard
+                                ? tx("Nhập lập luận hoặc phương án phản biện của em...", "Enter your argument or counter-case choice...")
+                                : tx("Nhập đáp án điền vào chỗ khuyết [?] hoặc lời giải ngắn...", "Type your answer for [?] or a short solution..."))
                             }
                             className="flex-1 min-w-[180px] bg-[var(--surface-elevated)] border border-[var(--border-strong)] rounded-xl px-3 py-1.5 text-xs text-[var(--ink-primary)] placeholder-[var(--ink-muted)] focus:outline-none focus:border-[var(--accent-ring)]"
                           />
@@ -2311,20 +2512,35 @@ export const ChalkboardScratchpad: React.FC<ChalkboardScratchpadProps> = ({
 
               const isBridge = item.tone === "bridge";
               const isWarn = item.tone === "warning";
+              const isCounterArg =
+                item.tone === "counterargument" ||
+                item.tone === "rebuttal" ||
+                item.style === "counter_argument";
+              const isCaseStudy = item.tone === "case_study" || item.style === "case";
+              const isCitationNote = item.tone === "citation";
               return wrapSpineRow(
                 <div
                   onClick={toggleCardSelection}
+                  data-note-tone={item.tone || "default"}
                   className={`group p-3.5 rounded-2xl border cursor-pointer text-xs flex items-start gap-2.5 transition-all ${isWarn
                     ? "bg-rose-500/10 border-rose-500/35 text-rose-700"
-                    : isBridge
-                      ? "bg-amber-500/10 border-amber-500/35 text-amber-800"
-                      : isElevated
-                        ? "bg-[var(--surface-elevated)] border-[var(--accent-ring)]/40 shadow-[var(--active-card-shadow)] text-[var(--ink-primary)]"
-                        : "bg-transparent border-transparent hover:bg-[var(--surface-subtle)]/70 text-[var(--ink-primary)]"
+                    : isCounterArg
+                      ? "bg-amber-500/10 border-amber-500/40 text-amber-900"
+                      : isCaseStudy || isCitationNote
+                        ? "bg-[var(--accent-soft)]/50 border-[var(--accent-border)] text-[var(--ink-primary)]"
+                        : isBridge
+                          ? "bg-amber-500/10 border-amber-500/35 text-amber-800"
+                          : isElevated
+                            ? "bg-[var(--surface-elevated)] border-[var(--accent-ring)]/40 shadow-[var(--active-card-shadow)] text-[var(--ink-primary)]"
+                            : "bg-transparent border-transparent hover:bg-[var(--surface-subtle)]/70 text-[var(--ink-primary)]"
                     }`}
                 >
                   {isWarn ? (
                     <AlertTriangle className="w-4 h-4 text-rose-600 shrink-0 mt-0.5" strokeWidth={1.75} />
+                  ) : isCounterArg ? (
+                    <Scale className="w-4 h-4 text-amber-700 shrink-0 mt-0.5" strokeWidth={1.75} />
+                  ) : isCitationNote ? (
+                    <Quote className="w-4 h-4 text-[var(--accent-ink)] shrink-0 mt-0.5" strokeWidth={1.75} />
                   ) : (
                     <Lightbulb className="w-4 h-4 text-[var(--accent-ink)] shrink-0 mt-0.5" strokeWidth={1.75} />
                   )}
@@ -2334,6 +2550,21 @@ export const ChalkboardScratchpad: React.FC<ChalkboardScratchpadProps> = ({
                         {item.source_kind === "student" && (
                           <span className="text-[11px] px-2 py-0.5 rounded-full bg-[var(--accent-soft)] text-[var(--accent-ink)] font-semibold">
                             {tx("Nháp của em", "My Scratchpad")}
+                          </span>
+                        )}
+                        {isCounterArg && (
+                          <span className="text-[10.5px] px-2 py-0.5 rounded-full bg-amber-500/20 text-amber-900 font-semibold">
+                            {tx("Tình huống phản biện", "Counter-Argument Case")}
+                          </span>
+                        )}
+                        {isCaseStudy && (
+                          <span className="text-[10.5px] px-2 py-0.5 rounded-full bg-[var(--accent-soft)] text-[var(--accent-ink)] font-semibold">
+                            {tx("Tình huống thực tiễn", "Case Study")}
+                          </span>
+                        )}
+                        {isCitationNote && (
+                          <span className="text-[10.5px] px-2 py-0.5 rounded-full bg-[var(--accent-soft)] text-[var(--accent-ink)] font-semibold">
+                            {tx("Dẫn chứng học thuật", "Citation Evidence")}
                           </span>
                         )}
                         {item.title && <span>{item.title}</span>}

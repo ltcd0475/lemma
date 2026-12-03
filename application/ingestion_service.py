@@ -27,6 +27,7 @@ class IngestionService:
         entity_resolver: Optional[Any] = None,
         asset_store: Optional[Any] = None,
         progress_callback: Optional[Callable[[dict[str, Any]], None]] = None,
+        on_job_update: Optional[Callable[[dict[str, Any]], None]] = None,
     ):
         self.vector_store = vector_store
         self.graph_store = graph_store
@@ -39,8 +40,11 @@ class IngestionService:
             llm_service=llm_service,
         )
         self.progress_callback = progress_callback
+        self.on_job_update = on_job_update
         self._jobs_lock = threading.Lock()
         self._jobs: dict[str, dict[str, Any]] = {}
+        self._samples_lock = threading.Lock()
+        self._extracted_text_samples: dict[str, tuple[str, int, int]] = {}
 
     @staticmethod
     def _strip_context_prefix(text: str) -> str:
@@ -946,6 +950,102 @@ class IngestionService:
         canonical_toc = self._build_canonical_toc(final_document, toc_tree)
         return final_document, canonical_toc
 
+    def _get_samples_lock(self) -> threading.Lock:
+        lock = getattr(self, "_samples_lock", None)
+        if lock is None:
+            lock = threading.Lock()
+            self._samples_lock = lock
+        return lock
+
+    def _get_extracted_text_samples_store(self) -> dict[str, tuple[str, int, int]]:
+        store = getattr(self, "_extracted_text_samples", None)
+        if store is None:
+            store = {}
+            self._extracted_text_samples = store
+        return store
+
+    @classmethod
+    def _build_extracted_text_sample(
+        cls,
+        sections: Any,
+        *,
+        max_chars: int = 16000,
+    ) -> tuple[str, int, int]:
+        if isinstance(sections, list):
+            sec_list = [s for s in sections if isinstance(s, dict)]
+            parts: list[str] = []
+            total_len = 0
+            max_page = 0
+            for sec in sec_list:
+                meta = sec.get("metadata") or {}
+                end_p = meta.get("end_page") or meta.get("start_page") or 0
+                try:
+                    max_page = max(max_page, int(end_p or 0))
+                except (TypeError, ValueError):
+                    pass
+                raw_pc = str(sec.get("page_content") or "").strip()
+                clean_pc = cls._strip_context_prefix(raw_pc) or raw_pc
+                if clean_pc and total_len < max_chars:
+                    remaining = max_chars - total_len
+                    snippet = clean_pc[:remaining]
+                    parts.append(snippet)
+                    total_len += len(snippet) + 2
+            sample_text = "\n\n".join(parts).strip()[:max_chars]
+            return sample_text, max_page, len(sec_list)
+
+        md = str(getattr(sections, "markdown_content", "") or "").strip()[:max_chars]
+        try:
+            p_cnt = max(0, int(getattr(sections, "page_count", 0) or 0))
+        except (TypeError, ValueError):
+            p_cnt = 0
+        return md, p_cnt, 0
+
+    def _store_extracted_text_sample(
+        self,
+        file_name: str,
+        final_document: Any,
+    ) -> tuple[str, int, int]:
+        clean_name = str(file_name or "").strip()
+        sample = self._build_extracted_text_sample(final_document)
+        if clean_name:
+            with self._get_samples_lock():
+                self._get_extracted_text_samples_store()[clean_name] = sample
+        return sample
+
+    def get_extracted_text_sample(self, file_name: str) -> tuple[str, int, int]:
+        """Return bounded (sample_text, page_count, section_count) captured during structure extraction."""
+        clean_name = str(file_name or "").strip()
+        if not clean_name:
+            return ("", 0, 0)
+        with self._get_samples_lock():
+            entry = self._get_extracted_text_samples_store().get(clean_name)
+        if isinstance(entry, tuple) and len(entry) == 3:
+            return (str(entry[0] or ""), max(0, int(entry[1] or 0)), max(0, int(entry[2] or 0)))
+        return ("", 0, 0)
+
+    @staticmethod
+    def _build_ingestion_mode_config(request: IngestDocumentRequest) -> dict[str, Any]:
+        """Normalize depth_choice / ingestion_config while always enabling full background figure/DAG extraction."""
+        raw_cfg = dict(getattr(request, "ingestion_config", None) or {})
+        raw_depth = str(
+            getattr(request, "depth_choice", None)
+            or raw_cfg.get("depth_choice")
+            or "deep"
+        ).strip().lower()
+        depth_choice = "express" if raw_depth == "express" else "deep"
+        raw_override = getattr(request, "discipline_override", None) or raw_cfg.get("discipline_override")
+        clean_override = str(raw_override).strip().lower() if raw_override else None
+        return {
+            **raw_cfg,
+            "depth_choice": depth_choice,
+            "discipline_override": clean_override,
+            "auto_detect_discipline": bool(raw_cfg.get("auto_detect_discipline", True)),
+            # R1: always silently extract full visual figures & DAG in background for 0s Express <-> Deep switch
+            "extract_visual_figures": True,
+            "build_full_dag": True,
+            "preserve_raw_chunks": bool(raw_cfg.get("preserve_raw_chunks", True)),
+        }
+
     def _snapshot_job_status(self, file_name: str) -> dict[str, Any]:
         with self._jobs_lock:
             job = self._jobs.get(file_name)
@@ -957,39 +1057,76 @@ class IngestionService:
                 "total": 0,
                 "percent": 100.0,
                 "sections": {},
+                "bg_extraction_status": "idle",
+                "bg_extraction_progress": 100.0,
+                "deep_ready": False,
             }
         with job["lock"]:
             total = int(job["total"])
             completed = int(job["completed"])
-            pct = round((completed / max(1, total)) * 100.0, 1) if total > 0 else 100.0
+            raw_status = str(job["status"])
+            if total > 0:
+                pct = round((completed / max(1, total)) * 100.0, 1)
+            elif raw_status in {"error", "cancelled"}:
+                pct = 0.0
+            else:
+                pct = 100.0
+            bg_status = (
+                "completed"
+                if raw_status == "completed"
+                else ("processing" if raw_status == "processing" else ("pending" if raw_status == "pending" else "idle"))
+            )
+            deep_ready = bool(job.get("deep_ready", raw_status == "completed")) and raw_status == "completed"
             return {
                 "file_name": file_name,
-                "status": str(job["status"]),
+                "course_id": str(job.get("course_id") or ""),
+                "depth_choice": str(job.get("depth_choice") or "deep"),
+                "status": raw_status,
                 "completed": completed,
                 "total": total,
                 "percent": pct,
                 "sections": dict(job["section_states"]),
                 "active_section": job.get("active_section", ""),
                 "error": job.get("error"),
+                "bg_extraction_status": bg_status,
+                "bg_extraction_progress": pct,
+                "deep_ready": deep_ready,
             }
 
     def get_ingestion_status(self, file_name: str) -> dict[str, Any]:
         """Return live background enrichment status for a document."""
         return self._snapshot_job_status(file_name)
 
-    def cancel_job(self, file_name: str) -> None:
-        """Signal any running background enrichment worker for a deleted document to stop."""
+    def cancel_job(self, file_name: str, *, remove: bool = False) -> None:
+        """Signal any running background enrichment worker for a document to stop."""
         with self._jobs_lock:
-            job = self._jobs.pop(file_name, None)
+            job = self._jobs.pop(file_name, None) if remove else self._jobs.get(file_name)
         if job is not None:
             job["cancelled"].set()
+            with job["lock"]:
+                if str(job.get("status") or "").lower() in {"processing", "pending", "queued", "active"}:
+                    job["status"] = "cancelled"
+                    job["deep_ready"] = False
+                for ev in (job.get("section_events") or {}).values():
+                    ev.set()
+            if not remove:
+                self._emit_progress(file_name)
+        clean_name = str(file_name or "").strip()
+        if clean_name:
+            with self._get_samples_lock():
+                self._get_extracted_text_samples_store().pop(clean_name, None)
 
     def _emit_progress(self, file_name: str, extra: Optional[dict[str, Any]] = None) -> None:
-        if not self.progress_callback:
-            return
         payload = self._snapshot_job_status(file_name)
         if extra:
             payload.update(extra)
+        if callable(getattr(self, "on_job_update", None)):
+            try:
+                self.on_job_update(payload)
+            except Exception as exc:
+                print(f"[IngestionService] Job update hook warning: {exc}")
+        if not self.progress_callback:
+            return
         try:
             self.progress_callback({"type": "INGESTION_PROGRESS", "payload": payload})
         except Exception as exc:
@@ -1110,12 +1247,14 @@ class IngestionService:
 
             with job["lock"]:
                 job["status"] = "cancelled" if job["cancelled"].is_set() else "completed"
+                job["deep_ready"] = job["status"] == "completed"
                 for ev in job["section_events"].values():
                     ev.set()
             self._emit_progress(file_name)
         except Exception as exc:
             with job["lock"]:
                 job["status"] = "error"
+                job["deep_ready"] = False
                 job["error"] = str(exc)
                 for ev in job["section_events"].values():
                     ev.set()
@@ -1134,8 +1273,10 @@ class IngestionService:
         if not request.content or not request.content.strip():
             raise ValueError("Document content cannot be empty")
 
-        self.cancel_job(request.file_name)
+        self.cancel_job(request.file_name, remove=True)
+        mode_cfg = self._build_ingestion_mode_config(request)
         final_document, canonical_toc = self._extract_structure(request)
+        self._store_extracted_text_sample(request.file_name, final_document)
         self.graph_store.save_table_of_contents(request.file_name, canonical_toc)
 
         section_states: dict[str, str] = {}
@@ -1168,6 +1309,10 @@ class IngestionService:
         job: dict[str, Any] = {
             "lock": threading.Lock(),
             "cancelled": threading.Event(),
+            "course_id": str(getattr(request, "course_id", "") or "").strip(),
+            "user_id": str(getattr(request, "user_id", "guest_01") or "guest_01"),
+            "depth_choice": mode_cfg["depth_choice"],
+            "ingestion_config": mode_cfg,
             "pending_indices": list(range(len(final_document))),
             "section_names": [
                 str((sec.get("metadata") or {}).get("Section") or "Unknown")
@@ -1178,6 +1323,7 @@ class IngestionService:
             "total": len(final_document),
             "completed": 0,
             "status": "processing" if final_document else "completed",
+            "deep_ready": not bool(final_document),
             "active_section": "",
         }
         with self._jobs_lock:
@@ -1240,6 +1386,7 @@ class IngestionService:
                 message=f"Analyzing document structure: {request.file_name}",
             )
             final_document, canonical_toc = self._extract_structure(request)
+            self._store_extracted_text_sample(request.file_name, final_document)
 
             yield ApplicationEvent(
                 kind=EventKind.STATUS,

@@ -1,13 +1,13 @@
 import copy
 import json
 import re
-import threading
 import time
 import uuid
 from typing import Any, Dict, Iterable, List, Optional
 
 from core.evidence_guard import persist_verified_misconception, verify_literal_evidence
 from core.i18n import normalize_lang, resolve_qa_response_lang, tr, tutor_language_rule
+from application.discipline_profiler import format_discipline_pedagogy_block
 from application.syllabus_merger import CourseSyllabusBuilder
 from runtime.protocols import (
     StreamingBeatExtractor,
@@ -25,6 +25,8 @@ from runtime.protocols import (
     normalize_board_action,
     parse_json_list,
     parse_json_object,
+    scope_telemetry_for_course as _scope_telemetry_for_course,
+    strip_markdown_fences,
     summarize_board_state_for_prompt,
     visual_action_to_board_action,
 )
@@ -34,16 +36,31 @@ from runtime.react_tools import (
     ReActToolExecutor,
     check_math_equivalence,
 )
+from runtime.telemetry_observer import summarize_telemetry_for_prompt
+from runtime.ui_action_bus import normalize_ui_action
 
 
 def _parse_concept_list(raw: Any) -> List[str]:
-    """Normalize either a list or comma-separated string of concept names."""
+    """Normalize either a list or comma-separated/JSON-array string of concept names."""
     if not raw:
         return []
-    items = raw if isinstance(raw, (list, tuple, set)) else str(raw).split(",")
+    if isinstance(raw, (list, tuple, set)):
+        items: Iterable[Any] = raw
+    else:
+        raw_str = str(raw).strip()
+        if raw_str.startswith("["):
+            try:
+                parsed = json.loads(raw_str)
+                items = parsed if isinstance(parsed, list) else raw_str.split(",")
+            except Exception:
+                items = raw_str.split(",")
+        else:
+            items = raw_str.split(",")
     result: List[str] = []
     seen = set()
     for item in items:
+        if item is None:
+            continue
         clean = str(item).strip()
         if clean and clean not in seen:
             seen.add(clean)
@@ -198,6 +215,7 @@ class SupportAgent:
         visual_figures: Optional[List[Dict[str, Any]]] = None,
         board_context: Optional[Dict[str, Any]] = None,
         focused_element_id: str = "",
+        workspace_telemetry: Optional[Dict[str, Any]] = None,
     ) -> str:
         safe_macro = (macro_context[:3000] + "...[truncated]") if macro_context and len(macro_context) > 3000 else (macro_context or "EMPTY")
         safe_micro = (micro_context[:1000] + "...[truncated]") if micro_context and len(micro_context) > 1000 else (micro_context or "EMPTY")
@@ -207,6 +225,7 @@ class SupportAgent:
         safe_raw = json.dumps(raw_details[:3], ensure_ascii=False) if raw_details else "NONE"
         safe_widget = json.dumps(widget_state, ensure_ascii=False) if widget_state else ""
         safe_board = summarize_board_state_for_prompt(board_context) if board_context else ""
+        safe_telemetry = summarize_telemetry_for_prompt(workspace_telemetry)
         safe_figures = (
             json.dumps(
                 [
@@ -232,6 +251,8 @@ class SupportAgent:
             extra_sections += f"\n\n[ACTIVE VISUAL FIGURES (active={figure_id or 'auto'})]:\n{safe_figures}"
         if safe_widget:
             extra_sections += f"\n\n[LIVE SIMULATION WIDGET STATE]:\n{safe_widget}"
+        if safe_telemetry:
+            extra_sections += f"\n\n[LIVE WORKSPACE TELEMETRY]:\n{safe_telemetry}"
 
         return f"""
         [SEMANTIC MEMORY (Qdrant)]:
@@ -279,11 +300,34 @@ class SupportAgent:
         target_section: str = "",
         user_id: str = "guest_01",
         language: str = "vi",
+        workspace_telemetry: Optional[Dict[str, Any]] = None,
+        discipline_profile: Optional[Dict[str, Any]] = None,
+        course_id: str = "",
     ) -> Iterable[Dict[str, Any]]:
         """Stream Q&A prose token-by-token while extracting [[TOOL_CALL:{...}]], [[BOARD:{...}]], [[VISUAL:{...}]], and [[VERIFIED:{...}]]."""
         ui_lang = normalize_lang(language)
         eff_lang = resolve_qa_response_lang(query, ui_lang)
         lang_rule = tutor_language_rule(ui_lang, allow_query_override=True, effective_lang=eff_lang)
+        eff_cid = str(
+            course_id
+            or (target_file[len("course::"):] if str(target_file or "").startswith("course::") else "")
+            or ""
+        ).strip()
+        if isinstance(workspace_telemetry, dict) and workspace_telemetry:
+            workspace_telemetry = _scope_telemetry_for_course(workspace_telemetry, eff_cid)
+        wt_cid = str(workspace_telemetry.get("course_id") or "").strip() if isinstance(workspace_telemetry, dict) else ""
+        eff_disc_prof = discipline_profile or (
+            {"category": str(workspace_telemetry["discipline_category"]).strip().lower()}
+            if isinstance(workspace_telemetry, dict)
+            and workspace_telemetry.get("discipline_category")
+            and (not wt_cid or not eff_cid or wt_cid == eff_cid)
+            else None
+        )
+        pedagogy_block = (
+            format_discipline_pedagogy_block(eff_disc_prof, lang=eff_lang)
+            if not is_course_trunk
+            else ""
+        )
 
         if is_course_trunk:
             board_context = None
@@ -354,8 +398,9 @@ class SupportAgent:
             ""
             if is_course_trunk
             else (
-                "- Whenever writing an equation, derivation step, flowchart, table row, or note onto the RIGHT Chalkboard, "
-                f'emit inline [[BOARD:{{"op":"write_eq"|"transform_eq"|"fill_blank"|"note"|"emphasize"|"strike_out"|"add_node"|"connect","id":"...","latex":"...","narration":"{narr_ph}","text":"..."}}]]'
+                "- Whenever writing an equation, plot, diagram, citation excerpt, simulation, table row, or note onto the RIGHT Chalkboard, "
+                'emit inline [[BOARD:{"op":"write_eq"|"transform_eq"|"plot_math"|"diagram_flow"|"pin_excerpt"|"pin_simulation"|"fill_blank"|"note"|"emphasize"|"strike_out"|"add_node"|"connect"|"trace_step","id":"...",'
+                f'"latex":"...","narration":"{narr_ph}","text":"..."}}]]'
                 + (
                     f' (prefer "insert_after":"{focused_element_id}")' if focused_element_id else ""
                 )
@@ -386,6 +431,14 @@ class SupportAgent:
             '[[VISUAL:{"action":"spotlight"|"draw_arrow","figure_id":"<figure_id>","box_2d":[ymin,xmin,ymax,xmax],"label":"..."}]].\n'
             "- ONLY if the learner clearly proves mastery of an unlearned concept from [GRAPH CONTEXT]/[MICRO CONTEXT], "
             'emit [[VERIFIED:{"concepts":["Exact Concept Name"]}]] at the very end.'
+            "\n- [UI ACTION BUS PROTOCOL]: To control Lemma's workspace UI (tabs, PDF/reader navigation & highlight, graph node focus, quiz/FSRS/simulation, depth/theme/language, or course discipline/project), "
+            'emit inline [[UI_ACTION:{"op":"<op>","params":{...},"label":"<short label>","reason":"<why>"}]]. '
+            "Course-level Tier-1 auto-undo ops (execute immediately with 1-tap UIActionUndoBar rollback): "
+            'set_depth_mode ({"depth_mode":"deep"|"express","course_id"?:...}), '
+            'set_course_discipline ({"category":"stem_theoretical"|"computer_science"|"engineering_applied"|"natural_sciences"|"medicine_biology"|"economics_finance"|"social_sciences"|"humanities_law"|"general"|null,"course_id"?:...}), '
+            'set_course_project ({"enabled":true|false,"selection_mode"?:"suggested"|"custom"|"none","suggestion_id"?:...,"custom_title"?:...,"custom_summary"?:...,"course_id"?:...} — NEVER emit enabled=true with selection_mode="none"). '
+            "Safe navigation/view ops auto-execute with 1-tap Undo; destructive/overwrite ops ALWAYS require learner confirmation."
+            + pedagogy_block
             + course_trunk_rule
             + exercise_rule
             + react_tool_rule
@@ -403,6 +456,7 @@ class SupportAgent:
             visual_figures=visual_figures,
             board_context=board_context,
             focused_element_id=focused_element_id,
+            workspace_telemetry=workspace_telemetry,
         )
 
         clean_img = str(annotated_image_b64 or "").strip()
@@ -464,9 +518,19 @@ class SupportAgent:
         raw_parts: List[str] = []
         board_actions: List[Dict[str, Any]] = []
         visual_actions: List[Dict[str, Any]] = []
+        ui_actions: List[Dict[str, Any]] = []
+        pending_ui_actions: List[Dict[str, Any]] = []
         verified_concepts: List[str] = []
         emitted_prose_chars = 0
         seen_tool_sigs: set[str] = set()
+
+        def _flush_pending_ui_actions() -> List[Dict[str, Any]]:
+            flushed: List[Dict[str, Any]] = []
+            while pending_ui_actions:
+                norm_ui = pending_ui_actions.pop(0)
+                ui_actions.append(norm_ui)
+                flushed.append({"type": "ui_action", "ui_action": norm_ui})
+            return flushed
         tool_ctx = {
             "user_id": user_id,
             "target_file": target_file,
@@ -495,6 +559,7 @@ class SupportAgent:
                     ev_type = ev.get("type")
                     if ev_type == "escalate_global":
                         if allow_escalate and emitted_prose_chars <= 24:
+                            pending_ui_actions.clear()
                             yield ev
                             return
                         continue
@@ -508,6 +573,9 @@ class SupportAgent:
                         continue
                     if ev_type == "token_delta":
                         emitted_prose_chars += len(str(ev["content"]).strip())
+                        if allow_escalate and emitted_prose_chars > 24 and pending_ui_actions:
+                            for flushed_ev in _flush_pending_ui_actions():
+                                yield flushed_ev
                         yield {"type": "token_delta", "content": ev["content"]}
                     elif ev_type == "board_action":
                         act = _route_board(ev["board_action"])
@@ -526,6 +594,19 @@ class SupportAgent:
                         for c in ev.get("concepts") or []:
                             if c not in verified_concepts:
                                 verified_concepts.append(c)
+                    elif ev_type == "ui_action":
+                        norm_ui = normalize_ui_action(
+                            ev.get("ui_action"),
+                            idx=len(ui_actions) + len(pending_ui_actions) + 1,
+                            workspace_telemetry=workspace_telemetry,
+                            board_context=board_context,
+                        )
+                        if norm_ui is not None:
+                            if allow_escalate and emitted_prose_chars <= 24:
+                                pending_ui_actions.append(norm_ui)
+                            else:
+                                ui_actions.append(norm_ui)
+                                yield {"type": "ui_action", "ui_action": norm_ui}
                 if pending_tool_call is not None:
                     break
 
@@ -563,13 +644,34 @@ class SupportAgent:
                 ev_type = ev.get("type")
                 if ev_type == "escalate_global":
                     if allow_escalate and emitted_prose_chars <= 24:
+                        pending_ui_actions.clear()
                         yield ev
                         return
                     continue
                 if ev_type == "token_delta":
+                    emitted_prose_chars += len(str(ev["content"]).strip())
+                    if allow_escalate and emitted_prose_chars > 24 and pending_ui_actions:
+                        for flushed_ev in _flush_pending_ui_actions():
+                            yield flushed_ev
                     yield {"type": "token_delta", "content": ev["content"]}
+                elif ev_type == "ui_action":
+                    norm_ui = normalize_ui_action(
+                        ev.get("ui_action"),
+                        idx=len(ui_actions) + len(pending_ui_actions) + 1,
+                        workspace_telemetry=workspace_telemetry,
+                        board_context=board_context,
+                    )
+                    if norm_ui is not None:
+                        if allow_escalate and emitted_prose_chars <= 24:
+                            pending_ui_actions.append(norm_ui)
+                        else:
+                            ui_actions.append(norm_ui)
+                            yield {"type": "ui_action", "ui_action": norm_ui}
             raw_parts.extend(step_chunks)
             break
+
+        for flushed_ev in _flush_pending_ui_actions():
+            yield flushed_ev
 
         full_raw = clean_think_tags("".join(raw_parts))
         directives = extract_professor_directives(full_raw)
@@ -584,13 +686,21 @@ class SupportAgent:
                 if bid in narration_by_id and not str(b.get("narration") or "").strip():
                     board_actions[idx] = {**b, "narration": narration_by_id[bid]}
 
-        clean_md = directives["clean_markdown"] or full_raw
+        had_directive_tags = bool(ui_actions) or any(
+            m in full_raw for m in StreamingBeatExtractor._TAG_MARKERS
+        )
+        base_clean_md = (
+            directives["clean_markdown"]
+            if (directives["clean_markdown"] or had_directive_tags)
+            else full_raw
+        )
+        clean_md = base_clean_md
         if wants_exercise and not any(b.get("op") == "fill_blank" for b in board_actions):
             fallback_blank = self._build_exercise_safety_net(clean_md)
             if fallback_blank is not None:
                 board_actions.append(fallback_blank)
                 yield {"type": "board_action", "board_action": fallback_blank}
-                if clean_md == (directives["clean_markdown"] or full_raw):
+                if clean_md == base_clean_md:
                     clean_md = tr(
                         eff_lang,
                         "Thầy vừa ghi đề bài tập lên **Bảng nháp bên phải**. Em điền đáp án ngay trên bảng hoặc trao đổi từng bước với Thầy bên khung chat nhé!",
@@ -603,6 +713,7 @@ class SupportAgent:
             "verified_concepts": verified_concepts,
             "board_actions": board_actions,
             "visual_actions": visual_actions,
+            "ui_actions": ui_actions,
         }
 
     def summarize_turn(self, query: str, answer: str) -> str:
@@ -648,11 +759,30 @@ class SupportAgent:
         is_course_trunk: bool = False,
         is_global_hub: bool = False,
         language: str = "vi",
+        workspace_telemetry: Optional[Dict[str, Any]] = None,
+        discipline_profile: Optional[Dict[str, Any]] = None,
+        course_id: str = "",
+        target_file: str = "",
     ) -> dict:
         ui_lang = normalize_lang(language)
         eff_lang = resolve_qa_response_lang(query, ui_lang)
         lang_rule = tutor_language_rule(ui_lang, allow_query_override=True, effective_lang=eff_lang)
         lang_word = "English" if eff_lang == "en" else "Vietnamese"
+        eff_cid = str(
+            course_id
+            or (target_file[len("course::"):] if str(target_file or "").startswith("course::") else "")
+            or ""
+        ).strip()
+        if isinstance(workspace_telemetry, dict) and workspace_telemetry:
+            workspace_telemetry = _scope_telemetry_for_course(workspace_telemetry, eff_cid)
+        wt_cid = str(workspace_telemetry.get("course_id") or "").strip() if isinstance(workspace_telemetry, dict) else ""
+        eff_disc_prof = discipline_profile or (
+            {"category": str(workspace_telemetry["discipline_category"]).strip().lower()}
+            if isinstance(workspace_telemetry, dict)
+            and workspace_telemetry.get("discipline_category")
+            and (not wt_cid or not eff_cid or wt_cid == eff_cid)
+            else None
+        )
 
         if is_global_hub:
             is_course_trunk = True
@@ -713,20 +843,26 @@ class SupportAgent:
                 f'Grade it in "response" in {lang_word} and emit either emphasize(target_id="{blank_id}", color="emerald", label="<ans>") + step-by-step write_eq/transform_eq(insert_after="{blank_id}", narration="...") '
                 f'if correct, or strike_out(target_id="{blank_id}", reason="<mistake reason>") + hint note(insert_after="{blank_id}") if incorrect.'
             )
+        pedagogy_instruction = (
+            "\n        " + format_discipline_pedagogy_block(eff_disc_prof, lang=eff_lang).strip().replace("\n", "\n        ")
+            if (eff_disc_prof and not is_course_trunk)
+            else ""
+        )
         system_prompt = (
             "You are an Expert Academic Mentor sharing a split-screen classroom (LEFT chat + RIGHT Chalkboard).\n        "
             + lang_rule.replace("\n", "\n        ")
         ) + """
         You have access to [SEMANTIC MEMORY] (related past Q&A summaries) and [RECENT HISTORY] (latest chat context).
         If you need the exact full-text details of a past conversation to answer, return:
-        {"action": "fetch_raw", "turn_ids": ["turn_id_1", ...]}""" + escalate_instruction + course_trunk_instruction + exercise_instruction + """
+        {"action": "fetch_raw", "turn_ids": ["turn_id_1", ...]}""" + escalate_instruction + course_trunk_instruction + exercise_instruction + pedagogy_instruction + """
 
         Otherwise, answer the question using the available context (including any annotated figure image, chalkboard JSON state, or live simulation slider state).
         If the student confirms they already know a concept from outside or clearly demonstrates mastery of any concept from [GRAPH CONTEXT] or [MICRO CONTEXT], include "verified_concepts": ["Exact Concept Name"] in your JSON output.
         If [ACTIVE VISUAL FIGURES] or an annotated image is provided and pointing to regions helps explain, optionally include "visual_actions": [{"action": "spotlight"|"draw_arrow", "figure_id": "<figure_id>", "box_2d": [ymin,xmin,ymax,xmax], "from_box": [ymin,xmin,ymax,xmax], "to_box": [ymin,xmin,ymax,xmax], "label": "..."}] using 0..1000 coordinates.
-        If [CURRENT BOARD STATE] is provided (or the student clicked/pinned a focused board element) and writing/inserting a clarifying derivation step, interactive `fill_blank` exercise, or note directly on the right Chalkboard helps explain, include "board_actions": [{"op": "write_eq"|"transform_eq"|"fill_blank"|"note"|"emphasize"|"strike_out"|"add_node"|"connect"|"pin_excerpt"|"pin_figure", "id": "...", "insert_after": "<focused_element_id>", "latex": "...", "narration": "1-2 concise sentences explaining this line", "text": "...", "markdown": "...", "reason": "..."}].
+        If [CURRENT BOARD STATE] is provided (or the student clicked/pinned a focused board element) and writing/inserting a clarifying derivation step, diagram, citation excerpt, interactive `fill_blank` exercise, or note directly on the right Chalkboard helps explain, include "board_actions": [{"op": "write_eq"|"transform_eq"|"plot_math"|"diagram_flow"|"pin_excerpt"|"pin_simulation"|"fill_blank"|"note"|"emphasize"|"strike_out"|"add_node"|"connect"|"trace_step"|"pin_figure", "id": "...", "insert_after": "<focused_element_id>", "latex": "...", "narration": "1-2 concise sentences explaining this line", "text": "...", "markdown": "...", "reason": "..."}].
+        [UI ACTION BUS PROTOCOL]: To drive Lemma UI controls (tabs, PDF/reader navigation, graph node selection, quiz/FSRS/simulation, depth/theme/language, or course discipline/project), optionally include "ui_actions": [{"op": "<op>", "params": {}, "label": "...", "reason": "..."}]. Course-level Tier-1 auto-undo ops (1-tap UIActionUndoBar rollback): set_depth_mode ({"depth_mode":"deep"|"express","course_id"?:...}), set_course_discipline ({"category":"stem_theoretical"|"computer_science"|"engineering_applied"|"natural_sciences"|"medicine_biology"|"economics_finance"|"social_sciences"|"humanities_law"|"general"|null,"course_id"?:...}), set_course_project ({"enabled":true|false,"selection_mode"?:"suggested"|"custom"|"none","suggestion_id"?:...,"custom_title"?:...,"custom_summary"?:...,"course_id"?:...} — NEVER enabled=true with selection_mode="none"). Safe navigation ops auto-execute with 1-tap Undo; destructive/overwrite ops ALWAYS require learner confirmation.
         Output strictly valid JSON:
-        {"action": "answer", "response": "Your detailed explanation...", "verified_concepts": [], "visual_actions": [], "board_actions": []}
+        {"action": "answer", "response": "Your detailed explanation...", "verified_concepts": [], "visual_actions": [], "board_actions": [], "ui_actions": []}
         """
 
         human_prompt = self._build_qa_human_prompt(
@@ -742,6 +878,7 @@ class SupportAgent:
             visual_figures=visual_figures,
             board_context=board_context,
             focused_element_id=focused_element_id,
+            workspace_telemetry=workspace_telemetry,
         )
 
         messages = [("system", system_prompt), ("human", human_prompt)]
@@ -767,10 +904,62 @@ class SupportAgent:
                 response = self.llm.invoke(messages)
             content = clean_think_tags(coerce_text_content(response))
 
-            if "{" not in content:
-                return {"action": "answer", "response": content}
+            stripped_fenced = strip_markdown_fences(content).lstrip()
+            pre_inline_dirs: Optional[Dict[str, Any]] = None
+            if stripped_fenced.startswith("{"):
+                looks_like_json_envelope = True
+            else:
+                pre_inline_dirs = extract_professor_directives(content)
+                tag_stripped = pre_inline_dirs["clean_markdown"]
+                looks_like_json_envelope = (
+                    bool(re.search(r"```(?:json)?\s*\{", tag_stripped, re.IGNORECASE))
+                    or bool(
+                        re.search(
+                            r'\{\s*"(?:action|response|answer|text|content|reply|board_actions|ui_actions|visual_actions|verified_concepts)"\s*:',
+                            tag_stripped,
+                        )
+                    )
+                )
 
-            parsed = parse_json_object(content)
+            _ENVELOPE_KEYS = frozenset({"action", "response", "answer", "text", "content", "reply"})
+            parsed: Optional[Dict[str, Any]] = None
+            if looks_like_json_envelope:
+                try:
+                    cand = parse_json_object(content)
+                    if isinstance(cand, dict) and (_ENVELOPE_KEYS & cand.keys()):
+                        parsed = cand
+                except (ValueError, json.JSONDecodeError):
+                    parsed = None
+
+            if parsed is None:
+                inline_dirs = pre_inline_dirs if pre_inline_dirs is not None else extract_professor_directives(content)
+                norm_ui = [
+                    u
+                    for u in (
+                        normalize_ui_action(
+                            raw_u,
+                            idx=i,
+                            workspace_telemetry=workspace_telemetry,
+                            board_context=board_context,
+                        )
+                        for i, raw_u in enumerate(inline_dirs.get("ui_actions") or [], 1)
+                    )
+                    if u is not None
+                ]
+                had_directive_tags = bool(norm_ui) or any(
+                    m in content for m in StreamingBeatExtractor._TAG_MARKERS
+                )
+                clean_resp = (
+                    inline_dirs["clean_markdown"]
+                    if (inline_dirs["clean_markdown"] or had_directive_tags)
+                    else content
+                )
+                res_plain: Dict[str, Any] = {"action": "answer", "response": clean_resp}
+                if inline_dirs.get("board_actions"):
+                    res_plain["board_actions"] = inline_dirs["board_actions"]
+                if norm_ui:
+                    res_plain["ui_actions"] = norm_ui
+                return res_plain
 
             # Normalize: LLM may use 'answer', 'text', or 'content' instead of 'response'
             if "response" not in parsed and parsed.get("action") != "fetch_raw":
@@ -824,10 +1013,65 @@ class SupportAgent:
             if isinstance(raw_b_actions, list) or norm_b_actions:
                 parsed["board_actions"] = norm_b_actions
 
+            raw_ui_actions = parsed.get("ui_actions")
+            raw_resp_str = str(parsed.get("response") or "")
+            inline_resp_dirs = extract_professor_directives(raw_resp_str)
+            combined_raw_ui = [
+                *(raw_ui_actions if isinstance(raw_ui_actions, list) else []),
+                *(inline_resp_dirs.get("ui_actions") or []),
+            ]
+            norm_ui_actions = [
+                u
+                for u in (
+                    normalize_ui_action(
+                        raw_u,
+                        idx=i,
+                        workspace_telemetry=workspace_telemetry,
+                        board_context=board_context,
+                    )
+                    for i, raw_u in enumerate(combined_raw_ui, 1)
+                )
+                if u is not None
+            ]
+            had_resp_tags = bool(inline_resp_dirs.get("ui_actions")) or any(
+                m in raw_resp_str for m in StreamingBeatExtractor._TAG_MARKERS
+            )
+            if had_resp_tags:
+                clean_resp_str = inline_resp_dirs["clean_markdown"]
+                parsed["response"] = (
+                    clean_resp_str if (clean_resp_str or had_resp_tags) else raw_resp_str
+                )
+            if norm_ui_actions:
+                parsed["ui_actions"] = norm_ui_actions
+
             return parsed
         except Exception as e:
             print(f"[!] SupportAgent Error: {e}")
             raw_text = coerce_text_content(response) if "response" in locals() else "I am currently unable to process your request."
+            if "response" in locals() and any(m in raw_text for m in StreamingBeatExtractor._TAG_MARKERS):
+                fallback_dirs = extract_professor_directives(raw_text)
+                fallback_ui = [
+                    u
+                    for u in (
+                        normalize_ui_action(
+                            raw_u,
+                            idx=i,
+                            workspace_telemetry=workspace_telemetry,
+                            board_context=board_context,
+                        )
+                        for i, raw_u in enumerate(fallback_dirs.get("ui_actions") or [], 1)
+                    )
+                    if u is not None
+                ]
+                fallback_res: Dict[str, Any] = {
+                    "action": "answer",
+                    "response": fallback_dirs["clean_markdown"],
+                }
+                if fallback_dirs.get("board_actions"):
+                    fallback_res["board_actions"] = fallback_dirs["board_actions"]
+                if fallback_ui:
+                    fallback_res["ui_actions"] = fallback_ui
+                return fallback_res
             return {"action": "answer", "response": raw_text}
 
 class RuntimeEngine:
@@ -869,6 +1113,104 @@ class RuntimeEngine:
             except Exception:
                 pass
         return "vi"
+
+    _scope_telemetry_for_course = staticmethod(_scope_telemetry_for_course)
+
+    @staticmethod
+    def _resolve_course_id_from_session(active_sess: Any) -> str:
+        if not isinstance(active_sess, dict):
+            return ""
+        cid = str(active_sess.get("course_id") or "").strip()
+        if cid:
+            return cid
+        raw_step = active_sess.get("step_data")
+        if isinstance(raw_step, dict) and str(raw_step.get("course_id") or "").strip():
+            return str(raw_step["course_id"]).strip()
+        raw_step_json = active_sess.get("step_data_json")
+        if raw_step_json:
+            try:
+                parsed_step = json.loads(str(raw_step_json))
+                if isinstance(parsed_step, dict) and str(parsed_step.get("course_id") or "").strip():
+                    return str(parsed_step["course_id"]).strip()
+            except Exception:
+                pass
+        raw_bb = active_sess.get("blackboard_json")
+        if raw_bb:
+            try:
+                parsed_bb = json.loads(str(raw_bb))
+                if isinstance(parsed_bb, dict):
+                    arts = parsed_bb.get("artifacts")
+                    if isinstance(arts, dict) and str(arts.get("course_id") or "").strip():
+                        return str(arts["course_id"]).strip()
+            except Exception:
+                pass
+        return ""
+
+    def _resolve_course_id_hint(
+        self,
+        *,
+        course_id: str = "",
+        target_file: str = "",
+    ) -> str:
+        cid = str(course_id or "").strip()
+        clean_file = str(target_file or "").strip()
+        if not cid and clean_file.startswith("course::"):
+            cid = clean_file[len("course::"):].strip()
+        if not cid and clean_file and self.graph_db is not None and hasattr(self.graph_db, "find_course_by_doc"):
+            try:
+                found = self.graph_db.find_course_by_doc(clean_file)
+                if isinstance(found, dict) and isinstance(found.get("course_id"), str):
+                    cid = found["course_id"].strip()
+            except Exception:
+                cid = ""
+        return cid
+
+    def _resolve_course_discipline_profile(
+        self,
+        *,
+        course_id: str = "",
+        target_file: str = "",
+        workspace_telemetry: Optional[Dict[str, Any]] = None,
+    ) -> Optional[Dict[str, Any]]:
+        cid = self._resolve_course_id_hint(course_id=course_id, target_file=target_file)
+        if cid and self.graph_db is not None:
+            mode_state = None
+            if hasattr(self.graph_db, "get_course_mode_state"):
+                try:
+                    raw_ms = self.graph_db.get_course_mode_state(cid)
+                    if isinstance(raw_ms, dict):
+                        mode_state = raw_ms
+                except Exception:
+                    mode_state = None
+            if mode_state is None and hasattr(self.graph_db, "get_course"):
+                try:
+                    c_obj = self.graph_db.get_course(cid)
+                    if isinstance(c_obj, dict) and isinstance(c_obj.get("mode_state"), dict):
+                        mode_state = c_obj["mode_state"]
+                except Exception:
+                    mode_state = None
+            if isinstance(mode_state, dict):
+                ovr = mode_state.get("discipline_override")
+                ovr_cat = ovr.strip().lower() if isinstance(ovr, str) and ovr.strip() else ""
+                prof = mode_state.get("discipline_profile")
+                prof_dict: Optional[Dict[str, Any]] = None
+                if hasattr(prof, "model_dump"):
+                    prof_dict = prof.model_dump()
+                elif isinstance(prof, dict) and prof.get("category"):
+                    prof_dict = dict(prof)
+                if ovr_cat:
+                    if prof_dict and str(prof_dict.get("category") or "").strip().lower() == ovr_cat:
+                        return prof_dict
+                    return {"category": ovr_cat}
+                if prof_dict:
+                    return prof_dict
+        if isinstance(workspace_telemetry, dict):
+            wt_cid = str(workspace_telemetry.get("course_id") or "").strip()
+            if not wt_cid or not cid or wt_cid == cid:
+                wt_cat = workspace_telemetry.get("discipline_category")
+                if isinstance(wt_cat, str) and wt_cat.strip():
+                    return {"category": wt_cat.strip().lower()}
+        return None
 
     @staticmethod
     def _prepare_auto_topic_sheet(
@@ -954,6 +1296,7 @@ class RuntimeEngine:
         cancel_event: Any = None,
         course_id: str = "",
         playhead_commit: Optional[Dict[str, Any]] = None,
+        workspace_telemetry: Optional[Dict[str, Any]] = None,
     ):
         """
         - Reason: Unified entry point for all UI interactions.
@@ -1148,22 +1491,51 @@ class RuntimeEngine:
                         end_page=section_meta.get("end_page"),
                     )
 
+            learn_cid = self._resolve_course_id_hint(
+                course_id=course_id or str(enriched_step.get("course_id") or ""),
+                target_file=target_file,
+            )
+            scoped_learn_wt = _scope_telemetry_for_course(workspace_telemetry, learn_cid)
+            if not enriched_step.get("discipline_profile"):
+                resolved_prof = self._resolve_course_discipline_profile(
+                    course_id=learn_cid,
+                    target_file=target_file,
+                    workspace_telemetry=scoped_learn_wt,
+                )
+                if resolved_prof:
+                    enriched_step["discipline_profile"] = resolved_prof
+
             exec_kwargs: Dict[str, Any] = {}
             if cancel_event is not None:
                 exec_kwargs["cancel_event"] = cancel_event
             if resolved_lang != "vi":
                 exec_kwargs["language"] = resolved_lang
+            if scoped_learn_wt:
+                exec_kwargs["workspace_telemetry"] = scoped_learn_wt
 
-            return self.multi_agent_runtime.execute_learning(
-                user_id=user_id,
-                target_file=target_file,
-                target_section=target_section,
-                step_data=enriched_step,
-                macro_context=macro_context_str,
-                anchor_nodes=enriched_step.get("main_entities", []),
-                prerequisite_mode=enriched_step.get("prerequisite_mode", "auto"),
-                **exec_kwargs,
-            )
+            try:
+                return self.multi_agent_runtime.execute_learning(
+                    user_id=user_id,
+                    target_file=target_file,
+                    target_section=target_section,
+                    step_data=enriched_step,
+                    macro_context=macro_context_str,
+                    anchor_nodes=enriched_step.get("main_entities", []),
+                    prerequisite_mode=enriched_step.get("prerequisite_mode", "auto"),
+                    **exec_kwargs,
+                )
+            except TypeError:
+                exec_kwargs.pop("workspace_telemetry", None)
+                return self.multi_agent_runtime.execute_learning(
+                    user_id=user_id,
+                    target_file=target_file,
+                    target_section=target_section,
+                    step_data=enriched_step,
+                    macro_context=macro_context_str,
+                    anchor_nodes=enriched_step.get("main_entities", []),
+                    prerequisite_mode=enriched_step.get("prerequisite_mode", "auto"),
+                    **exec_kwargs,
+                )
 
         elif action_mode in ["AUTO_QA", "LOCAL_QA", "GLOBAL_QA"]:
             print(f"\n[ENGINE] Executing {action_mode} for query: {query}")
@@ -1197,10 +1569,18 @@ class RuntimeEngine:
                         side_kw["language"] = resolved_lang
                     if playhead_commit:
                         side_kw["playhead_commit"] = playhead_commit
+                    side_cid = (
+                        self._resolve_course_id_hint(course_id=course_id, target_file=target_file)
+                        or self._resolve_course_id_from_session(active_sess)
+                    )
+                    side_telemetry = _scope_telemetry_for_course(workspace_telemetry, side_cid)
+                    if side_telemetry:
+                        side_kw["workspace_telemetry"] = side_telemetry
                     try:
                         side_res = self.multi_agent_runtime.ask_in_side_frame(**side_kw)
                     except TypeError:
                         side_kw.pop("playhead_commit", None)
+                        side_kw.pop("workspace_telemetry", None)
                         side_res = self.multi_agent_runtime.ask_in_side_frame(**side_kw)
                     if not side_res.get("error"):
                         return side_res
@@ -1228,6 +1608,10 @@ class RuntimeEngine:
             if is_course_trunk:
                 board_context = None
                 focused_element_id = ""
+            eff_cid = str(course_id or ctx.get("course_id") or "").strip() or self._resolve_course_id_hint(
+                target_file=target_file,
+            )
+            scoped_telemetry = _scope_telemetry_for_course(workspace_telemetry, eff_cid)
             extra_qa_kwargs: Dict[str, Any] = {"is_course_trunk": is_course_trunk, "language": resolved_lang}
             if is_global_hub:
                 extra_qa_kwargs["is_global_hub"] = True
@@ -1243,6 +1627,17 @@ class RuntimeEngine:
                 extra_qa_kwargs["board_context"] = board_context
             if focused_element_id and not is_course_trunk:
                 extra_qa_kwargs["focused_element_id"] = focused_element_id
+            if eff_cid:
+                extra_qa_kwargs["course_id"] = eff_cid
+            if scoped_telemetry:
+                extra_qa_kwargs["workspace_telemetry"] = scoped_telemetry
+            qa_disc_prof = self._resolve_course_discipline_profile(
+                course_id=eff_cid,
+                target_file=target_file,
+                workspace_telemetry=scoped_telemetry,
+            )
+            if qa_disc_prof:
+                extra_qa_kwargs["discipline_profile"] = qa_disc_prof
 
             allow_esc = action_mode == "AUTO_QA" and ctx.get("scope_tier") in {"section", "document"}
 
@@ -1261,6 +1656,9 @@ class RuntimeEngine:
                 )
             except TypeError:
                 extra_qa_kwargs.pop("is_global_hub", None)
+                extra_qa_kwargs.pop("course_id", None)
+                extra_qa_kwargs.pop("workspace_telemetry", None)
+                extra_qa_kwargs.pop("discipline_profile", None)
                 route_res = self.support_agent.route_and_answer(
                     query=query,
                     semantic_memory=semantic_mem,
@@ -1326,6 +1724,20 @@ class RuntimeEngine:
             verified_concepts = _parse_concept_list(route_res.get("verified_concepts"))
             raw_actions = route_res.get("visual_actions")
             visual_actions = [a for a in raw_actions if isinstance(a, dict)] if isinstance(raw_actions, list) else []
+            raw_ui_actions = route_res.get("ui_actions")
+            ui_actions = [
+                norm
+                for norm in (
+                    normalize_ui_action(
+                        u,
+                        idx=i,
+                        workspace_telemetry=scoped_telemetry,
+                        board_context=board_context,
+                    )
+                    for i, u in enumerate(raw_ui_actions if isinstance(raw_ui_actions, list) else [], 1)
+                )
+                if norm is not None
+            ]
             raw_board_actions = route_res.get("board_actions")
             board_actions = (
                 []
@@ -1394,7 +1806,7 @@ class RuntimeEngine:
                 target_section=persisted_section,
             )
 
-            if verified_concepts or visual_actions or board_actions or is_global_hub or action_mode in {"AUTO_QA", "GLOBAL_QA"}:
+            if verified_concepts or visual_actions or board_actions or ui_actions or is_global_hub or action_mode in {"AUTO_QA", "GLOBAL_QA"}:
                 payload: Dict[str, Any] = {
                     "answer": answer,
                     "sources": ctx.get("sources") or ([eff_file] if eff_file else []),
@@ -1417,6 +1829,8 @@ class RuntimeEngine:
                     payload["visual_actions"] = visual_actions
                 if board_actions:
                     payload["board_actions"] = board_actions
+                if ui_actions:
+                    payload["ui_actions"] = ui_actions
                 return payload
             return answer
 
@@ -1432,6 +1846,7 @@ class RuntimeEngine:
         cancel_event: Any = None,
         language: str = "",
         playhead_commit: Optional[Dict[str, Any]] = None,
+        workspace_telemetry: Optional[Dict[str, Any]] = None,
     ):
         """Resume a paused Graph-Native Socratic learning session."""
         resolved_lang = self._resolve_lang(user_id, language)
@@ -1444,6 +1859,20 @@ class RuntimeEngine:
             resume_kwargs["playhead_commit"] = playhead_commit
         if resolved_lang != "vi":
             resume_kwargs["language"] = resolved_lang
+        resume_cid = self._resolve_course_id_hint(target_file=target_file)
+        if not resume_cid and self.multi_agent_runtime is not None and hasattr(self.multi_agent_runtime, "get_active_session"):
+            try:
+                active_sess = self.multi_agent_runtime.get_active_session(
+                    user_id=user_id,
+                    target_file=target_file,
+                    target_section=target_section,
+                )
+                resume_cid = self._resolve_course_id_from_session(active_sess)
+            except Exception:
+                resume_cid = ""
+        scoped_resume_wt = _scope_telemetry_for_course(workspace_telemetry, resume_cid)
+        if scoped_resume_wt:
+            resume_kwargs["workspace_telemetry"] = scoped_resume_wt
         try:
             return self.multi_agent_runtime.resume_learning(
                 user_id=user_id,
@@ -1457,6 +1886,7 @@ class RuntimeEngine:
         except TypeError:
             resume_kwargs.pop("language", None)
             resume_kwargs.pop("playhead_commit", None)
+            resume_kwargs.pop("workspace_telemetry", None)
             return self.multi_agent_runtime.resume_learning(
                 user_id=user_id,
                 target_file=target_file,
@@ -1637,10 +2067,8 @@ class RuntimeEngine:
                 macro_list.append(res.get("page_content", ""))
                 if "metadata" in res:
                     micro_list.append(res["metadata"].get("matched_knowledge", ""))
-                    raw_anchors = res["metadata"].get("anchor_nodes", "")
-                    if raw_anchors:
-                        for node in raw_anchors.split(","):
-                            all_anchors.add(node.strip())
+                    for node in _parse_concept_list(res["metadata"].get("anchor_nodes")):
+                        all_anchors.add(node)
                     section_figures.extend(parse_json_list(res["metadata"].get("visual_figures_json")))
             macro_context = "\n---\n".join(macro_list)
             micro_context = "\n---\n".join(micro_list)
@@ -2541,6 +2969,7 @@ class RuntimeEngine:
         language: str = "",
         course_id: str = "",
         playhead_commit: Optional[Dict[str, Any]] = None,
+        workspace_telemetry: Optional[Dict[str, Any]] = None,
     ) -> Iterable[Dict[str, Any]]:
         """Stream Q&A across AUTO_QA, GLOBAL_QA, LOCAL_QA, and Call-Stack side frame, then persist memory in background."""
         resolved_lang = self._resolve_lang(user_id, language)
@@ -2575,11 +3004,19 @@ class RuntimeEngine:
                     side_kw["language"] = resolved_lang
                 if playhead_commit:
                     side_kw["playhead_commit"] = playhead_commit
+                side_cid = (
+                    self._resolve_course_id_hint(course_id=course_id, target_file=target_file)
+                    or self._resolve_course_id_from_session(active_sess)
+                )
+                side_telemetry = _scope_telemetry_for_course(workspace_telemetry, side_cid)
+                if side_telemetry:
+                    side_kw["workspace_telemetry"] = side_telemetry
                 try:
                     yield from self.multi_agent_runtime.stream_ask_in_side_frame(**side_kw)
                 except TypeError:
                     side_kw.pop("language", None)
                     side_kw.pop("playhead_commit", None)
+                    side_kw.pop("workspace_telemetry", None)
                     yield from self.multi_agent_runtime.stream_ask_in_side_frame(**side_kw)
                 return
 
@@ -2623,11 +3060,35 @@ class RuntimeEngine:
         verified_concepts: List[str] = []
         board_actions: List[Dict[str, Any]] = []
         visual_actions: List[Dict[str, Any]] = []
+        ui_actions: List[Dict[str, Any]] = []
         default_sheet_title = target_section or tr(eff_qa_lang, "Tờ nháp 1", "Sheet 1")
 
         def _consume_stream(active_ctx: Dict[str, Any], allow_esc: bool):
             nonlocal current_board, final_answer, verified_concepts, board_actions, pending_auto_sheet, emitted_auto_sheet
             escalate_req: Optional[Dict[str, Any]] = None
+            pass1_prose_chars = 0
+            pending_pass1_ui: List[Dict[str, Any]] = []
+            eff_cid = str(course_id or active_ctx.get("course_id") or "").strip() or self._resolve_course_id_hint(
+                target_file=target_file,
+            )
+            scoped_telemetry = _scope_telemetry_for_course(workspace_telemetry, eff_cid)
+
+            def _flush_qa_pending_ui():
+                flushed: List[Dict[str, Any]] = []
+                while pending_pass1_ui:
+                    raw_ev = pending_pass1_ui.pop(0)
+                    raw_ui = raw_ev.get("ui_action") if isinstance(raw_ev.get("ui_action"), dict) else raw_ev
+                    norm_ui = normalize_ui_action(
+                        raw_ui,
+                        idx=len(ui_actions) + 1,
+                        workspace_telemetry=scoped_telemetry,
+                        board_context=current_board,
+                    )
+                    if norm_ui is not None:
+                        ui_actions.append(norm_ui)
+                        flushed.append({"type": "ui_action", "agent": "professor", **norm_ui})
+                return flushed
+
             stream_kw: Dict[str, Any] = {
                 "query": query,
                 "semantic_memory": active_ctx["semantic_memory"],
@@ -2651,19 +3112,38 @@ class RuntimeEngine:
             }
             if resolved_lang != "vi":
                 stream_kw["language"] = resolved_lang
+            if eff_cid:
+                stream_kw["course_id"] = eff_cid
+            if scoped_telemetry:
+                stream_kw["workspace_telemetry"] = scoped_telemetry
+            stream_disc_prof = self._resolve_course_discipline_profile(
+                course_id=eff_cid,
+                target_file=target_file,
+                workspace_telemetry=scoped_telemetry,
+            )
+            if stream_disc_prof:
+                stream_kw["discipline_profile"] = stream_disc_prof
             try:
                 stream_iter = self.support_agent.stream_answer(**stream_kw)
             except TypeError:
                 stream_kw.pop("language", None)
+                stream_kw.pop("course_id", None)
+                stream_kw.pop("workspace_telemetry", None)
+                stream_kw.pop("discipline_profile", None)
                 stream_iter = self.support_agent.stream_answer(**stream_kw)
             for ev in stream_iter:
                 ev_type = ev.get("type")
                 if ev_type == "escalate_global":
+                    pending_pass1_ui.clear()
+                    ui_actions.clear()
                     escalate_req = ev.get("escalate_global") or {"query": query, "scope": "file"}
                     break
                 if ev_type == "status" and ev.get("message"):
                     yield {"type": "status", "agent": "professor", "message": ev["message"]}
                 elif ev_type == "token_delta":
+                    pass1_prose_chars += len(str(ev.get("content") or "").strip())
+                    if allow_esc and pass1_prose_chars > 24 and pending_pass1_ui:
+                        yield from _flush_qa_pending_ui()
                     yield {"type": "token_delta", "agent": "professor", "content": ev["content"]}
                 elif ev_type == "board_action":
                     act = ev["board_action"]
@@ -2698,7 +3178,23 @@ class RuntimeEngine:
                 elif ev_type == "visual_action":
                     visual_actions.append(ev["visual_action"])
                     yield {"type": "visual_action", "agent": "professor", "visual_action": ev["visual_action"]}
+                elif ev_type == "ui_action":
+                    if allow_esc and pass1_prose_chars <= 24:
+                        pending_pass1_ui.append(ev)
+                    else:
+                        raw_ui = ev.get("ui_action") if isinstance(ev.get("ui_action"), dict) else ev
+                        norm_ui = normalize_ui_action(
+                            raw_ui,
+                            idx=len(ui_actions) + 1,
+                            workspace_telemetry=scoped_telemetry,
+                            board_context=current_board,
+                        )
+                        if norm_ui is not None:
+                            ui_actions.append(norm_ui)
+                            yield {"type": "ui_action", "agent": "professor", **norm_ui}
                 elif ev_type == "answer_done":
+                    if pending_pass1_ui:
+                        yield from _flush_qa_pending_ui()
                     final_answer = str(ev.get("content") or "")
                     verified_concepts = _parse_concept_list(ev.get("verified_concepts"))
                     done_actions = ev.get("board_actions")
@@ -2712,6 +3208,8 @@ class RuntimeEngine:
                             board_actions,
                             default_title=default_sheet_title,
                         )
+            if escalate_req is None and pending_pass1_ui:
+                yield from _flush_qa_pending_ui()
             return escalate_req
 
         active_ctx = ctx
@@ -2747,6 +3245,10 @@ class RuntimeEngine:
                 )
                 yield from _consume_stream(active_ctx, False)
         else:
+            eff_cid = str(course_id or active_ctx.get("course_id") or "").strip() or self._resolve_course_id_hint(
+                target_file=target_file,
+            )
+            scoped_telemetry = _scope_telemetry_for_course(workspace_telemetry, eff_cid)
             route_kw: Dict[str, Any] = {
                 "query": query,
                 "semantic_memory": active_ctx["semantic_memory"],
@@ -2760,15 +3262,39 @@ class RuntimeEngine:
                 route_kw["is_global_hub"] = True
             if resolved_lang != "vi":
                 route_kw["language"] = resolved_lang
+            if eff_cid:
+                route_kw["course_id"] = eff_cid
+            if scoped_telemetry:
+                route_kw["workspace_telemetry"] = scoped_telemetry
+            route_disc_prof = self._resolve_course_discipline_profile(
+                course_id=eff_cid,
+                target_file=target_file,
+                workspace_telemetry=scoped_telemetry,
+            )
+            if route_disc_prof:
+                route_kw["discipline_profile"] = route_disc_prof
             try:
                 res = self.support_agent.route_and_answer(**route_kw)
             except TypeError:
                 route_kw.pop("language", None)
                 route_kw.pop("is_global_hub", None)
                 route_kw.pop("is_course_trunk", None)
+                route_kw.pop("course_id", None)
+                route_kw.pop("workspace_telemetry", None)
+                route_kw.pop("discipline_profile", None)
                 res = self.support_agent.route_and_answer(**route_kw)
             final_answer = str(res.get("response") or "")
             verified_concepts = _parse_concept_list(res.get("verified_concepts"))
+            for raw_ui in (res.get("ui_actions") or []):
+                norm_ui = normalize_ui_action(
+                    raw_ui,
+                    idx=len(ui_actions) + 1,
+                    workspace_telemetry=scoped_telemetry,
+                    board_context=current_board,
+                )
+                if norm_ui is not None:
+                    ui_actions.append(norm_ui)
+                    yield {"type": "ui_action", "agent": "professor", **norm_ui}
             if final_answer:
                 yield {"type": "token_delta", "agent": "professor", "content": final_answer}
 
@@ -2821,25 +3347,23 @@ class RuntimeEngine:
             payload["visual_actions"] = visual_actions
         if board_actions:
             payload["board_actions"] = board_actions
+        if ui_actions:
+            payload["ui_actions"] = ui_actions
         if current_board is not None:
             payload["board_state"] = current_board
-        yield payload
 
         turn_id = str(uuid.uuid4())
         concept_ids = list(dict.fromkeys([*anchor_nodes, *verified_concepts]))
-        threading.Thread(
-            target=self._persist_qa_turn,
-            kwargs={
-                "user_id": user_id,
-                "turn_id": turn_id,
-                "query": query,
-                "answer": final_answer,
-                "concept_ids": concept_ids,
-                "target_file": persisted_file,
-                "target_section": persisted_section,
-            },
-            daemon=True,
-        ).start()
+        self._persist_qa_turn(
+            user_id=user_id,
+            turn_id=turn_id,
+            query=query,
+            answer=final_answer,
+            concept_ids=concept_ids,
+            target_file=persisted_file,
+            target_section=persisted_section,
+        )
+        yield payload
 
     def inspect_section_prerequisites(
         self,

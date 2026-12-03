@@ -16,9 +16,17 @@ import {
 } from "lucide-react";
 import { useI18n } from "../../i18n";
 import type { CourseWorkspaceItem } from "../../types";
+import {
+  getBgExtractionDisplayState,
+  getDisciplineShortLabel,
+  resolveEffectiveCourseDepth,
+  resolveEffectiveDisciplineCategory,
+} from "../../utils/stage2CourseState";
 
 interface CourseHubGridProps {
   courses: CourseWorkspaceItem[];
+  searchQuery?: string;
+  onSearchQueryChange?: (query: string) => void;
   onOpenCourse: (courseId: string, preferredDocId?: string) => void;
   onOpenUploadModal: (mode: "create_course" | "add_to_course", courseId?: string) => void;
   onRenameCourse: (courseId: string, newTitle: string) => Promise<void> | void;
@@ -34,14 +42,21 @@ function getFileExtTag(filename: string): string {
 
 export const CourseHubGrid: React.FC<CourseHubGridProps> = ({
   courses,
+  searchQuery: controlledSearchQuery,
+  onSearchQueryChange,
   onOpenCourse,
   onOpenUploadModal,
   onRenameCourse,
   onDeleteCourse,
   onOpenCourseFsrs,
 }) => {
-  const { tx } = useI18n();
-  const [searchQuery, setSearchQuery] = useState("");
+  const { lang, tx } = useI18n();
+  const [localSearchQuery, setLocalSearchQuery] = useState("");
+  const searchQuery = controlledSearchQuery ?? localSearchQuery;
+  const setSearchQuery = (nextQuery: string) => {
+    setLocalSearchQuery(nextQuery);
+    onSearchQueryChange?.(nextQuery);
+  };
   const [editingCourseId, setEditingCourseId] = useState<string | null>(null);
   const [editingTitle, setEditingTitle] = useState("");
   const [savingCourseId, setSavingCourseId] = useState<string | null>(null);
@@ -229,6 +244,10 @@ export const CourseHubGrid: React.FC<CourseHubGridProps> = ({
               const hasActiveProcessing = (course.documents || []).some(
                 (d) => d.ingestion_status === "processing" || d.ingestion_status === "queued"
               );
+              const courseDepth = resolveEffectiveCourseDepth(course);
+              const courseDisc = resolveEffectiveDisciplineCategory(course.mode_state);
+              const bgDisplay = getBgExtractionDisplayState(course.mode_state);
+              const projState = course.project_state;
 
               return (
                 <article
@@ -302,6 +321,55 @@ export const CourseHubGrid: React.FC<CourseHubGridProps> = ({
                           <p className="text-xs text-[#697586] mt-0.5 line-clamp-1">
                             {course.description}
                           </p>
+                        )}
+                        {(course.mode_state || projState) && (
+                          <div className="flex flex-wrap items-center gap-1.5 mt-1.5">
+                            <span
+                              data-testid={`hub-course-mode-${course.course_id}`}
+                              className={`px-2 py-0.5 rounded-full text-[10px] font-semibold border ${
+                                courseDepth === "express"
+                                  ? "bg-[#EFF6FF] border-[#BFDBFE] text-[#1D4ED8]"
+                                  : "bg-[#F8FAFC] border-[#E2E7F0] text-[#0B0D12]"
+                              }`}
+                            >
+                              {courseDepth === "express" ? "Express" : "Deep"}
+                            </span>
+                            <span
+                              data-testid={`hub-course-discipline-${course.course_id}`}
+                              className="px-2 py-0.5 rounded-full bg-[#F8FAFC] border border-[#E2E7F0] text-[10px] font-medium text-[#4B5565]"
+                            >
+                              {getDisciplineShortLabel(courseDisc, lang)}
+                            </span>
+                            {course.mode_state && (
+                              <span
+                                className={`px-2 py-0.5 rounded-full text-[10px] font-medium border ${
+                                  bgDisplay.deepReady
+                                    ? "bg-[#F0FDF4] border-[#BBF7D0] text-[#15803D]"
+                                    : "bg-[#EFF6FF] border-[#BFDBFE] text-[#1D4ED8]"
+                                }`}
+                              >
+                                {bgDisplay.deepReady
+                                  ? tx("Sẵn sàng 0s", "Deep Ready")
+                                  : tx(`Nền ${bgDisplay.progress}%`, `BG ${bgDisplay.progress}%`)}
+                              </span>
+                            )}
+                            {projState?.workspace?.title && (
+                              <span
+                                data-testid={`hub-course-project-${course.course_id}`}
+                                className={`px-2 py-0.5 rounded-full text-[10px] font-medium border truncate max-w-[180px] ${
+                                  projState.enabled
+                                    ? "bg-[#EFF6FF] border-[#93C5FD] text-[#1E3A8A]"
+                                    : projState.frozen
+                                      ? "bg-[#FFFBEB] border-[#FDE68A] text-[#92400E]"
+                                      : "bg-[#F8FAFC] border-[#E2E7F0] text-[#697586]"
+                                }`}
+                              >
+                                {projState.frozen
+                                  ? tx(`Đóng băng: ${projState.workspace.title}`, `Frozen: ${projState.workspace.title}`)
+                                  : projState.workspace.title}
+                              </span>
+                            )}
+                          </div>
                         )}
                       </div>
 

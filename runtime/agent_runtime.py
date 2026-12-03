@@ -41,8 +41,10 @@ from runtime.protocols import (
     has_workspace_wide_intent,
     normalize_board_action,
     parse_json_object,
+    scope_telemetry_for_course as _scope_telemetry_for_course,
     visual_action_to_board_action,
 )
+from runtime.ui_action_bus import normalize_ui_action
 from runtime.tracing import RuntimeTracer
 from runtime.react_tools import ReActToolExecutor, check_math_equivalence
 
@@ -117,6 +119,111 @@ class MultiAgentRuntime:
                 pass
         return "vi"
 
+    _scope_telemetry_for_course = staticmethod(_scope_telemetry_for_course)
+
+    def _resolve_course_id(
+        self,
+        *,
+        course_id: Optional[str] = "",
+        target_file: str = "",
+        step_data: Optional[Dict[str, Any]] = None,
+    ) -> str:
+        sd = step_data if isinstance(step_data, dict) else {}
+        cid = str(course_id or sd.get("course_id") or "").strip()
+        clean_file = str(target_file or "").strip()
+        if not cid and clean_file.startswith("course::"):
+            cid = clean_file[len("course::"):].strip()
+        if not cid and clean_file and self.graph_db is not None and hasattr(self.graph_db, "find_course_by_doc"):
+            try:
+                found = self.graph_db.find_course_by_doc(clean_file)
+                if isinstance(found, dict) and isinstance(found.get("course_id"), str):
+                    cid = found["course_id"].strip()
+            except Exception:
+                cid = ""
+        return cid
+
+    def _resolve_session_course_id(
+        self,
+        *,
+        session: Optional[Dict[str, Any]] = None,
+        blackboard: Optional[BlackboardState] = None,
+        target_file: str = "",
+    ) -> str:
+        sess = session if isinstance(session, dict) else {}
+        bb_cid = blackboard.artifacts.get("course_id") if blackboard is not None else ""
+        step_data: Dict[str, Any] = {}
+        if isinstance(sess.get("step_data"), dict):
+            step_data = sess["step_data"]
+        elif sess.get("step_data_json"):
+            try:
+                parsed = json.loads(str(sess["step_data_json"]))
+                if isinstance(parsed, dict):
+                    step_data = parsed
+            except Exception:
+                step_data = {}
+        return self._resolve_course_id(
+            course_id=bb_cid or sess.get("course_id") or "",
+            target_file=target_file,
+            step_data=step_data,
+        )
+
+    def _resolve_discipline_profile(
+        self,
+        *,
+        course_id: Optional[str] = "",
+        target_file: str = "",
+        step_data: Optional[Dict[str, Any]] = None,
+        workspace_telemetry: Optional[Dict[str, Any]] = None,
+    ) -> Optional[Dict[str, Any]]:
+        sd = step_data if isinstance(step_data, dict) else {}
+        explicit = sd.get("discipline_profile")
+        if hasattr(explicit, "model_dump"):
+            return explicit.model_dump()
+        if isinstance(explicit, dict) and explicit.get("category"):
+            return dict(explicit)
+
+        cid = self._resolve_course_id(course_id=course_id, target_file=target_file, step_data=sd)
+
+        if cid and self.graph_db is not None:
+            mode_state = None
+            if hasattr(self.graph_db, "get_course_mode_state"):
+                try:
+                    raw_ms = self.graph_db.get_course_mode_state(cid)
+                    if isinstance(raw_ms, dict):
+                        mode_state = raw_ms
+                except Exception:
+                    mode_state = None
+            if mode_state is None and hasattr(self.graph_db, "get_course"):
+                try:
+                    c_obj = self.graph_db.get_course(cid)
+                    if isinstance(c_obj, dict) and isinstance(c_obj.get("mode_state"), dict):
+                        mode_state = c_obj["mode_state"]
+                except Exception:
+                    mode_state = None
+            if isinstance(mode_state, dict):
+                ovr = mode_state.get("discipline_override")
+                ovr_cat = ovr.strip().lower() if isinstance(ovr, str) and ovr.strip() else ""
+                prof = mode_state.get("discipline_profile")
+                prof_dict: Optional[Dict[str, Any]] = None
+                if hasattr(prof, "model_dump"):
+                    prof_dict = prof.model_dump()
+                elif isinstance(prof, dict) and prof.get("category"):
+                    prof_dict = dict(prof)
+                if ovr_cat:
+                    if prof_dict and str(prof_dict.get("category") or "").strip().lower() == ovr_cat:
+                        return prof_dict
+                    return {"category": ovr_cat}
+                if prof_dict:
+                    return prof_dict
+
+        if isinstance(workspace_telemetry, dict):
+            wt_cid = str(workspace_telemetry.get("course_id") or "").strip()
+            if not wt_cid or not cid or wt_cid == cid:
+                wt_cat = workspace_telemetry.get("discipline_category")
+                if isinstance(wt_cat, str) and wt_cat.strip():
+                    return {"category": wt_cat.strip().lower()}
+        return None
+
     def build_blackboard(
         self,
         *,
@@ -127,10 +234,13 @@ class MultiAgentRuntime:
         macro_context: str = "",
         micro_context: str = "",
         language: str = "",
+        workspace_telemetry: Optional[Dict[str, Any]] = None,
+        course_id: Optional[str] = "",
     ) -> BlackboardState:
         step_data = step_data or {}
         lang = self._resolve_lang(user_id, language or step_data.get("language") or "")
-        return BlackboardState(
+        cid = self._resolve_course_id(course_id=course_id, target_file=target_file, step_data=step_data)
+        bb = BlackboardState(
             user_id=user_id,
             target_file=target_file,
             target_section=target_section,
@@ -139,6 +249,20 @@ class MultiAgentRuntime:
             macro_context=macro_context,
             micro_context=micro_context or step_data.get("content_focus", ""),
         )
+        if cid:
+            bb.artifacts["course_id"] = cid
+        scoped_wt = self._scope_telemetry_for_course(workspace_telemetry, cid)
+        if scoped_wt:
+            bb.artifacts["workspace_telemetry"] = scoped_wt
+        disc_prof = self._resolve_discipline_profile(
+            course_id=cid or None,
+            target_file=target_file,
+            step_data=step_data,
+            workspace_telemetry=scoped_wt,
+        )
+        if disc_prof:
+            bb.artifacts["discipline_profile"] = disc_prof
+        return bb
 
     @staticmethod
     def _session_key(user_id: str, target_file: str, target_section: str) -> str:
@@ -890,6 +1014,7 @@ class MultiAgentRuntime:
             "board_actions": board_actions,
             "board_state": blackboard.artifacts.get("board_state"),
             "visual_actions": visual_actions,
+            **({"ui_actions": list(meta["ui_actions"])} if meta.get("ui_actions") else {}),
             "stage_directives": list(meta.get("stage_directives") or []),
             "section_agenda": list(blackboard.artifacts.get("section_agenda") or []),
             "unspoken_tail_count": len(blackboard.artifacts.get("unspoken_tail") or []),
@@ -919,6 +1044,7 @@ class MultiAgentRuntime:
         widget_state: Optional[Dict[str, Any]] = None,
         board_context: Optional[Dict[str, Any]] = None,
         language: str = "",
+        workspace_telemetry: Optional[Dict[str, Any]] = None,
     ) -> Tuple[Optional[Dict[str, Any]], Optional[BlackboardState], Optional[PedagogicalStackFrame], Optional[AgentTask]]:
         session = self.get_active_session(
             user_id=user_id,
@@ -934,6 +1060,27 @@ class MultiAgentRuntime:
             language or session.get("language") or getattr(blackboard, "language", "") or "",
         )
         blackboard.language = lang
+        cid = self._resolve_session_course_id(
+            session=session,
+            blackboard=blackboard,
+            target_file=target_file,
+        )
+        if cid:
+            blackboard.artifacts["course_id"] = cid
+        scoped_wt = self._scope_telemetry_for_course(workspace_telemetry, cid)
+        if scoped_wt:
+            blackboard.artifacts["workspace_telemetry"] = scoped_wt
+        elif isinstance(blackboard.artifacts.get("workspace_telemetry"), dict) and blackboard.artifacts["workspace_telemetry"]:
+            rescoped = self._scope_telemetry_for_course(blackboard.artifacts["workspace_telemetry"], cid)
+            if rescoped:
+                blackboard.artifacts["workspace_telemetry"] = rescoped
+        latest_prof = self._resolve_discipline_profile(
+            course_id=cid or None,
+            target_file=target_file,
+            workspace_telemetry=blackboard.artifacts.get("workspace_telemetry") if isinstance(blackboard.artifacts.get("workspace_telemetry"), dict) else None,
+        )
+        if latest_prof:
+            blackboard.artifacts["discipline_profile"] = latest_prof
         if isinstance(board_context, dict) and board_context.get("sheets") and not isinstance(blackboard.artifacts.get("board_state"), dict):
             blackboard.artifacts["board_state"] = board_context
 
@@ -1120,22 +1267,25 @@ class MultiAgentRuntime:
             except Exception:
                 pass
 
+        task_meta: Dict[str, Any] = {
+            "mode": "side_qa",
+            "target_sheet_id": side_frame.board_sheet_id,
+            "focused_element_id": focused_element_id,
+            "annotated_image_b64": annotated_image_b64,
+            "figure_id": figure_id,
+            "lookup_section_context": lookup_ctx,
+            "scope_tier": scope_tier,
+            "scope_label": scope_label,
+            "sources": resolved_sources,
+        }
+        if isinstance(blackboard.artifacts.get("workspace_telemetry"), dict) and blackboard.artifacts["workspace_telemetry"]:
+            task_meta["workspace_telemetry"] = dict(blackboard.artifacts["workspace_telemetry"])
         task = AgentTask(
             task_id=f"side_qa_{uuid.uuid4().hex[:6]}",
             agent_name="professor",
             instruction=f"{query}{extra_inst}",
             requires_critic=False,
-            metadata={
-                "mode": "side_qa",
-                "target_sheet_id": side_frame.board_sheet_id,
-                "focused_element_id": focused_element_id,
-                "annotated_image_b64": annotated_image_b64,
-                "figure_id": figure_id,
-                "lookup_section_context": lookup_ctx,
-                "scope_tier": scope_tier,
-                "scope_label": scope_label,
-                "sources": resolved_sources,
-            },
+            metadata=task_meta,
         )
         return session, blackboard, side_frame, task
 
@@ -1179,6 +1329,7 @@ class MultiAgentRuntime:
             "board_actions": list(meta.get("board_actions") or []),
             "board_state": blackboard.artifacts.get("board_state"),
             "visual_actions": visual_actions,
+            **({"ui_actions": list(meta["ui_actions"])} if meta.get("ui_actions") else {}),
             "call_stack": public_session.get("call_stack", []),
             "active_frame": public_session.get("active_frame"),
             "session": public_session,
@@ -1259,6 +1410,24 @@ class MultiAgentRuntime:
         )
         blackboard.language = lang
         blackboard.artifacts["language"] = lang
+        cid = self._resolve_session_course_id(
+            session=session,
+            blackboard=blackboard,
+            target_file=target_file,
+        )
+        if cid:
+            blackboard.artifacts["course_id"] = cid
+        if isinstance(blackboard.artifacts.get("workspace_telemetry"), dict) and blackboard.artifacts["workspace_telemetry"]:
+            rescoped = self._scope_telemetry_for_course(blackboard.artifacts["workspace_telemetry"], cid)
+            if rescoped:
+                blackboard.artifacts["workspace_telemetry"] = rescoped
+        latest_prof = self._resolve_discipline_profile(
+            course_id=cid or None,
+            target_file=target_file,
+            workspace_telemetry=blackboard.artifacts.get("workspace_telemetry") if isinstance(blackboard.artifacts.get("workspace_telemetry"), dict) else None,
+        )
+        if latest_prof:
+            blackboard.artifacts["discipline_profile"] = latest_prof
         if isinstance(board_context, dict) and board_context.get("sheets") and not isinstance(blackboard.artifacts.get("board_state"), dict):
             blackboard.artifacts["board_state"] = board_context
 
@@ -1290,6 +1459,7 @@ class MultiAgentRuntime:
         board_context: Optional[Dict[str, Any]] = None,
         language: str = "",
         playhead_commit: Optional[Dict[str, Any]] = None,
+        workspace_telemetry: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
         """Handle mid-lesson questions: adaptive inline Frame 0 barge-in OR Call-Stack Frame 1 side pad."""
         session_0, bb_0, _ = self._load_session_and_truncate(
@@ -1302,6 +1472,23 @@ class MultiAgentRuntime:
         )
         if session_0 is None or bb_0 is None:
             return {"error": "No active lesson session."}
+        cid_0 = self._resolve_session_course_id(
+            session=session_0,
+            blackboard=bb_0,
+            target_file=target_file,
+        )
+        if cid_0:
+            bb_0.artifacts["course_id"] = cid_0
+        scoped_wt_0 = self._scope_telemetry_for_course(workspace_telemetry, cid_0)
+        if scoped_wt_0:
+            bb_0.artifacts["workspace_telemetry"] = dict(scoped_wt_0)
+            inline_prof = self._resolve_discipline_profile(
+                course_id=cid_0 or None,
+                target_file=target_file,
+                workspace_telemetry=bb_0.artifacts["workspace_telemetry"],
+            )
+            if inline_prof:
+                bb_0.artifacts["discipline_profile"] = inline_prof
 
         wants_inline = bool(
             (playhead_commit and (playhead_commit.get("truncated") or playhead_commit.get("inline_barge_in")))
@@ -1317,6 +1504,10 @@ class MultiAgentRuntime:
                 focused_element_id=focused_element_id,
                 widget_state=widget_state,
             )
+            if scoped_wt_0:
+                inline_task.metadata["workspace_telemetry"] = dict(scoped_wt_0)
+            elif isinstance(bb_0.artifacts.get("workspace_telemetry"), dict) and bb_0.artifacts["workspace_telemetry"]:
+                inline_task.metadata["workspace_telemetry"] = dict(bb_0.artifacts["workspace_telemetry"])
             inline_res = self.agents["professor"].run(inline_task, bb_0)
             return self._finalize_inline_barge_in_turn(
                 user_id=user_id,
@@ -1341,10 +1532,14 @@ class MultiAgentRuntime:
             widget_state=widget_state,
             board_context=board_context,
             language=language,
+            workspace_telemetry=scoped_wt_0,
         )
         if session is None or blackboard is None:
             return {"error": "No active lesson session."}
         lang = blackboard.language
+        scoped_side_wt = blackboard.artifacts.get("workspace_telemetry")
+        if isinstance(scoped_side_wt, dict) and scoped_side_wt and task is not None:
+            task.metadata["workspace_telemetry"] = dict(scoped_side_wt)
 
         if side_frame is None or task is None:
             popped_events = list(
@@ -1377,10 +1572,23 @@ class MultiAgentRuntime:
                 answer=result.message.content,
             )
             pub_sess = self._build_public_session(session, pre_blackboard)
+            raw_ui_actions = list((result.message.metadata or {}).get("ui_actions") or [])
+            norm_ui_actions: List[Dict[str, Any]] = []
+            for idx, ua in enumerate(raw_ui_actions, start=1):
+                norm_ui = normalize_ui_action(
+                    ua,
+                    idx=idx,
+                    workspace_telemetry=blackboard.artifacts.get("workspace_telemetry"),
+                    board_context=pre_blackboard.artifacts.get("board_state"),
+                    active_session=session,
+                )
+                if norm_ui is not None:
+                    norm_ui_actions.append(norm_ui)
             return {
                 "answer": result.message.content,
                 "sources": list(task.metadata.get("sources") or ([target_file] if target_file else [])),
                 "board_actions": list((result.message.metadata or {}).get("board_actions") or []),
+                "ui_actions": norm_ui_actions,
                 "board_state": pre_blackboard.artifacts.get("board_state"),
                 "session": pub_sess,
                 "call_stack": pub_sess.get("call_stack", []),
@@ -1418,6 +1626,7 @@ class MultiAgentRuntime:
         language: str = "",
         cancel_event: Any = None,
         playhead_commit: Optional[Dict[str, Any]] = None,
+        workspace_telemetry: Optional[Dict[str, Any]] = None,
     ) -> Iterable[Dict[str, Any]]:
         """Stream inline Frame 0 1-on-1 barge-in OR Call-Stack side Q&A / Course Trunk delegation."""
         session_0, bb_0, _ = self._load_session_and_truncate(
@@ -1431,6 +1640,23 @@ class MultiAgentRuntime:
         if session_0 is None or bb_0 is None:
             yield {"type": "error", "message": "No active lesson session."}
             return
+        cid_0 = self._resolve_session_course_id(
+            session=session_0,
+            blackboard=bb_0,
+            target_file=target_file,
+        )
+        if cid_0:
+            bb_0.artifacts["course_id"] = cid_0
+        scoped_wt_0 = self._scope_telemetry_for_course(workspace_telemetry, cid_0)
+        if scoped_wt_0:
+            bb_0.artifacts["workspace_telemetry"] = dict(scoped_wt_0)
+            inline_prof = self._resolve_discipline_profile(
+                course_id=cid_0 or None,
+                target_file=target_file,
+                workspace_telemetry=bb_0.artifacts["workspace_telemetry"],
+            )
+            if inline_prof:
+                bb_0.artifacts["discipline_profile"] = inline_prof
 
         wants_inline = bool(
             (playhead_commit and (playhead_commit.get("truncated") or playhead_commit.get("inline_barge_in")))
@@ -1446,6 +1672,10 @@ class MultiAgentRuntime:
                 focused_element_id=focused_element_id,
                 widget_state=widget_state,
             )
+            if scoped_wt_0:
+                inline_task.metadata["workspace_telemetry"] = dict(scoped_wt_0)
+            elif isinstance(bb_0.artifacts.get("workspace_telemetry"), dict) and bb_0.artifacts["workspace_telemetry"]:
+                inline_task.metadata["workspace_telemetry"] = dict(bb_0.artifacts["workspace_telemetry"])
             yield {
                 "type": "status",
                 "agent": "professor",
@@ -1462,17 +1692,41 @@ class MultiAgentRuntime:
                 and hasattr(agent, "stream_run")
             )
             inline_res = None
+            streamed_ui_actions: List[Dict[str, Any]] = []
             if can_stream:
                 for sev in agent.stream_run(inline_task, bb_0, cancel_event=cancel_event):
                     ev_type = sev.get("type")
                     if ev_type in {"_professor_result", "_specialist_result"}:
                         inline_res = sev.get("result")
+                    elif ev_type == "ui_action":
+                        raw_ui = sev.get("ui_action") if isinstance(sev.get("ui_action"), dict) else sev
+                        norm_ui = normalize_ui_action(
+                            raw_ui,
+                            workspace_telemetry=bb_0.artifacts.get("workspace_telemetry"),
+                            board_context=bb_0.artifacts.get("board_state"),
+                            active_session=session_0,
+                        )
+                        if norm_ui is not None:
+                            streamed_ui_actions.append(norm_ui)
+                            yield {"type": "ui_action", "agent": "professor", **norm_ui}
                     elif ev_type in {"token_delta", "board_action", "visual_action", "stage_directive", "board_narration_delta"}:
                         yield sev
             if inline_res is None:
                 inline_res = agent.run(inline_task, bb_0)
                 if inline_res.message.content:
                     yield {"type": "token_delta", "agent": "professor", "content": inline_res.message.content}
+                for ua in ((inline_res.message.metadata or {}).get("ui_actions") or []):
+                    norm_ui = normalize_ui_action(
+                        ua,
+                        workspace_telemetry=bb_0.artifacts.get("workspace_telemetry"),
+                        board_context=bb_0.artifacts.get("board_state"),
+                        active_session=session_0,
+                    )
+                    if norm_ui is not None:
+                        streamed_ui_actions.append(norm_ui)
+                        yield {"type": "ui_action", "agent": "professor", **norm_ui}
+            if inline_res is not None and streamed_ui_actions:
+                inline_res.message.metadata["ui_actions"] = list(streamed_ui_actions)
 
             payload = self._finalize_inline_barge_in_turn(
                 user_id=user_id,
@@ -1505,11 +1759,15 @@ class MultiAgentRuntime:
             widget_state=widget_state,
             board_context=board_context,
             language=language,
+            workspace_telemetry=scoped_wt_0,
         )
         if session is None or blackboard is None:
             yield {"type": "error", "message": "No active lesson session."}
             return
         lang = blackboard.language
+        scoped_side_wt = blackboard.artifacts.get("workspace_telemetry")
+        if isinstance(scoped_side_wt, dict) and scoped_side_wt and task is not None:
+            task.metadata["workspace_telemetry"] = dict(scoped_side_wt)
 
         if side_frame is None or task is None:
             popped_events = list(
@@ -1566,6 +1824,9 @@ class MultiAgentRuntime:
             and hasattr(agent, "stream_run")
         )
         result = None
+        streamed_ui_actions: List[Dict[str, Any]] = []
+        pending_pass1_ui: List[Dict[str, Any]] = []
+        pass1_spoken_chars = 0
         if can_stream:
             esc_req: Optional[Dict[str, Any]] = None
             esc_kind = ""
@@ -1575,12 +1836,41 @@ class MultiAgentRuntime:
                     esc_kind = str(ev_type)
                     payload_req = sev.get("escalate_global") or sev.get("lookup_section") or {}
                     esc_req = payload_req if isinstance(payload_req, dict) else {"query": query}
+                    pending_pass1_ui.clear()
+                    streamed_ui_actions = []
                     break
                 if ev_type in {"_professor_result", "_specialist_result"}:
                     result = sev.get("result")
+                elif ev_type == "ui_action":
+                    raw_ui = sev.get("ui_action") if isinstance(sev.get("ui_action"), dict) else sev
+                    norm_ui = normalize_ui_action(
+                        raw_ui,
+                        workspace_telemetry=blackboard.artifacts.get("workspace_telemetry"),
+                        board_context=blackboard.artifacts.get("board_state"),
+                        active_session=session,
+                    )
+                    if norm_ui is not None:
+                        if pass1_spoken_chars <= 24:
+                            pending_pass1_ui.append(norm_ui)
+                        else:
+                            streamed_ui_actions.append(norm_ui)
+                            yield {"type": "ui_action", "agent": "professor", **norm_ui}
                 elif ev_type in {"token_delta", "board_action", "visual_action", "stage_directive", "board_narration_delta"}:
+                    if ev_type == "token_delta":
+                        pass1_spoken_chars += len(str(sev.get("content") or "").strip())
+                        if pass1_spoken_chars > 24 and pending_pass1_ui:
+                            for p_ui in pending_pass1_ui:
+                                streamed_ui_actions.append(p_ui)
+                                yield {"type": "ui_action", "agent": "professor", **p_ui}
+                            pending_pass1_ui.clear()
                     yield sev
+            if esc_req is None and pending_pass1_ui:
+                for p_ui in pending_pass1_ui:
+                    streamed_ui_actions.append(p_ui)
+                    yield {"type": "ui_action", "agent": "professor", **p_ui}
+                pending_pass1_ui.clear()
             if esc_req and result is None:
+                streamed_ui_actions = []
                 if esc_kind == "escalate_global":
                     delegated_to_course = True
                 esc_q = str(esc_req.get("query") or query).strip()
@@ -1638,12 +1928,35 @@ class MultiAgentRuntime:
                     ev_type = sev.get("type")
                     if ev_type in {"_professor_result", "_specialist_result"}:
                         result = sev.get("result")
+                    elif ev_type == "ui_action":
+                        raw_ui = sev.get("ui_action") if isinstance(sev.get("ui_action"), dict) else sev
+                        norm_ui = normalize_ui_action(
+                            raw_ui,
+                            workspace_telemetry=blackboard.artifacts.get("workspace_telemetry"),
+                            board_context=blackboard.artifacts.get("board_state"),
+                            active_session=session,
+                        )
+                        if norm_ui is not None:
+                            streamed_ui_actions.append(norm_ui)
+                            yield {"type": "ui_action", "agent": "professor", **norm_ui}
                     elif ev_type in {"token_delta", "board_action", "visual_action", "stage_directive", "board_narration_delta"}:
                         yield sev
         if result is None:
             result = agent.run(task, blackboard)
             if result.message.content:
                 yield {"type": "token_delta", "agent": "professor", "content": result.message.content}
+            for ua in ((result.message.metadata or {}).get("ui_actions") or []):
+                norm_ui = normalize_ui_action(
+                    ua,
+                    workspace_telemetry=blackboard.artifacts.get("workspace_telemetry"),
+                    board_context=blackboard.artifacts.get("board_state"),
+                    active_session=session,
+                )
+                if norm_ui is not None:
+                    streamed_ui_actions.append(norm_ui)
+                    yield {"type": "ui_action", "agent": "professor", **norm_ui}
+        if result is not None and streamed_ui_actions:
+            result.message.metadata["ui_actions"] = list(streamed_ui_actions)
 
         if delegated_to_course and pre_blackboard is not None:
             answer_text = str(result.message.content or "")
@@ -1668,6 +1981,7 @@ class MultiAgentRuntime:
                 "board_actions": list(meta.get("board_actions") or []),
                 "board_state": pre_blackboard.artifacts.get("board_state"),
                 "visual_actions": visual_actions,
+                **({"ui_actions": list(meta["ui_actions"])} if meta.get("ui_actions") else {}),
                 "call_stack": pub_sess.get("call_stack", []),
                 "active_frame": pub_sess.get("active_frame"),
                 "session": pub_sess,
@@ -1969,6 +2283,16 @@ class MultiAgentRuntime:
                     result = sev.get("result")
                 elif ev_type == "token_delta" and self.stream_agent_outputs:
                     yield sev
+                elif ev_type == "ui_action":
+                    raw_ui = sev.get("ui_action") if isinstance(sev.get("ui_action"), dict) else sev
+                    norm_ui = normalize_ui_action(
+                        raw_ui,
+                        workspace_telemetry=blackboard.artifacts.get("workspace_telemetry"),
+                        board_context=blackboard.artifacts.get("board_state"),
+                        active_session=blackboard.artifacts.get("active_session"),
+                    )
+                    if norm_ui is not None:
+                        yield {"type": "ui_action", "agent": "professor", **norm_ui}
                 elif ev_type in {"board_action", "visual_action", "stage_directive", "board_narration_delta"}:
                     yield sev
         if result is None:
@@ -2031,6 +2355,16 @@ class MultiAgentRuntime:
                     "board_action": act,
                     "board_state": updated_board,
                 }
+        if not can_live_stream and meta.get("ui_actions"):
+            for ua in (meta.get("ui_actions") or []):
+                norm_ui = normalize_ui_action(
+                    ua,
+                    workspace_telemetry=blackboard.artifacts.get("workspace_telemetry"),
+                    board_context=blackboard.artifacts.get("board_state"),
+                    active_session=blackboard.artifacts.get("active_session"),
+                )
+                if norm_ui is not None:
+                    yield {"type": "ui_action", "agent": "professor", **norm_ui}
 
         # Handle [[SPAWN_SIMULATION]] autonomous subagent call
         if meta.get("spawn_simulation") and not sim and "simulation" in self.agents:
@@ -2188,16 +2522,6 @@ class MultiAgentRuntime:
             summary_card["stage_idx"] = int(sub_focus.get("stage_idx", 0) or 0)
             summary_card["total_stages"] = int(sub_focus.get("total_stages", 1) or 1)
             summary_card["next_sub_title"] = str(sub_focus.get("next_sub_title") or "")
-        yield {
-            "type": "final",
-            "agent": "professor",
-            "content": compiled_notes,
-            "board_state": board_state,
-            "summary_card": summary_card,
-            "stack_event": "section_popped",
-            "frame_tier": "section",
-        }
-
         if self.vector_db is not None or self.graph_db is not None:
             yield {"type": "status", "message": "MemoryAgent is persisting the final learning turn..."}
             persist_task = AgentTask(
@@ -2232,6 +2556,16 @@ class MultiAgentRuntime:
             target_file=target_file,
             target_section=target_section,
         )
+
+        yield {
+            "type": "final",
+            "agent": "professor",
+            "content": compiled_notes,
+            "board_state": board_state,
+            "summary_card": summary_card,
+            "stack_event": "section_popped",
+            "frame_tier": "section",
+        }
 
         if self.sleep_consolidator is not None and target_file:
             self.sleep_consolidator.schedule(
@@ -2869,6 +3203,7 @@ class MultiAgentRuntime:
         interactive_checkpoints: Optional[bool] = None,
         cancel_event: Optional[Any] = None,
         language: str = "",
+        workspace_telemetry: Optional[Dict[str, Any]] = None,
     ) -> Iterable[Dict[str, Any]]:
         """Run unified ProfessorAgent Socratic tutoring flow with Adaptive Beats, Dual-Depth & Course Call-Stack."""
         blackboard = self.build_blackboard(
@@ -2878,6 +3213,7 @@ class MultiAgentRuntime:
             step_data=step_data,
             macro_context=macro_context,
             language=language,
+            workspace_telemetry=workspace_telemetry,
         )
         lang = normalize_lang(blackboard.language)
         resolved_mode = prerequisite_mode or step_data.get("prerequisite_mode", "auto")
@@ -3245,6 +3581,7 @@ class MultiAgentRuntime:
         cancel_event: Optional[Any] = None,
         language: str = "",
         playhead_commit: Optional[Dict[str, Any]] = None,
+        workspace_telemetry: Optional[Dict[str, Any]] = None,
     ) -> Iterable[Dict[str, Any]]:
         """Restore Neo4j LessonSession + Call-Stack, evaluate reply/click/blank, and advance ProfessorAgent."""
         session = self.get_active_session(
@@ -3257,6 +3594,29 @@ class MultiAgentRuntime:
             return
 
         blackboard = BlackboardState.model_validate_json(session["blackboard_json"])
+        cid = self._resolve_session_course_id(
+            session=session,
+            blackboard=blackboard,
+            target_file=target_file,
+        )
+        if cid:
+            blackboard.artifacts["course_id"] = cid
+        scoped_wt = self._scope_telemetry_for_course(workspace_telemetry, cid)
+        if scoped_wt:
+            blackboard.artifacts["workspace_telemetry"] = scoped_wt
+        elif isinstance(blackboard.artifacts.get("workspace_telemetry"), dict) and blackboard.artifacts["workspace_telemetry"]:
+            rescoped = self._scope_telemetry_for_course(blackboard.artifacts["workspace_telemetry"], cid)
+            if rescoped:
+                blackboard.artifacts["workspace_telemetry"] = rescoped
+        latest_prof = self._resolve_discipline_profile(
+            course_id=cid or None,
+            target_file=target_file,
+            workspace_telemetry=blackboard.artifacts.get("workspace_telemetry") if isinstance(blackboard.artifacts.get("workspace_telemetry"), dict) else None,
+        )
+        if latest_prof:
+            blackboard.artifacts["discipline_profile"] = latest_prof
+        if isinstance(session.get("depth_mode"), str) and session["depth_mode"].strip().lower() in {"deep", "express"}:
+            blackboard.artifacts["depth_mode"] = session["depth_mode"].strip().lower()
         explicit_lang = str(language or "").strip()
         if not explicit_lang:
             db_lang = self._resolve_lang(user_id, "")
@@ -4355,6 +4715,16 @@ class MultiAgentRuntime:
                         if isinstance(b_act, dict) and b_act.get("op") == "new_sheet":
                             continue
                         yield sev
+                    elif ev_type == "ui_action":
+                        raw_ui = sev.get("ui_action") if isinstance(sev.get("ui_action"), dict) else sev
+                        norm_ui = normalize_ui_action(
+                            raw_ui,
+                            workspace_telemetry=blackboard.artifacts.get("workspace_telemetry"),
+                            board_context=blackboard.artifacts.get("board_state"),
+                            active_session=blackboard.artifacts.get("active_session"),
+                        )
+                        if norm_ui is not None:
+                            yield {"type": "ui_action", "agent": "professor", **norm_ui}
                     elif ev_type in {"board_narration_delta", "stage_directive", "visual_action"}:
                         yield sev
 
@@ -4373,6 +4743,16 @@ class MultiAgentRuntime:
                                 "board_action": act,
                                 "board_state": cur_board_state,
                             }
+                    non_stream_ui = list((supp_result.message.metadata or {}).get("ui_actions") or [])
+                    for ua in non_stream_ui:
+                        norm_ui = normalize_ui_action(
+                            ua,
+                            workspace_telemetry=blackboard.artifacts.get("workspace_telemetry"),
+                            board_context=blackboard.artifacts.get("board_state"),
+                            active_session=blackboard.artifacts.get("active_session"),
+                        )
+                        if norm_ui is not None:
+                            yield {"type": "ui_action", "agent": "professor", **norm_ui}
 
             CriticAgent._repair_board_state_in_place(blackboard)
             supp_result.message.metadata.setdefault("mode", "supplement")
@@ -4479,6 +4859,16 @@ class MultiAgentRuntime:
             )
             if self.stream_agent_outputs and rep_result.success:
                 yield {"type": "chunk", "content": rep_result.message.content}
+            if rep_result.success:
+                for ua in ((rep_result.message.metadata or {}).get("ui_actions") or []):
+                    norm_ui = normalize_ui_action(
+                        ua,
+                        workspace_telemetry=blackboard.artifacts.get("workspace_telemetry"),
+                        board_context=blackboard.artifacts.get("board_state"),
+                        active_session=blackboard.artifacts.get("active_session"),
+                    )
+                    if norm_ui is not None:
+                        yield {"type": "ui_action", "agent": "professor", **norm_ui}
             if rep_result.success and rep_result.message.content.strip():
                 fix_note_act = normalize_board_action(
                     {
@@ -4525,4 +4915,14 @@ class MultiAgentRuntime:
             )
             if self.stream_agent_outputs and retry_result.success:
                 yield {"type": "chunk", "content": retry_result.message.content}
+            if retry_result.success:
+                for ua in ((retry_result.message.metadata or {}).get("ui_actions") or []):
+                    norm_ui = normalize_ui_action(
+                        ua,
+                        workspace_telemetry=blackboard.artifacts.get("workspace_telemetry"),
+                        board_context=blackboard.artifacts.get("board_state"),
+                        active_session=blackboard.artifacts.get("active_session"),
+                    )
+                    if norm_ui is not None:
+                        yield {"type": "ui_action", "agent": "professor", **norm_ui}
             yield agent_result_to_event(retry_result)

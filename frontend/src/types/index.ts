@@ -1,3 +1,5 @@
+import type { CourseModeState, CourseProjectState } from "./futureStages.ts";
+
 export interface DocumentSummary {
   file_name: string;
   table_of_contents: Record<string, string[]>;
@@ -59,6 +61,8 @@ export interface DocumentDetails {
   progress: DocumentProgress;
   handovers?: SectionHandoverData[];
   parked_sessions?: ParkedSectionSession[];
+  mode_state?: CourseModeState | null;
+  project_state?: CourseProjectState | null;
 }
 
 export interface SubSectionItem {
@@ -434,6 +438,8 @@ export interface CourseSyllabusView {
   handovers?: SectionHandoverData[];
   parked_sessions?: ParkedSectionSession[];
   ingestion_status?: IngestionStatusData;
+  mode_state?: CourseModeState | null;
+  project_state?: CourseProjectState | null;
 }
 
 export interface GraphNodeItem {
@@ -630,6 +636,8 @@ export interface CourseWorkspaceItem {
   active_parked?: (ParkedSectionSession & { file_name?: string }) | null;
   created_at?: number | null;
   updated_at?: number | null;
+  mode_state?: CourseModeState | null;
+  project_state?: CourseProjectState | null;
 }
 
 export interface MatchedCourseRef {
@@ -789,3 +797,97 @@ export interface LLMTestResult {
   error?: string;
   state?: LLMSettingsState;
 }
+
+export {
+  IMPLICIT_OBSERVER_DEFAULTS,
+  IMPLICIT_SIGNAL_KINDS,
+} from "./telemetry.ts";
+export type {
+  BoardSheetKind,
+  BoardTelemetry,
+  CourseViewMode,
+  GraphScope,
+  GraphTelemetry,
+  ImplicitObservationPayload,
+  ImplicitSignalKind,
+  LessonTelemetry,
+  LiveWorkspaceTelemetry,
+  OmniBoardTab,
+  OmniTab,
+  QuizSubMode,
+  QuizTelemetry,
+  ReaderMode,
+  ReaderTelemetry,
+  SimulationTelemetry,
+  TelemetrySignal,
+  TelemetrySignalPayload,
+  WorkspaceTelemetryMessagePayload,
+  WorkspaceTelemetrySnapshot,
+} from "./telemetry.ts";
+
+export {
+  UI_ACTION_DYNAMIC_OVERWRITE_OPS,
+  UI_ACTION_STATUSES,
+  UI_ACTION_TIER1_OPS,
+  UI_ACTION_TIER2_OPS,
+  UI_AUTONOMY_TIERS,
+} from "./uiActions.ts";
+export type {
+  UIAction,
+  UIActionConfirmPayload,
+  UIActionDynamicOverwriteOp,
+  UIActionErrorPayload,
+  UIActionOp,
+  UIActionPayload,
+  UIActionResultPayload,
+  UIActionStatus,
+  UIActionTier1Op,
+  UIActionTier2Op,
+  UIActionWSEvent,
+  UIAutonomyTier,
+  UIStateUndoSnapshot,
+  UIUndoEntry,
+  UIUndoReaderSnapshot,
+  UIUndoSnapshot,
+} from "./uiActions.ts";
+
+export {
+  BG_EXTRACTION_STATUSES,
+  CODE_REVIEW_VERDICTS,
+  DISCIPLINE_CATEGORIES,
+  INGEST_DEPTH_CHOICES,
+  PR_REVIEW_SEVERITIES,
+  PROJECT_DIFFICULTIES,
+  PROJECT_MILESTONE_STATUSES,
+  PROJECT_SELECTION_MODES,
+  SUPPORTED_CODE_LANGUAGES,
+} from "./futureStages.ts";
+export type {
+  BgExtractionStatus,
+  ChapterProjectLink,
+  CodeFileBuffer,
+  CodeReviewVerdict,
+  CodeWorkbenchSession,
+  CourseModeState,
+  CourseProjectState,
+  DisciplineCategory,
+  DisciplineProfile,
+  IngestDepthChoice,
+  IngestionModeConfig,
+  InlinePRReview,
+  LosslessModeSwitchRequest,
+  LosslessModeSwitchResult,
+  PRReviewComment,
+  PRReviewSeverity,
+  ProjectDeliverable,
+  ProjectDifficulty,
+  ProjectMilestone,
+  ProjectMilestoneStatus,
+  ProjectSelectionMode,
+  ProjectStudioWorkspace,
+  ProjectSuggestion,
+  SupportedCodeLanguage,
+  SymbolicDryRunTrace,
+  SymbolicTraceStep,
+} from "./futureStages.ts";
+

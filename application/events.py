@@ -13,6 +13,7 @@ class EventKind(str, Enum):
     AGENT_END = "agent_end"
     VISUAL_ACTION = "visual_action"
     BOARD_ACTION = "board_action"
+    UI_ACTION = "ui_action"
     SOCRATIC_CHECKPOINT = "socratic_checkpoint"
     FINAL = "final"
     ERROR = "error"

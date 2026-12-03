@@ -1,4 +1,4 @@
-import React, { useMemo, useRef, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import {
   BookOpen,
   Check,
@@ -17,15 +17,28 @@ import {
   ZoomIn,
 } from "lucide-react";
 import { resolveAssetUrl } from "../../services/api";
-import type { BoardActionItem, SectionDetail, VisualFigure } from "../../types";
+import type {
+  BoardActionItem,
+  ReaderTelemetry,
+  SectionDetail,
+  VisualFigure,
+} from "../../types";
 import { FormattedContent } from "../common/FormattedContent";
 import { useI18n } from "../../i18n";
+import { truncateTelemetryText } from "../../utils/workspaceTelemetry";
+
+export type ReaderMode = "pdf" | "markdown" | "figures";
 
 export interface ReaderJumpTarget {
   seq: number;
+  mode?: ReaderMode;
   section?: string;
   pageNumber?: number;
   sourceFile?: string;
+  highlightText?: string;
+  highlightBox?: number[] | null;
+  zoomPct?: number;
+  sourceFilter?: string;
 }
 
 interface StudentReferenceReaderProps {
@@ -66,9 +79,19 @@ interface StudentReferenceReaderProps {
       croppedImageB64?: string;
     }
   ) => void;
+  onReaderTelemetryChange?: (patch: Partial<ReaderTelemetry>) => void;
+  onReaderDwellUpdate?: (payload: {
+    documentName: string;
+    mode: ReaderMode;
+    pageNumber: number;
+    sectionName: string;
+    dwellSeconds: number;
+    isVisible: boolean;
+    isEligible: boolean;
+    mainEntities: string[];
+    anchorNodes: string[];
+  }) => void;
 }
-
-type ReaderMode = "pdf" | "markdown" | "figures";
 
 export const StudentReferenceReader: React.FC<StudentReferenceReaderProps> = ({
   documentName,
@@ -84,6 +107,8 @@ export const StudentReferenceReader: React.FC<StudentReferenceReaderProps> = ({
   onPinFigureToBoard,
   onMarkConceptsLearned,
   onMagicAction,
+  onReaderTelemetryChange,
+  onReaderDwellUpdate,
 }) => {
   const { tx } = useI18n();
   const reqSeq = jumpRequest?.seq ?? 0;
@@ -151,11 +176,54 @@ export const StudentReferenceReader: React.FC<StudentReferenceReaderProps> = ({
     sourceFilter?: string;
   } | null>(null);
 
-  const [zoomPct, setZoomPct] = useState<number>(100);
+  const [zoomOverride, setZoomOverride] = useState<{
+    forSeq: number;
+    value: number;
+  } | null>(null);
+  const defaultZoomPct =
+    typeof jumpRequest?.zoomPct === "number" && Number.isFinite(jumpRequest.zoomPct)
+      ? Math.max(50, Math.min(250, Math.round(jumpRequest.zoomPct)))
+      : 100;
+  const zoomPct =
+    zoomOverride && zoomOverride.forSeq === reqSeq
+      ? zoomOverride.value
+      : defaultZoomPct;
+  const setZoomPct = (next: number | ((prev: number) => number)) => {
+    const resolved = typeof next === "function" ? next(zoomPct) : next;
+    setZoomOverride({ forSeq: reqSeq, value: resolved });
+  };
+
   const [cropMode, setCropMode] = useState<boolean>(false);
   const [dragBox, setDragBox] = useState<number[] | null>(null);
+  const [highlightBoxOverride, setHighlightBoxOverride] = useState<{
+    forSeq: number;
+    value: number[] | null;
+  } | null>(null);
+  const defaultHighlightBox =
+    Array.isArray(jumpRequest?.highlightBox) && jumpRequest.highlightBox.length === 4
+      ? jumpRequest.highlightBox
+      : null;
+  const highlightBox =
+    highlightBoxOverride && highlightBoxOverride.forSeq === reqSeq
+      ? highlightBoxOverride.value
+      : defaultHighlightBox;
+  const setHighlightBox = (box: number[] | null) => {
+    setHighlightBoxOverride({ forSeq: reqSeq, value: box });
+  };
+
   const [cropQuestion, setCropQuestion] = useState<string>("");
-  const [selectedText, setSelectedText] = useState<string>("");
+  const [selectedTextOverride, setSelectedTextOverride] = useState<{
+    forSeq: number;
+    value: string;
+  } | null>(null);
+  const defaultSelectedText = jumpRequest?.highlightText ?? "";
+  const selectedText =
+    selectedTextOverride && selectedTextOverride.forSeq === reqSeq
+      ? selectedTextOverride.value
+      : defaultSelectedText;
+  const setSelectedText = (val: string) => {
+    setSelectedTextOverride({ forSeq: reqSeq, value: val });
+  };
   const [excerptQuestion, setExcerptQuestion] = useState<string>("");
   const [showCustomAsk, setShowCustomAsk] = useState<boolean>(false);
 
@@ -200,7 +268,9 @@ export const StudentReferenceReader: React.FC<StudentReferenceReaderProps> = ({
     jumpRequest?.section || liveBoardSection || activeTeacherSection || sections[0]?.section || "";
   const fallbackSecObj =
     sections.find((s) => s.section === fallbackSection) || sections[0] || null;
-  const effectiveSourceFilter = hasOverride ? navOverride.sourceFilter || "all" : "all";
+  const effectiveSourceFilter = hasOverride
+    ? navOverride.sourceFilter || "all"
+    : jumpRequest?.sourceFilter || "all";
   const visiblePages = useMemo(
     () =>
       effectiveSourceFilter === "all"
@@ -220,11 +290,13 @@ export const StudentReferenceReader: React.FC<StudentReferenceReaderProps> = ({
     visiblePages[0]?.pageNumber ??
     1;
   const defaultMode: ReaderMode =
-    (jumpRequest?.pageNumber || liveBoardPage) && allPages.length > 0
-      ? "pdf"
-      : allPages.length > 0
-        ? "pdf"
-        : "markdown";
+    jumpRequest?.mode === "markdown"
+      ? "markdown"
+      : jumpRequest?.mode === "figures"
+        ? "figures"
+        : allPages.length > 0
+          ? "pdf"
+          : "markdown";
 
   const effectiveMode: ReaderMode = hasOverride
     ? navOverride.mode === "pdf" && visiblePages.length === 0
@@ -255,6 +327,7 @@ export const StudentReferenceReader: React.FC<StudentReferenceReaderProps> = ({
       sourceFilter:
         patch.sourceFilter !== undefined ? patch.sourceFilter : effectiveSourceFilter,
     });
+    setHighlightBox(null);
   };
 
   const currentSecDetail =
@@ -271,6 +344,143 @@ export const StudentReferenceReader: React.FC<StudentReferenceReaderProps> = ({
   const resolvedPageIdx =
     currentPageIdx >= 0 ? currentPageIdx : visiblePages.length > 0 ? 0 : -1;
   const currentPage = resolvedPageIdx >= 0 ? visiblePages[resolvedPageIdx] : null;
+
+  const resolvedPageNumber = currentPage?.pageNumber ?? effectivePageNum;
+  const resolvedSourceFile =
+    currentPage?.sourceFile || effectiveSourceFile || "";
+  const resolvedSection = currentSecDetail?.section || effectiveSection || "";
+  const highlightedTextForTelemetry = truncateTelemetryText(selectedText, 600);
+  const activeOverlayBox = dragBox || highlightBox;
+  const cropBoxKey =
+    activeOverlayBox && activeOverlayBox.length === 4
+      ? activeOverlayBox.join(",")
+      : "";
+  const locationKey = `${documentName}::${effectiveMode}::${resolvedSourceFile}::${resolvedPageNumber}::${resolvedSection}`;
+
+  const onReaderTelemetryRef = useRef(onReaderTelemetryChange);
+  const onReaderDwellRef = useRef(onReaderDwellUpdate);
+
+  const dwellMsRef = useRef<number>(0);
+  const lastTickAtRef = useRef<number>(0);
+  const isDocVisibleRef = useRef<boolean>(
+    typeof document !== "undefined" ? !document.hidden : true
+  );
+  const dwellMetaRef = useRef({
+    documentName,
+    effectiveMode,
+    resolvedPageNumber,
+    resolvedSection,
+    currentPage,
+    currentSecDetail,
+    sectionsCount: sections.length,
+  });
+
+  useEffect(() => {
+    onReaderTelemetryRef.current = onReaderTelemetryChange;
+    onReaderDwellRef.current = onReaderDwellUpdate;
+    dwellMetaRef.current = {
+      documentName,
+      effectiveMode,
+      resolvedPageNumber,
+      resolvedSection,
+      currentPage,
+      currentSecDetail,
+      sectionsCount: sections.length,
+    };
+  });
+
+  useEffect(() => {
+    dwellMsRef.current = 0;
+    lastTickAtRef.current = Date.now();
+  }, [locationKey]);
+
+  useEffect(() => {
+    const parsedCropBox = cropBoxKey
+      ? cropBoxKey.split(",").map(Number)
+      : null;
+    onReaderTelemetryRef.current?.({
+      is_open: true,
+      mode: effectiveMode,
+      page_number: resolvedPageNumber,
+      source_file: resolvedSourceFile,
+      section: resolvedSection,
+      highlighted_text: highlightedTextForTelemetry,
+      crop_box: parsedCropBox,
+      zoom_pct: zoomPct,
+      dwell_seconds: Math.floor(dwellMsRef.current / 1000),
+    });
+  }, [
+    effectiveMode,
+    resolvedPageNumber,
+    resolvedSourceFile,
+    resolvedSection,
+    highlightedTextForTelemetry,
+    cropBoxKey,
+    zoomPct,
+  ]);
+
+  useEffect(() => {
+    if (lastTickAtRef.current === 0) {
+      lastTickAtRef.current = Date.now();
+    }
+    const handleVisibility = () => {
+      isDocVisibleRef.current =
+        typeof document !== "undefined" ? !document.hidden : true;
+      lastTickAtRef.current = Date.now();
+    };
+    if (typeof document !== "undefined") {
+      document.addEventListener("visibilitychange", handleVisibility);
+    }
+
+    const timer = setInterval(() => {
+      const now = Date.now();
+      const visible =
+        typeof document !== "undefined"
+          ? !document.hidden && isDocVisibleRef.current
+          : isDocVisibleRef.current;
+      if (visible) {
+        dwellMsRef.current += Math.max(0, now - lastTickAtRef.current);
+      }
+      lastTickAtRef.current = now;
+
+      const dwellSeconds = Math.floor(dwellMsRef.current / 1000);
+      onReaderTelemetryRef.current?.({ dwell_seconds: dwellSeconds });
+
+      const meta = dwellMetaRef.current;
+      const sec = meta.currentSecDetail;
+      const hasContent =
+        meta.effectiveMode === "pdf"
+          ? Boolean(meta.currentPage)
+          : meta.effectiveMode === "markdown"
+            ? (sec?.page_content?.trim().length ?? 0) >= 120
+            : false;
+      const baseEligible =
+        meta.sectionsCount > 0 &&
+        sec !== null &&
+        hasContent &&
+        (!sec.handover || (sec.unlearned_prerequisites?.length ?? 0) > 0);
+
+      onReaderDwellRef.current?.({
+        documentName: meta.documentName,
+        mode: meta.effectiveMode,
+        pageNumber: meta.resolvedPageNumber,
+        sectionName: meta.resolvedSection,
+        dwellSeconds,
+        isVisible: visible,
+        isEligible: baseEligible,
+        mainEntities: sec?.main_entities || [],
+        anchorNodes: sec?.anchor_nodes || [],
+      });
+    }, 1000);
+
+    return () => {
+      clearInterval(timer);
+      if (typeof document !== "undefined") {
+        document.removeEventListener("visibilitychange", handleVisibility);
+      }
+      dwellMsRef.current = 0;
+    };
+  }, []);
 
   const teacherSec = latestTeacherLoc?.section || activeTeacherSection || "";
   const teacherSecObj = sections.find((s) => s.section === teacherSec) || null;
@@ -401,7 +611,11 @@ export const StudentReferenceReader: React.FC<StudentReferenceReaderProps> = ({
     if (typeof window === "undefined") return;
     const raw = window.getSelection()?.toString().trim() || "";
     if (raw.length >= 6) {
-      setSelectedText(raw.length > 900 ? `${raw.slice(0, 897)}...` : raw);
+      setSelectedText(
+        raw.length > 900
+          ? `${truncateTelemetryText(raw, 897)}...`
+          : truncateTelemetryText(raw, 900)
+      );
     }
   };
 
@@ -435,7 +649,7 @@ export const StudentReferenceReader: React.FC<StudentReferenceReaderProps> = ({
   };
 
   return (
-    <div className="flex flex-col h-full bg-white">
+    <div data-testid="reader-drawer" className="flex flex-col h-full bg-white">
       {/* Reader Header */}
       <div className="px-3.5 py-2.5 border-b border-[#E2E7F0] bg-[#F8FAFC] space-y-2.5">
         <div className="flex items-center justify-between gap-2">
@@ -461,6 +675,7 @@ export const StudentReferenceReader: React.FC<StudentReferenceReaderProps> = ({
             {(hasOverride || isAwayFromTeacher) && (
               <button
                 type="button"
+                data-testid="reader-sync-btn"
                 onClick={() => {
                   setNavOverride(null);
                   if (teacherPage || teacherSec) {
@@ -487,6 +702,7 @@ export const StudentReferenceReader: React.FC<StudentReferenceReaderProps> = ({
             )}
             <button
               type="button"
+              data-testid="reader-close-btn"
               onClick={onClose}
               title={tx(
                 "Đóng Ngăn Giáo Trình để mở rộng Bảng Nháp",
@@ -505,6 +721,7 @@ export const StudentReferenceReader: React.FC<StudentReferenceReaderProps> = ({
             {allPages.length > 0 && (
               <button
                 type="button"
+                data-testid="reader-mode-pdf"
                 onClick={() => updateNav({ mode: "pdf" })}
                 className={`flex items-center gap-1 px-2 py-1 rounded-md text-[11px] font-medium transition-all ${
                   effectiveMode === "pdf"
@@ -518,6 +735,7 @@ export const StudentReferenceReader: React.FC<StudentReferenceReaderProps> = ({
             )}
             <button
               type="button"
+              data-testid="reader-mode-markdown"
               onClick={() => updateNav({ mode: "markdown" })}
               className={`flex items-center gap-1 px-2 py-1 rounded-md text-[11px] font-medium transition-all ${
                 effectiveMode === "markdown"
@@ -531,6 +749,7 @@ export const StudentReferenceReader: React.FC<StudentReferenceReaderProps> = ({
             {allFigures.length > 0 && (
               <button
                 type="button"
+                data-testid="reader-mode-figures"
                 onClick={() => updateNav({ mode: "figures" })}
                 className={`flex items-center gap-1 px-2 py-1 rounded-md text-[11px] font-medium transition-all ${
                   effectiveMode === "figures"
@@ -547,6 +766,7 @@ export const StudentReferenceReader: React.FC<StudentReferenceReaderProps> = ({
           {sections.length > 0 && (
             <select
               id="reader-section-select"
+              data-testid="reader-section-select"
               name="reader_section"
               value={effectiveSection}
               onChange={(e) => {
@@ -691,6 +911,7 @@ export const StudentReferenceReader: React.FC<StudentReferenceReaderProps> = ({
               <div className="flex items-center gap-1">
                 <button
                   type="button"
+                  data-testid="reader-prev-page"
                   disabled={resolvedPageIdx <= 0}
                   onClick={() => {
                     if (resolvedPageIdx > 0) {
@@ -708,6 +929,7 @@ export const StudentReferenceReader: React.FC<StudentReferenceReaderProps> = ({
                   <ChevronLeft className="w-3.5 h-3.5" strokeWidth={1.75} />
                 </button>
                 <select
+                  data-testid="reader-page-select"
                   value={currentPage.key}
                   onChange={(e) => {
                     const found = visiblePages.find((p) => p.key === e.target.value);
@@ -732,6 +954,7 @@ export const StudentReferenceReader: React.FC<StudentReferenceReaderProps> = ({
                 </select>
                 <button
                   type="button"
+                  data-testid="reader-next-page"
                   disabled={resolvedPageIdx >= visiblePages.length - 1}
                   onClick={() => {
                     if (resolvedPageIdx < visiblePages.length - 1) {
@@ -753,6 +976,7 @@ export const StudentReferenceReader: React.FC<StudentReferenceReaderProps> = ({
               <div className="flex items-center gap-1.5">
                 <button
                   type="button"
+                  data-testid="reader-zoom-btn"
                   onClick={() => setZoomPct((z) => (z === 100 ? 125 : z === 125 ? 150 : 100))}
                   className="inline-flex items-center gap-1 px-2 py-1 rounded-lg bg-[#F5F7FA] hover:bg-[#EEF2F7] border border-[#E2E7F0] text-[11px] font-mono tabular-nums text-[#0B0D12]"
                   title={tx("Đổi mức phóng to trang PDF", "Cycle PDF zoom level")}
@@ -762,6 +986,7 @@ export const StudentReferenceReader: React.FC<StudentReferenceReaderProps> = ({
                 </button>
                 <button
                   type="button"
+                  data-testid="reader-crop-toggle"
                   onClick={() => {
                     setCropMode((v) => !v);
                     setDragBox(null);
@@ -872,6 +1097,7 @@ export const StudentReferenceReader: React.FC<StudentReferenceReaderProps> = ({
             <div className="overflow-auto rounded-xl border border-[#CBD5E1] bg-[#E9EEF6] p-2">
               <div
                 ref={pdfWrapRef}
+                data-testid="reader-pdf-canvas"
                 onMouseDown={handleCropMouseDown}
                 onMouseMove={handleCropMouseMove}
                 onMouseUp={handleCropMouseUp}
@@ -887,6 +1113,7 @@ export const StudentReferenceReader: React.FC<StudentReferenceReaderProps> = ({
                   className="w-full h-auto block rounded-lg bg-white"
                 />
                 {(dragBox ||
+                  (!cropMode && highlightBox && highlightBox.length === 4) ||
                   (!cropMode &&
                     liveBoardPage === currentPage.pageNumber &&
                     (!liveBoardSource || liveBoardSource === currentPage.sourceFile) &&
@@ -896,6 +1123,22 @@ export const StudentReferenceReader: React.FC<StudentReferenceReaderProps> = ({
                     preserveAspectRatio="none"
                     className="absolute inset-0 w-full h-full pointer-events-none"
                   >
+                    {!dragBox &&
+                      !cropMode &&
+                      highlightBox &&
+                      highlightBox.length === 4 && (
+                      <rect
+                        data-testid="reader-programmatic-highlight-box"
+                        x={highlightBox[1]}
+                        y={highlightBox[0]}
+                        width={Math.max(10, highlightBox[3] - highlightBox[1])}
+                        height={Math.max(10, highlightBox[2] - highlightBox[0])}
+                        rx="8"
+                        fill="rgba(245, 158, 11, 0.18)"
+                        stroke="#D97706"
+                        strokeWidth="5"
+                      />
+                    )}
                     {!dragBox &&
                       liveBoardPage === currentPage.pageNumber &&
                       (!liveBoardSource || liveBoardSource === currentPage.sourceFile) &&
@@ -968,13 +1211,17 @@ export const StudentReferenceReader: React.FC<StudentReferenceReaderProps> = ({
           currentSecDetail && (
             <div className="space-y-3">
               {selectedText && (
-                <div className="sticky top-0 z-10 p-3 rounded-xl bg-white border border-[#2563EB] shadow-popover space-y-2">
+                <div
+                  data-testid="reader-excerpt-banner"
+                  className="sticky top-0 z-10 p-3 rounded-xl bg-white border border-[#2563EB] shadow-popover space-y-2"
+                >
                   <div className="flex items-start justify-between gap-2 text-[11px] text-[#0B0D12]">
                     <span className="line-clamp-2 italic text-[#4B5565]">
                       &ldquo;{selectedText}&rdquo;
                     </span>
                     <button
                       type="button"
+                      data-testid="reader-clear-excerpt-btn"
                       aria-label={tx("Bỏ đoạn đang chọn", "Clear excerpt")}
                       onClick={() => setSelectedText("")}
                       className="text-[#697586] hover:text-[#0B0D12] shrink-0"
@@ -1071,10 +1318,18 @@ export const StudentReferenceReader: React.FC<StudentReferenceReaderProps> = ({
               )}
 
               <div
+                data-testid="reader-markdown-body"
                 onMouseUp={handleMarkdownSelection}
                 className="p-4 rounded-xl bg-white border border-[#E2E7F0] text-xs text-[#0B0D12] select-text"
               >
-                <FormattedContent content={currentSecDetail.page_content} />
+                <FormattedContent
+                  content={currentSecDetail.page_content}
+                  highlights={
+                    selectedText.trim().length >= 3
+                      ? [selectedText.trim()]
+                      : undefined
+                  }
+                />
               </div>
             </div>
           )

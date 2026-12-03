@@ -12,6 +12,7 @@ from api.app import create_app
 from api.dependencies import get_learning_app
 from application.contracts import IngestDocumentRequest
 from application.facade import LearningApplication
+from application.project_studio_service import ProjectStudioService
 from application.syllabus_merger import (
     CourseSyllabusBuilder,
     _strip_container_prefix,
@@ -534,4 +535,389 @@ def test_prefix_boilerplate_guards_and_untaught_title_upgrade(monkeypatch, tmp_p
     assert svm_unit["title"] == "Máy Vector Hỗ Trợ (SVM)"
     intro_unit = next(u for u in v2["units"] if u["unit_id"] != orig_uid)
     assert len(intro_unit["source_slices"]) == 1
+
+
+def test_multidoc_chapter_and_milestone_order_deterministic_under_reversed_uuids(monkeypatch, tmp_path):
+    facade, dag, vector, _, _ = _make_harness(monkeypatch, tmp_path)
+    studio = ProjectStudioService(graph_store=dag, vector_store=vector)
+
+    reversed_uuids = iter([
+        uuid.UUID("ffffffff-0000-4000-8000-000000000001"),
+        uuid.UUID("00000000-0000-4000-8000-000000000002"),
+        uuid.UUID("00000001-0000-4000-8000-000000000003"),
+        uuid.UUID("00000002-0000-4000-8000-000000000004"),
+    ])
+    monkeypatch.setattr("application.syllabus_merger.uuid.uuid4", lambda: next(reversed_uuids))
+
+    course = dag.create_course("Deterministic MultiDoc Course", course_id="course_det_order")
+    cid = course["course_id"]
+
+    d1 = "doc_1__intro.md"
+    dag.attach_document_to_course(course_id=cid, doc_id=d1, display_name="Doc 1 Intro")
+    dag.save_table_of_contents(d1, {"Chapter 1: Intro": ["Linear Algebra Basics"]})
+    vector.upsert_section(
+        "Linear algebra vector space and matrix foundations.",
+        {"source": d1, "section": "Linear Algebra Basics", "Chapter": "Chapter 1: Intro", "seq_id": 0, "main_entities": ["Linear Algebra"]},
+        _pid("det_d1_s1"),
+    )
+
+    syl_1 = facade.get_course_syllabus_view(cid, user_id="u_det")
+    assert [u["chapter"] for u in syl_1["units"]] == ["Chapter 1: Intro"]
+    u_d1_id = syl_1["units"][0]["unit_id"]
+    assert u_d1_id == "unit_ffffffff"
+
+    sel_state = studio.select_project(
+        course_id=cid,
+        user_id="u_det",
+        selection_mode="custom",
+        custom_title="Course Capstone",
+    )
+    assert sel_state.enabled is True
+    assert [m.linked_chapter for m in sel_state.workspace.milestones] == ["Chapter 1: Intro"]
+
+    d2 = "doc_2__followup.md"
+    dag.attach_document_to_course(course_id=cid, doc_id=d2, display_name="Doc 2 Followup")
+    dag.save_table_of_contents(d2, {"Chapter 2: Alpha": ["SVM Margin"], "Chapter 3: Beta": ["Kernel Trick"]})
+    vector.upsert_section(
+        "Support vector machine margin hyperplane geometry.",
+        {"source": d2, "section": "SVM Margin", "Chapter": "Chapter 2: Alpha", "seq_id": 0, "main_entities": ["SVM"]},
+        _pid("det_d2_s1"),
+    )
+    vector.upsert_section(
+        "Kernel trick RBF dual formulation.",
+        {"source": d2, "section": "Kernel Trick", "Chapter": "Chapter 3: Beta", "seq_id": 1, "main_entities": ["Kernel"]},
+        _pid("det_d2_s2"),
+    )
+
+    syl_2 = facade.get_course_syllabus_view(cid, user_id="u_det")
+    assert [u["chapter"] for u in syl_2["units"]] == [
+        "Chapter 1: Intro",
+        "Chapter 2: Alpha",
+        "Chapter 3: Beta",
+    ]
+    assert list(syl_2["table_of_contents"].keys()) == [
+        "Chapter 1: Intro",
+        "Chapter 2: Alpha",
+        "Chapter 3: Beta",
+    ]
+    # Prove d2 unit_ids actually sort lexicographically before d1's unit_id
+    u_d2_ids = [u["unit_id"] for u in syl_2["units"][1:]]
+    assert all(uid < u_d1_id for uid in u_d2_ids)
+
+    # Verify doc_order and rel_pos persisted on source_slices
+    assert syl_2["units"][0]["source_slices"][0]["doc_order"] == 0
+    assert syl_2["units"][0]["source_slices"][0]["rel_pos"] == 0.0
+    assert syl_2["units"][1]["source_slices"][0]["doc_order"] == 1
+    assert syl_2["units"][1]["source_slices"][0]["rel_pos"] == 0.0
+    assert syl_2["units"][2]["source_slices"][0]["doc_order"] == 1
+    assert syl_2["units"][2]["source_slices"][0]["rel_pos"] == 0.5
+
+    synced = studio.sync_milestones_with_syllabus(course_id=cid, user_id="u_det", syllabus=syl_2)
+    assert synced.workspace is not None
+    assert [m.linked_chapter for m in synced.workspace.milestones] == [
+        "Chapter 1: Intro",
+        "Chapter 2: Alpha",
+        "Chapter 3: Beta",
+    ]
+    assert [m.order_index for m in synced.workspace.milestones] == [0, 1, 2]
+
+    # Re-sorting persisted units (without _raw_slices) remains deterministic even if reversed
+    builder = CourseSyllabusBuilder(vector_store=vector, graph_store=dag)
+    resorted = builder._topological_sort_clusters(list(reversed(syl_2["units"])))
+    assert [u["chapter"] for u in resorted] == [
+        "Chapter 1: Intro",
+        "Chapter 2: Alpha",
+        "Chapter 3: Beta",
+    ]
+
+
+def test_topological_sort_clusters_persisted_slices_and_empty_slices_type_safe():
+    builder = CourseSyllabusBuilder(vector_store=None, graph_store=None)
+    units = [
+        {
+            "unit_id": "unit_00000000",
+            "title": "Second Doc Unit",
+            "chapter": "Chapter 2",
+            "source_slices": [
+                {
+                    "doc_id": "d2.md",
+                    "section": "S2",
+                    "role": "deep_theory",
+                    "doc_order": 1,
+                    "seq_id": 0,
+                    "rel_pos": 0.0,
+                    "main_entities": [],
+                }
+            ],
+        },
+        {
+            "unit_id": "unit_empty",
+            "title": "Empty Slice Unit",
+            "chapter": "Chapter Empty",
+            "source_slices": [],
+        },
+        {
+            "unit_id": "unit_ffffffff",
+            "title": "First Doc Unit",
+            "chapter": "Chapter 1",
+            "source_slices": [
+                {
+                    "doc_id": "d1.md",
+                    "section": "S1",
+                    "role": "deep_theory",
+                    "doc_order": 0,
+                    "seq_id": 0,
+                    "rel_pos": 0.0,
+                    "main_entities": [],
+                }
+            ],
+        },
+    ]
+    ordered = builder._topological_sort_clusters(units)
+    assert len(ordered) == 3
+    non_empty_ids = [u["unit_id"] for u in ordered if u["source_slices"]]
+    assert non_empty_ids == ["unit_ffffffff", "unit_00000000"]
+
+
+def test_multichapter_sequential_doc_attach_preserves_chapter_and_milestone_order(monkeypatch, tmp_path):
+    facade, dag, vector, _, _ = _make_harness(monkeypatch, tmp_path)
+    studio = ProjectStudioService(graph_store=dag, vector_store=vector)
+
+    descending_uuids = iter([
+        uuid.UUID("ffffffff-0000-4000-8000-000000000001"),
+        uuid.UUID("eeeeeeee-0000-4000-8000-000000000002"),
+        uuid.UUID("00000003-0000-4000-8000-000000000003"),
+        uuid.UUID("00000002-0000-4000-8000-000000000004"),
+        uuid.UUID("00000001-0000-4000-8000-000000000005"),
+        uuid.UUID("00000000-0000-4000-8000-000000000006"),
+    ])
+    monkeypatch.setattr("application.syllabus_merger.uuid.uuid4", lambda: next(descending_uuids))
+
+    course = dag.create_course("Sequential MultiChapter Course", course_id="course_seq_multi")
+    cid = course["course_id"]
+
+    d1 = "doc_1__foundations.md"
+    dag.attach_document_to_course(course_id=cid, doc_id=d1, display_name="Doc 1 Foundations")
+    dag.save_table_of_contents(
+        d1,
+        {
+            "Chapter 1: Vectors": ["Vector Basics"],
+            "Chapter 2: Eigenvalues": ["Eigen Decomposition"],
+        },
+    )
+    vector.upsert_section(
+        "Linear algebra vector space and dot products.",
+        {"source": d1, "section": "Vector Basics", "Chapter": "Chapter 1: Vectors", "seq_id": 0, "main_entities": ["Vectors"]},
+        _pid("seq_d1_s1"),
+    )
+    vector.upsert_section(
+        "Support vector machine margin and hyperplane geometry.",
+        {"source": d1, "section": "Eigen Decomposition", "Chapter": "Chapter 2: Eigenvalues", "seq_id": 1, "main_entities": ["Eigenvalues"]},
+        _pid("seq_d1_s2"),
+    )
+
+    dag.save_section_handover("u_seq", d1, "Vector Basics", {"summary": "Completed Vectors"})
+    dag.mark_concept_as_learned("u_seq", "Vectors")
+
+    sel_state = studio.select_project(
+        course_id=cid,
+        user_id="u_seq",
+        selection_mode="custom",
+        custom_title="Linear Algebra Capstone",
+    )
+    assert sel_state.enabled is True
+    assert [m.linked_chapter for m in sel_state.workspace.milestones] == [
+        "Chapter 1: Vectors",
+        "Chapter 2: Eigenvalues",
+    ]
+    assert [m.status for m in sel_state.workspace.milestones] == ["completed", "available"]
+    ms_ch2_id = sel_state.workspace.milestones[1].milestone_id
+    assert sel_state.workspace.active_milestone_id == ms_ch2_id
+
+    d2 = "doc_2__advanced.md"
+    dag.attach_document_to_course(course_id=cid, doc_id=d2, display_name="Doc 2 Advanced")
+    dag.save_table_of_contents(
+        d2,
+        {
+            "Chapter 3: SVD": ["Singular Value Decomposition"],
+            "Chapter 4: PCA": ["Principal Components"],
+        },
+    )
+    vector.upsert_section(
+        "Kernel trick RBF dual formulation and Mercer theorem.",
+        {"source": d2, "section": "Singular Value Decomposition", "Chapter": "Chapter 3: SVD", "seq_id": 0, "main_entities": ["SVD"]},
+        _pid("seq_d2_s1"),
+    )
+    vector.upsert_section(
+        "Breadth-first graph traversal and BFS queue ordering.",
+        {"source": d2, "section": "Principal Components", "Chapter": "Chapter 4: PCA", "seq_id": 1, "main_entities": ["PCA"]},
+        _pid("seq_d2_s2"),
+    )
+
+    syl_2 = facade.get_course_syllabus_view(cid, user_id="u_seq")
+    expected_chapters = [
+        "Chapter 1: Vectors",
+        "Chapter 2: Eigenvalues",
+        "Chapter 3: SVD",
+        "Chapter 4: PCA",
+    ]
+    assert [u["chapter"] for u in syl_2["units"]] == expected_chapters
+    assert list(syl_2["table_of_contents"].keys()) == expected_chapters
+
+    synced = studio.sync_milestones_with_syllabus(course_id=cid, user_id="u_seq", syllabus=syl_2)
+    assert synced.workspace is not None
+    assert [m.linked_chapter for m in synced.workspace.milestones] == expected_chapters
+    assert [m.status for m in synced.workspace.milestones] == ["completed", "available", "locked", "locked"]
+    assert synced.workspace.active_milestone_id == ms_ch2_id
+
+
+def test_merged_supplement_slice_in_d2_preserves_d1_chapter_order(monkeypatch, tmp_path):
+    facade, dag, vector, _, _ = _make_harness(monkeypatch, tmp_path)
+
+    reversed_uuids = iter([
+        uuid.UUID("ffffffff-0000-4000-8000-000000000001"),
+        uuid.UUID("00000001-0000-4000-8000-000000000002"),
+        uuid.UUID("00000000-0000-4000-8000-000000000003"),
+    ])
+    monkeypatch.setattr("application.syllabus_merger.uuid.uuid4", lambda: next(reversed_uuids))
+
+    course = dag.create_course("Merged Supplement Order Course", course_id="course_merged_supp")
+    cid = course["course_id"]
+
+    d1 = "doc_1__core.md"
+    dag.attach_document_to_course(course_id=cid, doc_id=d1, display_name="Doc 1 Core")
+    dag.save_table_of_contents(
+        d1,
+        {
+            "Chapter 1: Foundations": ["Linear Algebra Foundations"],
+            "Chapter 2: Classifiers": ["Support Vector Machine (SVM)"],
+        },
+    )
+    vector.upsert_section(
+        "Linear algebra vector space and matrix operations.",
+        {
+            "source": d1,
+            "section": "Linear Algebra Foundations",
+            "Chapter": "Chapter 1: Foundations",
+            "seq_id": 0,
+            "main_entities": ["Linear Algebra"],
+        },
+        _pid("supp_d1_s1"),
+    )
+    vector.upsert_section(
+        "Support vector machine maximum margin hyperplane theory.",
+        {
+            "source": d1,
+            "section": "Support Vector Machine (SVM)",
+            "Chapter": "Chapter 2: Classifiers",
+            "seq_id": 1,
+            "main_entities": ["SVM"],
+        },
+        _pid("supp_d1_s2"),
+    )
+
+    d2 = "doc_2__exercises.md"
+    dag.attach_document_to_course(course_id=cid, doc_id=d2, display_name="Doc 2 Exercises")
+    dag.save_table_of_contents(d2, {"Chapter 3: Practice": ["Bài tập SVM"]})
+    vector.upsert_section(
+        "Bài tập thực hành support vector machine margin hyperplane.",
+        {
+            "source": d2,
+            "section": "Bài tập SVM",
+            "Chapter": "Chapter 3: Practice",
+            "seq_id": 0,
+            "main_entities": ["SVM"],
+        },
+        _pid("supp_d2_s1"),
+    )
+
+    syl = facade.get_course_syllabus_view(cid, user_id="u_supp")
+    assert len(syl["units"]) == 2
+    assert syl["units"][0]["chapter"] == "Chapter 1: Foundations"
+    assert syl["units"][1]["chapter"] == "Chapter 2: Classifiers"
+    assert syl["units"][1]["unit_id"] < syl["units"][0]["unit_id"]
+
+    builder = CourseSyllabusBuilder(vector_store=vector, graph_store=dag)
+    resorted = builder._topological_sort_clusters(list(reversed(syl["units"])))
+    assert [u["chapter"] for u in resorted] == [
+        "Chapter 1: Foundations",
+        "Chapter 2: Classifiers",
+    ]
+
+
+def test_sync_milestones_never_locks_previously_available_milestone(monkeypatch, tmp_path):
+    facade, dag, vector, _, _ = _make_harness(monkeypatch, tmp_path)
+    studio = ProjectStudioService(graph_store=dag, vector_store=vector)
+
+    course = dag.create_course("Available Preservation Course", course_id="course_avail_preserve")
+    cid = course["course_id"]
+    d1 = "doc_avail.md"
+    dag.attach_document_to_course(course_id=cid, doc_id=d1, display_name="Doc Avail")
+    dag.save_table_of_contents(
+        d1,
+        {
+            "Chapter 1: Vectors": ["Vectors Sec"],
+            "Chapter 2: Eigenvalues": ["Eigen Sec"],
+        },
+    )
+    vector.upsert_section(
+        "Vector space basics.",
+        {"source": d1, "section": "Vectors Sec", "Chapter": "Chapter 1: Vectors", "seq_id": 0, "main_entities": ["Vectors"]},
+        _pid("avail_d1_s1"),
+    )
+    vector.upsert_section(
+        "Eigenvalue decomposition.",
+        {"source": d1, "section": "Eigen Sec", "Chapter": "Chapter 2: Eigenvalues", "seq_id": 1, "main_entities": ["Eigenvalues"]},
+        _pid("avail_d1_s2"),
+    )
+    dag.save_section_handover("u_avail", d1, "Vectors Sec", {"summary": "Done Ch1"})
+
+    sel_state = studio.select_project(
+        course_id=cid,
+        user_id="u_avail",
+        selection_mode="custom",
+        custom_title="Milestone Safety Project",
+    )
+    assert [m.status for m in sel_state.workspace.milestones] == ["completed", "available"]
+    ms_ch2_id = sel_state.workspace.milestones[1].milestone_id
+    assert sel_state.workspace.active_milestone_id == ms_ch2_id
+
+    custom_syllabus = {
+        "course_id": cid,
+        "units": [
+            {
+                "unit_id": "u_ch1",
+                "chapter": "Chapter 1: Vectors",
+                "title": "Vectors Sec",
+                "source_slices": [{"doc_id": d1, "section": "Vectors Sec", "role": "deep_theory"}],
+            },
+            {
+                "unit_id": "u_ch0",
+                "chapter": "Chapter 0: Prerequisites",
+                "title": "Matrix Prep",
+                "source_slices": [{"doc_id": "doc_prereq.md", "section": "Matrix Prep", "role": "deep_theory"}],
+            },
+            {
+                "unit_id": "u_ch2",
+                "chapter": "Chapter 2: Eigenvalues",
+                "title": "Eigen Sec",
+                "source_slices": [{"doc_id": d1, "section": "Eigen Sec", "role": "deep_theory"}],
+            },
+        ],
+        "table_of_contents": {
+            "Chapter 1: Vectors": ["Vectors Sec"],
+            "Chapter 0: Prerequisites": ["Matrix Prep"],
+            "Chapter 2: Eigenvalues": ["Eigen Sec"],
+        },
+    }
+
+    synced = studio.sync_milestones_with_syllabus(course_id=cid, user_id="u_avail", syllabus=custom_syllabus)
+    assert synced.workspace is not None
+    by_chap = {m.linked_chapter: m for m in synced.workspace.milestones}
+    assert by_chap["Chapter 1: Vectors"].status == "completed"
+    assert by_chap["Chapter 0: Prerequisites"].status == "available"
+    assert by_chap["Chapter 2: Eigenvalues"].status == "available"
+    assert synced.workspace.active_milestone_id == ms_ch2_id
+
+
 

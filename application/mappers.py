@@ -8,6 +8,7 @@ _EVENT_ALIASES = {
     "token": EventKind.CHUNK, "token_delta": EventKind.TOKEN_DELTA, "chunk": EventKind.CHUNK,
     "agent_end": EventKind.AGENT_END, "visual_action": EventKind.VISUAL_ACTION,
     "board_action": EventKind.BOARD_ACTION,
+    "ui_action": EventKind.UI_ACTION,
     "socratic_checkpoint": EventKind.SOCRATIC_CHECKPOINT,
     "final": EventKind.FINAL, "error": EventKind.ERROR, "trace": EventKind.TRACE,
 }
@@ -15,10 +16,13 @@ _EVENT_ALIASES = {
 def map_runtime_event(raw: Mapping[str, Any]) -> ApplicationEvent:
     """Normalize one legacy runtime event while preserving unknown fields."""
     raw_type = str(raw.get("type", raw.get("event", "status"))).lower()
+    raw_message = raw.get("message")
+    raw_content = raw.get("content")
     known = {"type", "event", "message", "content", "agent", "agent_name"}
     return ApplicationEvent(
         kind=_EVENT_ALIASES.get(raw_type, EventKind.STATUS),
-        message=str(raw.get("message", "")), content=str(raw.get("content", "")),
+        message="" if raw_message is None else str(raw_message),
+        content="" if raw_content is None else str(raw_content),
         agent_name=raw.get("agent_name", raw.get("agent")),
         payload={key: value for key, value in raw.items() if key not in known},
     )

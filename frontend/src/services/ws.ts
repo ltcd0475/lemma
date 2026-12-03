@@ -1,5 +1,15 @@
 import { getStoredAppLanguage, type AppLanguage } from "../i18n";
-import type { PlayheadCommitPayload } from "../types";
+import type {
+  ImplicitObservationPayload,
+  LiveWorkspaceTelemetry,
+  PlayheadCommitPayload,
+  TelemetrySignalPayload,
+  UIActionConfirmPayload,
+  UIActionErrorPayload,
+  UIActionPayload,
+  UIActionResultPayload,
+  UIActionWSEvent,
+} from "../types";
 
 export interface WebSocketMessage {
   type: string;
@@ -18,7 +28,7 @@ class WebSocketClient {
   private pendingQueue: Array<{ type: string; payload: Record<string, unknown> }> = [];
 
   constructor(sessionId: string) {
-    const rawBase = (import.meta.env.VITE_API_BASE_URL || "http://localhost:8000").replace(/\/+$/, "");
+    const rawBase = (import.meta.env?.VITE_API_BASE_URL || "http://localhost:8000").replace(/\/+$/, "");
     const wsBase = rawBase.replace(/^http:/, "ws:").replace(/^https:/, "wss:");
     this.url = `${wsBase}/api/ws/session/${sessionId}`;
   }
@@ -73,6 +83,94 @@ class WebSocketClient {
     return () => {
       this.handlers.delete(handler);
     };
+  }
+
+  public onImplicitObservation(
+    handler: (payload: ImplicitObservationPayload, sessionId?: string) => void
+  ): () => void {
+    return this.subscribe((message) => {
+      if (message.type !== "IMPLICIT_OBSERVATION" || !message.payload) return;
+      handler(message.payload as ImplicitObservationPayload, message.session_id);
+    });
+  }
+
+  public onUIActionEvent(handler: (event: UIActionWSEvent) => void): () => void {
+    return this.subscribe((message) => {
+      if (
+        message.type === "UI_ACTION" ||
+        message.type === "UI_ACTION_CONFIRMED" ||
+        message.type === "UI_ACTION_CANCELLED"
+      ) {
+        if (!message.payload || typeof message.payload !== "object") return;
+        handler({
+          type: message.type,
+          session_id: message.session_id,
+          payload: message.payload as UIActionPayload,
+        });
+        return;
+      }
+      if (
+        (message.type === "CHAT_STREAM_EVENT" || message.type === "LESSON_EVENT") &&
+        message.payload?.kind === "ui_action"
+      ) {
+        const inner =
+          message.payload?.payload?.ui_action ??
+          message.payload?.payload ??
+          message.payload?.ui_action;
+        if (inner && typeof inner === "object" && "op" in inner) {
+          handler({
+            type: "UI_ACTION",
+            session_id: message.session_id,
+            payload: inner as UIActionPayload,
+          });
+        }
+        return;
+      }
+      if (
+        message.type === "ERROR" &&
+        message.payload &&
+        typeof message.payload === "object" &&
+        typeof message.payload.action_id === "string" &&
+        message.payload.action_id.trim()
+      ) {
+        handler({
+          type: "UI_ACTION_ERROR",
+          session_id: message.session_id,
+          payload: message.payload as UIActionErrorPayload,
+        });
+        return;
+      }
+      if (
+        message.type === "CHAT_RESPONSE" &&
+        Array.isArray(message.payload?.metadata?.ui_actions)
+      ) {
+        for (const inner of message.payload.metadata.ui_actions) {
+          if (inner && typeof inner === "object" && "op" in inner) {
+            handler({
+              type: "UI_ACTION",
+              session_id: message.session_id,
+              payload: inner as UIActionPayload,
+            });
+          }
+        }
+        return;
+      }
+      if (
+        (message.type === "CHAT_STREAM_EVENT" || message.type === "LESSON_EVENT") &&
+        message.payload?.kind === "final" &&
+        Array.isArray(message.payload?.payload?.ui_actions)
+      ) {
+        for (const inner of message.payload.payload.ui_actions) {
+          if (inner && typeof inner === "object" && "op" in inner) {
+            handler({
+              type: "UI_ACTION",
+              session_id: message.session_id,
+              payload: inner as UIActionPayload,
+            });
+          }
+        }
+      }
+    });
   }
 
   public send(type: string, payload: Record<string, unknown> = {}): void {
@@ -182,6 +280,7 @@ class WebSocketClient {
       depthMode?: "deep" | "express";
       interactive?: boolean;
       language?: AppLanguage;
+      workspace_telemetry?: LiveWorkspaceTelemetry | null;
     } = {}
   ): void {
     const resolvedDepth = options.depthMode || "deep";
@@ -198,6 +297,7 @@ class WebSocketClient {
         ...(options.stepData || { step_title: targetSection }),
         depth_mode: resolvedDepth,
       },
+      ...(options.workspace_telemetry ? { workspace_telemetry: options.workspace_telemetry } : {}),
     });
   }
 
@@ -212,6 +312,7 @@ class WebSocketClient {
       boardAnswer?: string;
       language?: AppLanguage;
       playhead_commit?: PlayheadCommitPayload;
+      workspace_telemetry?: LiveWorkspaceTelemetry | null;
     } = {}
   ): void {
     this.send("RESUME_LESSON", {
@@ -224,6 +325,7 @@ class WebSocketClient {
       board_answer: options.boardAnswer || "",
       language: options.language || getStoredAppLanguage(),
       ...(options.playhead_commit ? { playhead_commit: options.playhead_commit } : {}),
+      ...(options.workspace_telemetry ? { workspace_telemetry: options.workspace_telemetry } : {}),
     });
   }
 
@@ -255,6 +357,7 @@ class WebSocketClient {
     focused_element_id?: string;
     language?: AppLanguage;
     playhead_commit?: PlayheadCommitPayload;
+    workspace_telemetry?: LiveWorkspaceTelemetry | null;
   }): void {
     this.send("CHAT_STREAM", {
       query: payload.query,
@@ -270,6 +373,60 @@ class WebSocketClient {
       focused_element_id: payload.focused_element_id || "",
       language: payload.language || getStoredAppLanguage(),
       ...(payload.playhead_commit ? { playhead_commit: payload.playhead_commit } : {}),
+      ...(payload.workspace_telemetry ? { workspace_telemetry: payload.workspace_telemetry } : {}),
+    });
+  }
+
+  public sendWorkspaceTelemetry(
+    userId: string,
+    snapshot: LiveWorkspaceTelemetry
+  ): void {
+    const payload = {
+      user_id: userId || snapshot.user_id || "guest_01",
+      workspace_telemetry: snapshot,
+    };
+    if (this.ws && this.ws.readyState === WebSocket.OPEN) {
+      this.ws.send(JSON.stringify({ type: "WORKSPACE_TELEMETRY", payload }));
+      return;
+    }
+    const existingIdx = this.pendingQueue.findIndex(
+      (item) => item.type === "WORKSPACE_TELEMETRY"
+    );
+    if (existingIdx >= 0) {
+      this.pendingQueue[existingIdx] = { type: "WORKSPACE_TELEMETRY", payload };
+    } else {
+      this.pendingQueue.push({ type: "WORKSPACE_TELEMETRY", payload });
+    }
+    if (!this.ws || this.ws.readyState === WebSocket.CLOSED) {
+      this.connect();
+    }
+  }
+
+  public sendTelemetrySignal(payload: TelemetrySignalPayload): void {
+    this.send("TELEMETRY_SIGNAL", {
+      ...payload,
+      user_id: payload.user_id || "guest_01",
+    });
+  }
+
+  public sendUIActionConfirm(payload: UIActionConfirmPayload): void {
+    this.send("UI_ACTION_CONFIRM", {
+      ...payload,
+      user_id: payload.user_id || "guest_01",
+    });
+  }
+
+  public sendUIActionResult(payload: UIActionResultPayload): void {
+    this.send("UI_ACTION_RESULT", {
+      ...payload,
+      user_id: payload.user_id || "guest_01",
+    });
+  }
+
+  public sendAmbientCopilotToggle(enabled: boolean, userId?: string): void {
+    this.send("AMBIENT_COPILOT_TOGGLE", {
+      enabled: Boolean(enabled),
+      ...(userId ? { user_id: userId } : {}),
     });
   }
 

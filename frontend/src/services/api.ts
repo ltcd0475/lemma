@@ -2,9 +2,12 @@ import type {
   ActiveLessonSession,
   BoardActionItem,
   ChatHistoryTurnItem,
+  CourseModeState,
   CourseNavigateTarget,
+  CourseProjectState,
   CourseSyllabusView,
   CourseWorkspaceItem,
+  DisciplineCategory,
   DocumentDetails,
   DocumentProgress,
   DocumentSummary,
@@ -12,13 +15,19 @@ import type {
   FsrsReviewResponse,
   GradingResultData,
   HealthStatus,
+  IngestDepthChoice,
+  IngestionModeConfig,
   IngestionStatusData,
   InteractiveSimulationData,
   KnowledgeGraphData,
   LLMSettingsState,
   LLMTestResult,
+  LiveWorkspaceTelemetry,
+  LosslessModeSwitchResult,
   MatchedCourseRef,
   PlayheadCommitPayload,
+  ProjectSelectionMode,
+  ProjectSuggestion,
   QuizQuestionItem,
   SectionDetail,
   SourceBriefingData,
@@ -197,6 +206,7 @@ export interface ChatRequestPayload {
   focused_element_id?: string;
   language?: AppLanguage;
   playhead_commit?: PlayheadCommitPayload;
+  workspace_telemetry?: LiveWorkspaceTelemetry | null;
 }
 
 export interface ChatResponsePayload {
@@ -213,6 +223,7 @@ export interface ChatResponsePayload {
     verified_concepts?: string[];
     visual_actions?: VisualActionPayload[];
     board_actions?: BoardActionItem[];
+    ui_actions?: import("../types").UIActionPayload[];
     [key: string]: unknown;
   };
 }
@@ -265,6 +276,7 @@ export async function sendChatMessage(payload: ChatRequestPayload): Promise<Chat
       focused_element_id: payload.focused_element_id || "",
       language: payload.language || getStoredAppLanguage(),
       ...(payload.playhead_commit ? { playhead_commit: payload.playhead_commit } : {}),
+      ...(payload.workspace_telemetry ? { workspace_telemetry: payload.workspace_telemetry } : {}),
     }),
   });
 
@@ -284,6 +296,9 @@ export async function uploadDocument(
     courseTitle?: string;
     displayName?: string;
     userId?: string;
+    depthChoice?: IngestDepthChoice;
+    disciplineOverride?: DisciplineCategory | null;
+    ingestionConfig?: Partial<IngestionModeConfig>;
   }
 ): Promise<{
   status: string;
@@ -293,6 +308,8 @@ export async function uploadDocument(
   course_title?: string;
   display_name?: string;
   ingestion?: IngestionStatusData;
+  course_mode?: CourseModeState | null;
+  project_state?: CourseProjectState | null;
 }> {
   const formData = new FormData();
   formData.append("file", file);
@@ -317,6 +334,15 @@ export async function uploadDocument(
   }
   if (courseOpts?.displayName) {
     formData.append("display_name", courseOpts.displayName);
+  }
+  if (courseOpts?.depthChoice) {
+    formData.append("depth_choice", courseOpts.depthChoice);
+  }
+  if (courseOpts?.disciplineOverride) {
+    formData.append("discipline_override", courseOpts.disciplineOverride);
+  }
+  if (courseOpts?.ingestionConfig) {
+    formData.append("ingestion_config", JSON.stringify(courseOpts.ingestionConfig));
   }
 
   const res = await fetch(`${API_BASE}/api/ingest`, {
@@ -685,6 +711,176 @@ export async function fetchCourseSyllabus(
   if (!res.ok) {
     const err = await res.json().catch(() => ({ detail: res.statusText }));
     throw new Error(err.detail || `Failed to load course syllabus: HTTP ${res.status}`);
+  }
+  return res.json();
+}
+
+export async function fetchCourseMode(
+  courseId: string,
+  userId: string = DEFAULT_USER_ID
+): Promise<{ mode_state: CourseModeState; project_state: CourseProjectState }> {
+  const params = new URLSearchParams({ user_id: userId });
+  const res = await fetch(
+    `${API_BASE}/api/courses/${encodeURIComponent(courseId)}/mode?${params.toString()}`
+  );
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({ detail: res.statusText }));
+    throw new Error(err.detail || `Failed to load course mode: HTTP ${res.status}`);
+  }
+  return res.json();
+}
+
+export async function switchCourseMode(
+  courseId: string,
+  payload: {
+    user_id?: string;
+    to_mode: IngestDepthChoice;
+    document_name?: string;
+    section_name?: string;
+  }
+): Promise<{ switch_result: LosslessModeSwitchResult; mode_state: CourseModeState }> {
+  const res = await fetch(
+    `${API_BASE}/api/courses/${encodeURIComponent(courseId)}/mode/switch`,
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        user_id: payload.user_id || DEFAULT_USER_ID,
+        to_mode: payload.to_mode,
+        ...(payload.document_name ? { document_name: payload.document_name } : {}),
+        ...(payload.section_name ? { section_name: payload.section_name } : {}),
+      }),
+    }
+  );
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({ detail: res.statusText }));
+    throw new Error(err.detail || `Failed to switch course mode: HTTP ${res.status}`);
+  }
+  return res.json();
+}
+
+export async function updateCourseDiscipline(
+  courseId: string,
+  payload: {
+    user_id?: string;
+    category: DisciplineCategory | null;
+  }
+): Promise<{ mode_state: CourseModeState; project_state: CourseProjectState }> {
+  const res = await fetch(
+    `${API_BASE}/api/courses/${encodeURIComponent(courseId)}/discipline`,
+    {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        user_id: payload.user_id || DEFAULT_USER_ID,
+        category: payload.category,
+      }),
+    }
+  );
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({ detail: res.statusText }));
+    throw new Error(err.detail || `Failed to update course discipline: HTTP ${res.status}`);
+  }
+  return res.json();
+}
+
+export async function fetchCourseProject(
+  courseId: string,
+  userId: string = DEFAULT_USER_ID
+): Promise<CourseProjectState> {
+  const params = new URLSearchParams({ user_id: userId });
+  const res = await fetch(
+    `${API_BASE}/api/courses/${encodeURIComponent(courseId)}/project?${params.toString()}`
+  );
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({ detail: res.statusText }));
+    throw new Error(err.detail || `Failed to load course project: HTTP ${res.status}`);
+  }
+  return res.json();
+}
+
+export async function fetchProjectSuggestions(
+  courseId: string,
+  payload: {
+    user_id?: string;
+    refresh?: boolean;
+  } = {}
+): Promise<{
+  suggestions: ProjectSuggestion[];
+  recommend_no_project: boolean;
+  recommend_no_project_reason: string;
+  project_state: CourseProjectState;
+}> {
+  const res = await fetch(
+    `${API_BASE}/api/courses/${encodeURIComponent(courseId)}/project/suggestions`,
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        user_id: payload.user_id || DEFAULT_USER_ID,
+        refresh: Boolean(payload.refresh),
+      }),
+    }
+  );
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({ detail: res.statusText }));
+    throw new Error(err.detail || `Failed to load project suggestions: HTTP ${res.status}`);
+  }
+  return res.json();
+}
+
+export async function selectCourseProject(
+  courseId: string,
+  payload: {
+    user_id?: string;
+    selection_mode: ProjectSelectionMode;
+    suggestion_id?: string;
+    custom_title?: string;
+    custom_summary?: string;
+  }
+): Promise<CourseProjectState> {
+  const res = await fetch(
+    `${API_BASE}/api/courses/${encodeURIComponent(courseId)}/project/select`,
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        user_id: payload.user_id || DEFAULT_USER_ID,
+        selection_mode: payload.selection_mode,
+        ...(payload.suggestion_id ? { suggestion_id: payload.suggestion_id } : {}),
+        ...(payload.custom_title !== undefined ? { custom_title: payload.custom_title } : {}),
+        ...(payload.custom_summary !== undefined ? { custom_summary: payload.custom_summary } : {}),
+      }),
+    }
+  );
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({ detail: res.statusText }));
+    throw new Error(err.detail || `Failed to select course project: HTTP ${res.status}`);
+  }
+  return res.json();
+}
+
+export async function toggleCourseProject(
+  courseId: string,
+  payload: {
+    user_id?: string;
+    enabled: boolean;
+  }
+): Promise<CourseProjectState> {
+  const res = await fetch(
+    `${API_BASE}/api/courses/${encodeURIComponent(courseId)}/project/toggle`,
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        user_id: payload.user_id || DEFAULT_USER_ID,
+        enabled: payload.enabled,
+      }),
+    }
+  );
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({ detail: res.statusText }));
+    throw new Error(err.detail || `Failed to toggle course project: HTTP ${res.status}`);
   }
   return res.json();
 }

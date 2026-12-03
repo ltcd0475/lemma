@@ -1,15 +1,18 @@
 import React, { useCallback, useId, useMemo, useState } from "react";
 import {
   Activity,
+  ArrowDown,
   ArrowRight,
   Compass,
   GitBranch,
   Grid3x3,
   HelpCircle,
+  Scale,
   SlidersHorizontal,
   Target,
 } from "lucide-react";
 import type { BoardActionItem } from "../../types";
+import type { BoardDisciplineStyle } from "../../utils/stage2CourseState";
 import { evaluateMathExpr } from "../../utils/mathEval";
 import { FormattedContent } from "../common/FormattedContent";
 import { KatexMath } from "../common/KatexMath";
@@ -106,6 +109,7 @@ interface VisualCardProps {
   item: BoardActionItem;
   isActiveStep?: boolean;
   isStreaming?: boolean;
+  disciplineStyle?: BoardDisciplineStyle;
   onSelect?: () => void;
   onAskStep?: () => void;
 }
@@ -510,12 +514,20 @@ export const DiagramFlowCard: React.FC<VisualCardProps> = ({
   item,
   isActiveStep,
   isStreaming,
+  disciplineStyle = "balanced",
   onSelect,
   onAskStep,
 }) => {
   const { tx } = useI18n();
   const nodes = item.nodes || [];
   const edges = item.edges || [];
+  const isArgumentMode =
+    disciplineStyle === "argument_case" ||
+    item.style === "argument" ||
+    item.style === "case_comparison" ||
+    item.style === "dialectic";
+  const isVertical = item.layout === "tb";
+  const nodeLabelMap = new Map(nodes.map((n) => [n.id, n.label || n.id]));
 
   const toneClass = (tone?: string) => {
     if (tone === "cobalt") return "bg-[#EFF6FF] border-[#93C5FD] text-[#1E3A8A]";
@@ -527,16 +539,39 @@ export const DiagramFlowCard: React.FC<VisualCardProps> = ({
   return (
     <VisualCardShell
       item={item}
-      icon={<GitBranch className="w-4 h-4 text-[#1D4ED8]" strokeWidth={1.75} />}
-      fallbackTitle={tx("Sơ đồ luồng biến đổi", "Concept Flow Diagram")}
+      icon={
+        isArgumentMode ? (
+          <Scale className="w-4 h-4 text-[#1D4ED8]" strokeWidth={1.75} />
+        ) : (
+          <GitBranch className="w-4 h-4 text-[#1D4ED8]" strokeWidth={1.75} />
+        )
+      }
+      fallbackTitle={
+        isArgumentMode
+          ? tx("Sơ đồ lập luận & phản biện", "Argument & Counter-Argument Flow")
+          : tx("Sơ đồ luồng biến đổi", "Concept Flow Diagram")
+      }
       isActiveStep={isActiveStep}
       isStreaming={isStreaming}
       onSelect={onSelect}
       onAskStep={onAskStep}
+      headerRight={
+        isArgumentMode ? (
+          <span className="px-2 py-0.5 rounded-full bg-[#EFF6FF] border border-[#BFDBFE] text-[10px] font-semibold text-[#1E3A8A]">
+            {tx("Lập luận", "Argument Flow")}
+          </span>
+        ) : undefined
+      }
     >
-      <div className="flex flex-wrap items-center gap-2">
+      <div
+        data-discipline-style={disciplineStyle}
+        className={isVertical ? "flex flex-col items-stretch gap-2" : "flex flex-wrap items-center gap-2"}
+      >
         {nodes.map((n, idx) => {
-          const outEdge = edges.find((e) => e.from === n.id);
+          const nextNode = idx < nodes.length - 1 ? nodes[idx + 1] : null;
+          const outEdge =
+            (nextNode && edges.find((e) => e.from === n.id && e.to === nextNode.id)) ||
+            edges.find((e) => e.from === n.id);
           return (
             <React.Fragment key={n.id || idx}>
               <div className={`px-3 py-2 rounded-xl border text-xs ${toneClass(n.tone)}`}>
@@ -544,19 +579,48 @@ export const DiagramFlowCard: React.FC<VisualCardProps> = ({
                 {n.sublabel && <div className="text-[11px] opacity-80 mt-0.5">{n.sublabel}</div>}
               </div>
               {idx < nodes.length - 1 && (
-                <div className="inline-flex flex-col items-center px-1">
+                <div
+                  className={
+                    isVertical
+                      ? "inline-flex items-center justify-center gap-1.5 py-0.5"
+                      : "inline-flex flex-col items-center px-1"
+                  }
+                >
                   {outEdge?.label && (
-                    <span className="text-[10px] font-mono text-[#1D4ED8] bg-[#EFF6FF] px-1.5 py-0.5 rounded mb-0.5">
+                    <span className="text-[10px] font-mono text-[#1D4ED8] bg-[#EFF6FF] px-1.5 py-0.5 rounded">
                       {outEdge.label}
                     </span>
                   )}
-                  <ArrowRight className="w-4 h-4 text-[#64748B]" strokeWidth={1.75} />
+                  {isVertical ? (
+                    <ArrowDown className="w-4 h-4 text-[#64748B]" strokeWidth={1.75} />
+                  ) : (
+                    <ArrowRight className="w-4 h-4 text-[#64748B]" strokeWidth={1.75} />
+                  )}
                 </div>
               )}
             </React.Fragment>
           );
         })}
       </div>
+      {edges.length > Math.max(0, nodes.length - 1) && (
+        <div className="flex flex-wrap gap-1.5 pt-2 border-t border-[var(--border-hairline)]/70">
+          {edges.map((ed, eIdx) => (
+            <span
+              key={`${ed.from}_${ed.to}_${eIdx}`}
+              className="inline-flex items-center gap-1 px-2 py-0.5 rounded-lg bg-[var(--surface-subtle)] border border-[var(--border-hairline)] text-[10.5px] text-[var(--ink-secondary)]"
+            >
+              <span className="font-semibold text-[var(--ink-primary)]">
+                {nodeLabelMap.get(ed.from) || ed.from}
+              </span>
+              <ArrowRight className="w-3 h-3 text-[var(--accent-ink)]" strokeWidth={1.75} />
+              <span className="font-semibold text-[var(--ink-primary)]">
+                {nodeLabelMap.get(ed.to) || ed.to}
+              </span>
+              {ed.label && <span className="italic text-[var(--accent-ink)]">({ed.label})</span>}
+            </span>
+          ))}
+        </div>
+      )}
     </VisualCardShell>
   );
 };

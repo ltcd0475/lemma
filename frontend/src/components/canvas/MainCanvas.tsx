@@ -1,4 +1,4 @@
-import React, { useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertCircle,
   Brain,
@@ -21,16 +21,23 @@ import type {
   BoardActionItem,
   BoardSnapshotData,
   BoardStateData,
+  BoardTelemetry,
+  CourseModeState,
+  CourseProjectState,
   CurriculumStepItem,
   DepthMode,
+  DisciplineCategory,
   DocumentDetails,
   FsrsDueCardItem,
   GradingResultData,
   GraphNodeItem,
+  GraphTelemetry,
   IngestionStatusData,
   InteractiveSimulationData,
   KnowledgeGraphData,
+  ProjectSelectionMode,
   QuizQuestionItem,
+  QuizTelemetry,
   SectionAgendaItem,
   SectionDetail,
   SourceBriefingData,
@@ -40,8 +47,11 @@ import type {
 import type { GuidedStepperState } from "../../hooks/useGuidedStepper";
 import { FormattedContent } from "../common/FormattedContent";
 import { ChalkboardScratchpad } from "./ChalkboardScratchpad";
+import { CourseProjectPanel } from "./CourseProjectPanel";
 import { resolveAssetUrl } from "../../services/api";
 import { useI18n, hasVietnameseDiacritics } from "../../i18n";
+import { truncateTelemetryText } from "../../utils/workspaceTelemetry";
+import { resolveEffectiveDisciplineCategory } from "../../utils/stage2CourseState";
 
 const SimulationSandbox = React.lazy(() =>
   import("./SimulationSandbox").then((m) => ({ default: m.SimulationSandbox }))
@@ -50,6 +60,7 @@ const SimulationSandbox = React.lazy(() =>
 export type OmniBoardTab = "scratchpad" | "simulation" | "graph" | "quiz";
 
 import { CourseHubGrid } from "./CourseHubGrid";
+import type { SimulationParamSyncRequest } from "./SimulationSandbox";
 
 interface MainCanvasProps {
   documentDetails: DocumentDetails | null;
@@ -115,6 +126,20 @@ interface MainCanvasProps {
   ingestionStatus?: IngestionStatusData | null;
   depthMode?: DepthMode;
   onDepthModeChange?: (mode: DepthMode) => void;
+  courseModeState?: CourseModeState | null;
+  courseProjectState?: CourseProjectState | null;
+  disciplineCategory?: DisciplineCategory | null;
+  isProjectPanelOpen?: boolean;
+  onCloseProjectPanel?: () => void;
+  onRefreshProjectSuggestions?: (refresh?: boolean) => Promise<void> | void;
+  onSelectCourseProject?: (payload: {
+    selection_mode: ProjectSelectionMode;
+    suggestion_id?: string;
+    custom_title?: string;
+    custom_summary?: string;
+  }) => Promise<void> | void;
+  onToggleCourseProject?: (enabled: boolean) => Promise<void> | void;
+  isUpdatingProject?: boolean;
   activeSession?: ActiveLessonSession | null;
   courses?: import("../../types").CourseWorkspaceItem[];
   selectedCourseId?: string;
@@ -159,6 +184,45 @@ interface MainCanvasProps {
   onQuickInputFocusChange?: (focused: boolean, hasDraft: boolean) => void;
   onFocusStepInComposer?: (item: BoardActionItem) => void;
   studioTheme?: StudioTheme;
+  onBoardTelemetryChange?: (board: BoardTelemetry) => void;
+  onGraphTelemetryChange?: (graph: GraphTelemetry) => void;
+  onQuizTelemetryChange?: (quiz: Partial<QuizTelemetry>) => void;
+  onMisconceptionNodeClick?: (payload: {
+    nodeId: string;
+    nodeLabel: string;
+    hasMisconception: boolean;
+    misconceptionDetail: string;
+  }) => void;
+  onQuizHesitation?: (payload: {
+    questionIdx: number;
+    questionText: string;
+    conceptId: string;
+    questionFlips: number;
+    totalChanges: number;
+  }) => void;
+  selectedGraphNodeId?: string;
+  onSelectedGraphNodeChange?: (nodeId: string) => void;
+  graphScope?: "section" | "all";
+  onGraphScopeChange?: (scope: "section" | "all") => void;
+  quizAnswers?: Record<string, number>;
+  onQuizAnswersChange?: (answers: Record<string, number>) => void;
+  currentQuestionIdx?: number;
+  onCurrentQuestionIdxChange?: (idx: number) => void;
+  quizQuestionFocusSeq?: number;
+  revealedFsrsConceptId?: string | null;
+  onRevealedFsrsConceptChange?: (conceptId: string | null) => void;
+  courseSearchQuery?: string;
+  onCourseSearchQueryChange?: (query: string) => void;
+  boardDrawingMode?: boolean;
+  onBoardDrawingModeChange?: (enabled: boolean) => void;
+  boardSyncSeq?: number;
+  inkCommand?: {
+    seq: number;
+    op: "clear";
+    sheetId?: string;
+    clearedBySheet?: Record<string, number>;
+  } | null;
+  simParamSyncRequest?: SimulationParamSyncRequest | null;
 }
 
 export const MainCanvas: React.FC<MainCanvasProps> = ({
@@ -221,6 +285,15 @@ export const MainCanvas: React.FC<MainCanvasProps> = ({
   ingestionStatus = null,
   depthMode = "deep",
   onDepthModeChange,
+  courseModeState = null,
+  courseProjectState = null,
+  disciplineCategory = null,
+  isProjectPanelOpen = false,
+  onCloseProjectPanel,
+  onRefreshProjectSuggestions,
+  onSelectCourseProject,
+  onToggleCourseProject,
+  isUpdatingProject = false,
   activeSession = null,
   courses = [],
   selectedCourseId = "",
@@ -262,18 +335,81 @@ export const MainCanvas: React.FC<MainCanvasProps> = ({
   onQuickInputFocusChange,
   onFocusStepInComposer,
   studioTheme = "swiss",
+  onBoardTelemetryChange,
+  onGraphTelemetryChange,
+  onQuizTelemetryChange,
+  onMisconceptionNodeClick,
+  onQuizHesitation,
+  selectedGraphNodeId: controlledSelectedNodeId,
+  onSelectedGraphNodeChange,
+  graphScope: controlledGraphScope,
+  onGraphScopeChange,
+  quizAnswers: controlledQuizAnswers,
+  onQuizAnswersChange,
+  currentQuestionIdx: controlledCurrentQuestionIdx,
+  onCurrentQuestionIdxChange,
+  quizQuestionFocusSeq = 0,
+  revealedFsrsConceptId: controlledRevealedFsrsConceptId,
+  onRevealedFsrsConceptChange,
+  courseSearchQuery,
+  onCourseSearchQueryChange,
+  boardDrawingMode,
+  onBoardDrawingModeChange,
+  boardSyncSeq = 0,
+  inkCommand = null,
+  simParamSyncRequest = null,
 }) => {
   const { lang, tx, resolveConceptLabel, resolveBeatTitle } = useI18n();
   void selectedDocument;
   void onStartSubsectionLesson;
-  const [selectedNodeId, setSelectedNodeId] = useState<string>("");
-  const [quizAnswers, setQuizAnswers] = useState<Record<string, number>>({});
+  const [localSelectedNodeId, setLocalSelectedNodeId] = useState<string>("");
+  const selectedNodeId = controlledSelectedNodeId ?? localSelectedNodeId;
+  const setSelectedNodeId = (id: string) => {
+    setLocalSelectedNodeId(id);
+    onSelectedGraphNodeChange?.(id);
+  };
+  const [quizAnswersState, setQuizAnswersState] = useState<{
+    forQuestions: QuizQuestionItem[];
+    answers: Record<string, number>;
+  }>({ forQuestions: quizQuestions, answers: {} });
+  const localQuizAnswers = useMemo(
+    () => (quizAnswersState.forQuestions === quizQuestions ? quizAnswersState.answers : {}),
+    [quizAnswersState, quizQuestions]
+  );
+  const quizAnswers = controlledQuizAnswers ?? localQuizAnswers;
+  const [quizTracker, setQuizTracker] = useState<{
+    forQuestions: QuizQuestionItem[];
+    currentIdx: number;
+    answerChanges: number;
+  }>({ forQuestions: quizQuestions, currentIdx: 0, answerChanges: 0 });
+  const perQuestionChangesRef = useRef<{
+    forQuestions: QuizQuestionItem[];
+    counts: Record<string, number>;
+  }>({ forQuestions: quizQuestions, counts: {} });
+  const localCurrentQuestionIdx =
+    quizTracker.forQuestions === quizQuestions ? quizTracker.currentIdx : 0;
+  const currentQuestionIdx = controlledCurrentQuestionIdx ?? localCurrentQuestionIdx;
+  const answerChangeCount =
+    quizTracker.forQuestions === quizQuestions ? quizTracker.answerChanges : 0;
   const [localQuizSubMode, setLocalQuizSubMode] = useState<"quiz" | "fsrs">("quiz");
-  const [revealedFsrsConceptId, setRevealedFsrsConceptId] = useState<string | null>(null);
+  const [localRevealedFsrsConceptId, setLocalRevealedFsrsConceptId] = useState<string | null>(null);
+  const revealedFsrsConceptId =
+    controlledRevealedFsrsConceptId !== undefined
+      ? controlledRevealedFsrsConceptId
+      : localRevealedFsrsConceptId;
+  const setRevealedFsrsConceptId = (id: string | null) => {
+    setLocalRevealedFsrsConceptId(id);
+    onRevealedFsrsConceptChange?.(id);
+  };
   const [isSubmittingFsrs, setIsSubmittingFsrs] = useState(false);
   const [fsrsFeedbackNotice, setFsrsFeedbackNotice] = useState<string | null>(null);
   const [hoveredSegIdx, setHoveredSegIdx] = useState<number | null>(null);
-  const [graphScope, setGraphScope] = useState<"section" | "all">("section");
+  const [localGraphScope, setLocalGraphScope] = useState<"section" | "all">("section");
+  const graphScope = controlledGraphScope ?? localGraphScope;
+  const setGraphScope = (scope: "section" | "all") => {
+    setLocalGraphScope(scope);
+    onGraphScopeChange?.(scope);
+  };
 
   // Keep unused-prop compatibility while controls live cleanly in the 48px Whisper Header
   void isReaderOpen;
@@ -365,11 +501,13 @@ export const MainCanvas: React.FC<MainCanvasProps> = ({
     return { ...node, x: cx, y: cy };
   });
   const nodePosMap = new Map(positionedNodes.map((n) => [n.id, n]));
+  const explicitSelectedGraphNode: GraphNodeItem | null = selectedNodeId
+    ? graphNodes.find((n) => n.id === selectedNodeId) ||
+      allGraphNodes.find((n) => n.id === selectedNodeId) ||
+      null
+    : null;
   const selectedGraphNode: GraphNodeItem | null =
-    graphNodes.find((n) => n.id === selectedNodeId) ||
-    allGraphNodes.find((n) => n.id === selectedNodeId) ||
-    graphNodes[0] ||
-    null;
+    explicitSelectedGraphNode || graphNodes[0] || null;
   const resolveNodeLabel = (cid: string): string => {
     const clean = cid.trim();
     if (!clean) return clean;
@@ -384,10 +522,109 @@ export const MainCanvas: React.FC<MainCanvasProps> = ({
   };
 
   const activeCourse = courses.find((c) => c.course_id === selectedCourseId) || null;
+  const effectiveModeState = courseModeState ?? activeCourse?.mode_state ?? null;
+  const effectiveProjectState = courseProjectState ?? activeCourse?.project_state ?? null;
+  const effectiveDiscipline =
+    disciplineCategory ?? resolveEffectiveDisciplineCategory(effectiveModeState);
+
+  const onGraphTelemetryRef = useRef(onGraphTelemetryChange);
+  const onQuizTelemetryRef = useRef(onQuizTelemetryChange);
+  useEffect(() => {
+    onGraphTelemetryRef.current = onGraphTelemetryChange;
+    onQuizTelemetryRef.current = onQuizTelemetryChange;
+  }, [onGraphTelemetryChange, onQuizTelemetryChange]);
+  const lastGraphTelKeyRef = useRef<string>("");
+  const lastQuizTelKeyRef = useRef<string>("");
+
+  useEffect(() => {
+    perQuestionChangesRef.current = { forQuestions: quizQuestions, counts: {} };
+  }, [quizQuestions]);
+
+  const reportedGraphNode = explicitSelectedGraphNode;
+  const reportedNodeId = reportedGraphNode?.id || "";
+  const reportedNodeLabel = reportedGraphNode
+    ? resolveConceptLabel(reportedGraphNode)
+    : "";
+  const reportedHasMisconception = Boolean(reportedGraphNode?.has_misconception);
+  const reportedMisconceptionDetail =
+    reportedGraphNode?.misconception_detail || "";
+
+  useEffect(() => {
+    const key = `${reportedNodeId}|${reportedNodeLabel}|${reportedHasMisconception}|${reportedMisconceptionDetail}|${graphScope}`;
+    if (key === lastGraphTelKeyRef.current) return;
+    lastGraphTelKeyRef.current = key;
+    onGraphTelemetryRef.current?.({
+      selected_node_id: reportedNodeId,
+      selected_node_label: reportedNodeLabel,
+      has_misconception: reportedHasMisconception,
+      misconception_detail: reportedMisconceptionDetail,
+      scope: graphScope,
+    });
+  }, [
+    reportedNodeId,
+    reportedNodeLabel,
+    reportedHasMisconception,
+    reportedMisconceptionDetail,
+    graphScope,
+  ]);
+
+  const quizTotalQuestions = quizQuestions.length;
+  const quizAnsweredCount = Object.keys(quizAnswers).length;
+  const safeQuizIdx =
+    quizTotalQuestions > 0
+      ? Math.min(currentQuestionIdx, quizTotalQuestions - 1)
+      : 0;
+  const currentQuestionText = truncateTelemetryText(
+    quizQuestions[safeQuizIdx]?.question || "",
+    300
+  );
+  const quizIsGraded = Boolean(gradingResult);
+  const quizScore = gradingResult ? gradingResult.score : null;
+  const activeFsrsConceptId = topDueCard?.concept_id || "";
+
+  useEffect(() => {
+    const key = `${quizTotalQuestions}|${quizAnsweredCount}|${safeQuizIdx}|${currentQuestionText}|${answerChangeCount}|${quizIsGraded}|${quizScore}|${effectiveDueCount}|${activeFsrsConceptId}|${isFsrsRevealed}`;
+    if (key === lastQuizTelKeyRef.current) return;
+    lastQuizTelKeyRef.current = key;
+    onQuizTelemetryRef.current?.({
+      total_questions: quizTotalQuestions,
+      answered_count: quizAnsweredCount,
+      current_question_idx: safeQuizIdx,
+      current_question_text: currentQuestionText,
+      answer_change_count: answerChangeCount,
+      is_graded: quizIsGraded,
+      score: quizScore,
+      due_fsrs_count: effectiveDueCount,
+      active_fsrs_concept_id: activeFsrsConceptId,
+      is_fsrs_revealed: isFsrsRevealed,
+    });
+  }, [
+    quizTotalQuestions,
+    quizAnsweredCount,
+    safeQuizIdx,
+    currentQuestionText,
+    answerChangeCount,
+    quizIsGraded,
+    quizScore,
+    effectiveDueCount,
+    activeFsrsConceptId,
+    isFsrsRevealed,
+  ]);
+
+  useEffect(() => {
+    if (!quizQuestionFocusSeq || quizQuestionFocusSeq <= 0) return;
+    const el = document.querySelector(`[data-testid="quiz-question-${safeQuizIdx}"]`);
+    if (el && typeof el.scrollIntoView === "function") {
+      el.scrollIntoView({ behavior: "smooth", block: "nearest" });
+    }
+  }, [quizQuestionFocusSeq, safeQuizIdx]);
+
   if (!selectedCourseId && onOpenCourse && onOpenCourseUpload) {
     return (
       <CourseHubGrid
         courses={courses}
+        searchQuery={courseSearchQuery}
+        onSearchQueryChange={onCourseSearchQueryChange}
         onOpenCourse={onOpenCourse}
         onOpenUploadModal={onOpenCourseUpload}
         onRenameCourse={onRenameCourse || (async () => {})}
@@ -422,9 +659,10 @@ export const MainCanvas: React.FC<MainCanvasProps> = ({
         </div>
       )}
 
-      {/* Main Omni-Board Workspace */}
+      {/* Main Omni-Board Workspace (+ Docked Stage 2 Course Project Panel) */}
+      <div className="flex-1 min-h-0 flex overflow-hidden">
       <div
-        className={`relative flex-1 min-h-0 flex flex-col ${
+        className={`relative flex-1 min-w-0 min-h-0 flex flex-col ${
           displayedTab === "scratchpad"
             ? "bg-[var(--surface-primary)]"
             : "p-4 overflow-y-auto bg-[var(--bg-canvas)]"
@@ -612,6 +850,13 @@ export const MainCanvas: React.FC<MainCanvasProps> = ({
                 onBoardHoverFreeze={onBoardHoverFreeze}
                 onFocusStepInComposer={onFocusStepInComposer}
                 studioTheme={studioTheme}
+                disciplineCategory={effectiveDiscipline}
+                onBoardTelemetryChange={onBoardTelemetryChange}
+                boardDrawingMode={boardDrawingMode}
+                onBoardDrawingModeChange={onBoardDrawingModeChange}
+                boardSyncSeq={boardSyncSeq}
+                inkCommand={inkCommand}
+                simParamSyncRequest={simParamSyncRequest}
               />
             </div>
           </div>
@@ -641,6 +886,7 @@ export const MainCanvas: React.FC<MainCanvasProps> = ({
                 simulation={simulation}
                 isLoading={isLoadingSimulation}
                 latestValues={latestWidgetValues}
+                paramSyncRequest={simParamSyncRequest}
                 onGenerateSimulation={onGenerateSimulation}
                 onSimulationChange={onSimulationChange}
                 onRecordObservation={
@@ -658,7 +904,7 @@ export const MainCanvas: React.FC<MainCanvasProps> = ({
 
         {/* SURFACE 3: INTERACTIVE NEO4J KNOWLEDGE GRAPH */}
         {displayedTab === "graph" && (
-          <div className="max-w-5xl mx-auto space-y-4">
+          <div data-testid="kg-container" className="max-w-5xl mx-auto space-y-4">
             {!graphData || graphNodes.length === 0 ? (
               <div className="p-10 rounded-2xl bg-white border border-[#E2E7F0] text-center space-y-2">
                 <Network className="w-10 h-10 text-[#94A3B8] mx-auto" strokeWidth={1.5} />
@@ -691,6 +937,7 @@ export const MainCanvas: React.FC<MainCanvasProps> = ({
                         <div className="inline-flex items-center p-0.5 rounded-lg bg-[#F1F5F9] text-[11px]">
                           <button
                             type="button"
+                            data-testid="kg-scope-section"
                             onClick={() => setGraphScope("section")}
                             className={`px-2 py-0.5 rounded-md transition-colors ${
                               graphScope === "section"
@@ -702,6 +949,7 @@ export const MainCanvas: React.FC<MainCanvasProps> = ({
                           </button>
                           <button
                             type="button"
+                            data-testid="kg-scope-all"
                             onClick={() => setGraphScope("all")}
                             className={`px-2 py-0.5 rounded-md transition-colors ${
                               graphScope === "all"
@@ -793,9 +1041,25 @@ export const MainCanvas: React.FC<MainCanvasProps> = ({
                       return (
                         <g
                           key={node.id}
+                          data-testid={`graph-node-${node.id}`}
                           onClick={() => {
                             setSelectedNodeId(node.id);
+                            onGraphTelemetryRef.current?.({
+                              selected_node_id: node.id,
+                              selected_node_label: nodeDisplay,
+                              has_misconception: Boolean(node.has_misconception),
+                              misconception_detail: node.misconception_detail || "",
+                              scope: graphScope,
+                            });
                             onWidgetInteraction("knowledge_graph", { concept: node.id });
+                            if (node.has_misconception) {
+                              onMisconceptionNodeClick?.({
+                                nodeId: node.id,
+                                nodeLabel: nodeDisplay,
+                                hasMisconception: true,
+                                misconceptionDetail: node.misconception_detail || "",
+                              });
+                            }
                           }}
                           className="cursor-pointer"
                         >
@@ -836,7 +1100,10 @@ export const MainCanvas: React.FC<MainCanvasProps> = ({
                 </div>
 
                 {/* Selected Node Inspector */}
-                <div className="rounded-2xl bg-white border border-[#E2E7F0] p-4 flex flex-col justify-between space-y-4">
+                <div
+                  data-testid="kg-inspector"
+                  className="rounded-2xl bg-white border border-[#E2E7F0] p-4 flex flex-col justify-between space-y-4"
+                >
                   {selectedGraphNode ? (() => {
                     const selectedLabel = resolveConceptLabel(selectedGraphNode);
                     const visibleAliases = (selectedGraphNode.aliases || []).filter(
@@ -870,7 +1137,10 @@ export const MainCanvas: React.FC<MainCanvasProps> = ({
                           </span>
                         </div>
 
-                        <h3 className="text-base font-bold text-[#0B0D12] tracking-[-0.015em]">
+                        <h3
+                          data-testid="kg-selected-label"
+                          className="text-base font-bold text-[#0B0D12] tracking-[-0.015em]"
+                        >
                           {selectedLabel}
                         </h3>
 
@@ -902,7 +1172,10 @@ export const MainCanvas: React.FC<MainCanvasProps> = ({
                         )}
 
                         {selectedGraphNode.has_misconception && (
-                          <div className="p-2.5 rounded-xl bg-[#FFF1F2] border border-[#FECDD3] text-[11px] text-[#BE123C] space-y-1">
+                          <div
+                            data-testid="kg-misconception-badge"
+                            className="p-2.5 rounded-xl bg-[#FFF1F2] border border-[#FECDD3] text-[11px] text-[#BE123C] space-y-1"
+                          >
                             <span className="font-semibold flex items-center gap-1">
                               <AlertCircle className="w-3.5 h-3.5" strokeWidth={1.75} />
                               {tx("Lỗi tư duy cần gỡ rối", "Misconception to Address")}
@@ -1029,6 +1302,7 @@ export const MainCanvas: React.FC<MainCanvasProps> = ({
               <div className="inline-flex items-center gap-1.5">
                 <button
                   type="button"
+                  data-testid="quiz-submode-quiz"
                   onClick={() => setEffectiveQuizSubMode("quiz")}
                   className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs transition-colors ${
                     effectiveQuizSubMode === "quiz"
@@ -1041,6 +1315,7 @@ export const MainCanvas: React.FC<MainCanvasProps> = ({
                 </button>
                 <button
                   type="button"
+                  data-testid="quiz-submode-fsrs"
                   onClick={() => setEffectiveQuizSubMode("fsrs")}
                   className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs transition-colors ${
                     effectiveQuizSubMode === "fsrs"
@@ -1140,7 +1415,7 @@ export const MainCanvas: React.FC<MainCanvasProps> = ({
                   });
                   const viAlt = (topDueCard.display_label || topDueCard.label || "").trim();
                   return (
-                  <div className="space-y-4">
+                  <div data-testid="fsrs-card" className="space-y-4">
                     <div className="flex flex-wrap items-center justify-between gap-2">
                       <div className="flex flex-wrap items-center gap-1.5">
                         {topDueCard.section && (
@@ -1198,6 +1473,7 @@ export const MainCanvas: React.FC<MainCanvasProps> = ({
                           </p>
                           <button
                             type="button"
+                            data-testid="fsrs-reveal-btn"
                             onClick={() => setRevealedFsrsConceptId(topDueCard.concept_id)}
                             className="inline-flex items-center gap-2 px-4 py-2.5 rounded-xl bg-[#0B0D12] hover:bg-[#1D4ED8] text-white text-xs font-semibold transition-colors"
                           >
@@ -1266,6 +1542,7 @@ export const MainCanvas: React.FC<MainCanvasProps> = ({
                               <button
                                 key={opt.rating}
                                 type="button"
+                                data-testid={`fsrs-rate-${opt.rating}`}
                                 disabled={isSubmittingFsrs || !onSubmitFsrsReview}
                                 onClick={async () => {
                                   if (!onSubmitFsrsReview) return;
@@ -1347,9 +1624,21 @@ export const MainCanvas: React.FC<MainCanvasProps> = ({
                 </div>
                 <button
                   type="button"
+                  data-testid="quiz-generate-btn"
                   disabled={!selectedSection || isLoadingQuiz}
                   onClick={() => {
-                    setQuizAnswers({});
+                    setQuizAnswersState({ forQuestions: quizQuestions, answers: {} });
+                    onQuizAnswersChange?.({});
+                    setQuizTracker({
+                      forQuestions: quizQuestions,
+                      currentIdx: 0,
+                      answerChanges: 0,
+                    });
+                    onCurrentQuestionIdxChange?.(0);
+                    perQuestionChangesRef.current = {
+                      forQuestions: quizQuestions,
+                      counts: {},
+                    };
                     onGenerateQuiz();
                   }}
                   className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-[#1D4ED8] hover:bg-[#1E40AF] text-xs font-semibold text-white whitespace-nowrap disabled:opacity-40 transition-colors"
@@ -1369,7 +1658,22 @@ export const MainCanvas: React.FC<MainCanvasProps> = ({
                     const chosen = quizAnswers[String(qIdx)];
                     const isGraded = Boolean(gradingResult);
                     return (
-                      <div key={qIdx} className="p-4 rounded-xl bg-[#F8FAFC] border border-[#E2E7F0] space-y-3">
+                      <div
+                        key={qIdx}
+                        data-testid={`quiz-question-${qIdx}`}
+                        onClick={() => {
+                          setQuizTracker((prev) => ({
+                            forQuestions: quizQuestions,
+                            currentIdx: qIdx,
+                            answerChanges:
+                              prev.forQuestions === quizQuestions
+                                ? prev.answerChanges
+                                : 0,
+                          }));
+                          onCurrentQuestionIdxChange?.(qIdx);
+                        }}
+                        className="p-4 rounded-xl bg-[#F8FAFC] border border-[#E2E7F0] space-y-3"
+                      >
                         <div className="flex items-start justify-between gap-2">
                           <p className="text-xs font-semibold text-[#0B0D12]">
                             {tx("Câu", "Q")} {qIdx + 1}: {q.question}
@@ -1409,10 +1713,66 @@ export const MainCanvas: React.FC<MainCanvasProps> = ({
                               <button
                                 key={optIdx}
                                 type="button"
+                                data-testid={`quiz-option-${qIdx}-${optIdx}`}
                                 disabled={isGraded}
-                                onClick={() =>
-                                  setQuizAnswers((prev) => ({ ...prev, [String(qIdx)]: optIdx }))
-                                }
+                                onClick={() => {
+                                  if (isGraded) return;
+                                  const qKey = String(qIdx);
+                                  const prevChoice = quizAnswers[qKey];
+                                  const nextAnswers = { ...quizAnswers, [qKey]: optIdx };
+                                  const nextAnsweredCount = Object.keys(nextAnswers).length;
+                                  const nextQuestionText = truncateTelemetryText(q.question || "", 300);
+                                  let nextTotal = answerChangeCount;
+                                  let nextQFlips = 0;
+                                  if (prevChoice !== undefined && prevChoice !== optIdx) {
+                                    if (perQuestionChangesRef.current.forQuestions !== quizQuestions) {
+                                      perQuestionChangesRef.current = {
+                                        forQuestions: quizQuestions,
+                                        counts: {},
+                                      };
+                                    }
+                                    nextQFlips =
+                                      (perQuestionChangesRef.current.counts[qKey] || 0) + 1;
+                                    perQuestionChangesRef.current.counts[qKey] = nextQFlips;
+                                    nextTotal = answerChangeCount + 1;
+                                  }
+                                  onQuizTelemetryRef.current?.({
+                                    total_questions: quizTotalQuestions,
+                                    answered_count: nextAnsweredCount,
+                                    current_question_idx: qIdx,
+                                    current_question_text: nextQuestionText,
+                                    answer_change_count: nextTotal,
+                                    is_graded: false,
+                                    score: null,
+                                    due_fsrs_count: effectiveDueCount,
+                                    active_fsrs_concept_id: activeFsrsConceptId,
+                                    is_fsrs_revealed: isFsrsRevealed,
+                                  });
+                                  if (
+                                    prevChoice !== undefined &&
+                                    prevChoice !== optIdx &&
+                                    (nextQFlips >= 2 || nextTotal >= 3)
+                                  ) {
+                                    onQuizHesitation?.({
+                                      questionIdx: qIdx,
+                                      questionText: q.question || "",
+                                      conceptId: q.concept_id || "",
+                                      questionFlips: nextQFlips,
+                                      totalChanges: nextTotal,
+                                    });
+                                  }
+                                  setQuizTracker({
+                                    forQuestions: quizQuestions,
+                                    currentIdx: qIdx,
+                                    answerChanges: nextTotal,
+                                  });
+                                  onCurrentQuestionIdxChange?.(qIdx);
+                                  setQuizAnswersState({
+                                    forQuestions: quizQuestions,
+                                    answers: nextAnswers,
+                                  });
+                                  onQuizAnswersChange?.(nextAnswers);
+                                }}
                                 className={`text-left px-3 py-2 rounded-lg text-xs border transition-colors ${
                                   isCorrectOpt
                                     ? "bg-[#F0FDF4] border-[#86EFAC] text-[#15803D] font-semibold"
@@ -1446,6 +1806,7 @@ export const MainCanvas: React.FC<MainCanvasProps> = ({
                   <div className="flex flex-wrap items-center justify-between gap-3">
                     <button
                       type="button"
+                      data-testid="quiz-submit-btn"
                       onClick={() => onSubmitQuiz(quizAnswers)}
                       className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-[#0B0D12] hover:bg-[#1D4ED8] text-xs font-semibold text-white transition-colors"
                     >
@@ -1455,7 +1816,10 @@ export const MainCanvas: React.FC<MainCanvasProps> = ({
 
                     {gradingResult && (
                       <div className="flex flex-wrap items-center gap-2 text-xs">
-                        <span className="px-3 py-1 rounded-lg bg-[#0B0D12] font-mono tabular-nums font-semibold text-white">
+                        <span
+                          data-testid="quiz-score-badge"
+                          className="px-3 py-1 rounded-lg bg-[#0B0D12] font-mono tabular-nums font-semibold text-white"
+                        >
                           {tx("Kết quả:", "Score:")} {gradingResult.correct}/{gradingResult.total} (
                           {Math.round(gradingResult.score * 100)}%)
                         </span>
@@ -1549,6 +1913,21 @@ export const MainCanvas: React.FC<MainCanvasProps> = ({
             )}
           </div>
         )}
+      </div>
+
+      {isProjectPanelOpen && selectedCourseId && (
+        <CourseProjectPanel
+          courseId={selectedCourseId}
+          courseTitle={activeCourse?.title}
+          modeState={effectiveModeState}
+          projectState={effectiveProjectState}
+          isUpdating={isUpdatingProject}
+          onClose={() => onCloseProjectPanel?.()}
+          onRefreshSuggestions={onRefreshProjectSuggestions}
+          onSelectProject={onSelectCourseProject}
+          onToggleProject={onToggleCourseProject}
+        />
+      )}
       </div>
     </div>
   );
