@@ -108,7 +108,7 @@ def build_demo_seed(
                 "user_id": "guest_01",
                 "display_name": "Demo Learner",
                 "goal": "",
-                "preferred_language": "vi",
+                "preferred_language": "en",
             }
         },
         "concepts": kept_concepts,

@@ -2,7 +2,7 @@ import { createContext, useContext } from "react";
 
 export type AppLanguage = "vi" | "en";
 
-export const APP_LANGUAGE_STORAGE_KEY = "omni_tutor_lang_v1";
+export const APP_LANGUAGE_STORAGE_KEY = "lemma_lang_v2";
 
 const VI_DIACRITIC_RE =
   /[àáạảãâầấậẩẫăằắặẳẵèéẹẻẽêềếệểễìíịỉĩòóọỏõôồốộổỗơờớợởỡùúụủũưừứựửữỳýỵỷỹđ]/i;
@@ -19,7 +19,7 @@ const ARCHETYPE_EN_LABELS: Record<string, string> = {
 
 export function normalizeAppLang(
   raw: unknown,
-  fallback: AppLanguage = "vi"
+  fallback: AppLanguage = "en"
 ): AppLanguage {
   const val = String(raw || "")
     .trim()
@@ -31,11 +31,11 @@ export function normalizeAppLang(
 }
 
 export function getStoredAppLanguage(): AppLanguage {
-  if (typeof window === "undefined") return "vi";
+  if (typeof window === "undefined") return "en";
   try {
-    return normalizeAppLang(window.localStorage.getItem(APP_LANGUAGE_STORAGE_KEY), "vi");
+    return normalizeAppLang(window.localStorage.getItem(APP_LANGUAGE_STORAGE_KEY), "en");
   } catch {
-    return "vi";
+    return "en";
   }
 }
 
@@ -45,7 +45,7 @@ export function hasVietnameseDiacritics(text: string): boolean {
 
 export function detectSpeechLang(
   text: string,
-  fallbackLang: AppLanguage = "vi"
+  fallbackLang: AppLanguage = "en"
 ): "vi-VN" | "en-US" {
   const clean = String(text || "").trim();
   if (clean) {

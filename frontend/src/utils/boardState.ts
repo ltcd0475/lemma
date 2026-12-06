@@ -6,14 +6,15 @@ import type {
   VisualActionPayload,
   VisualFigure,
 } from "../types/index.ts";
-import type { AppLanguage } from "../i18n/core.ts";
+import { APP_LANGUAGE_STORAGE_KEY, type AppLanguage } from "../i18n/core.ts";
 
 const isEnLang = (): boolean => {
-  if (typeof window === "undefined") return false;
+  if (typeof window === "undefined") return true;
   try {
-    return (window.localStorage.getItem("omni_tutor_lang_v1") || "").trim().toLowerCase().startsWith("en");
+    const raw = (window.localStorage.getItem(APP_LANGUAGE_STORAGE_KEY) || "").trim().toLowerCase();
+    return !raw || !raw.startsWith("vi");
   } catch {
-    return false;
+    return true;
   }
 };
 

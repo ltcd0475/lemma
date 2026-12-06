@@ -166,13 +166,6 @@ const STUDIO_THEME_KEY = "yl_studio_theme";
 
 // Public web demo: every new browser gets its own learner profile instead of the shared default.
 const DEMO_MODE = IS_WEB_DEMO_MODE;
-const HAD_STORED_PROFILE = (() => {
-  try {
-    return Boolean(localStorage.getItem(PROFILE_STORAGE_KEY));
-  } catch {
-    return false;
-  }
-})();
 const INITIAL_DEMO_USER_ID = DEMO_MODE ? `demo_${Math.random().toString(36).slice(2, 10)}` : "";
 
 const MAX_UI_MESSAGES = 120;
@@ -1327,10 +1320,11 @@ export const App: React.FC = () => {
   }, []);
 
   useEffect(() => {
-    if (!DEMO_MODE || HAD_STORED_PROFILE) return;
+    const uid = activeUserRef.current;
+    if (!DEMO_MODE || !uid.startsWith("demo_")) return;
     upsertUserProfile({
-      user_id: INITIAL_DEMO_USER_ID,
-      display_name: `Guest ${INITIAL_DEMO_USER_ID.slice(5, 9).toUpperCase()}`,
+      user_id: uid,
+      display_name: `Guest ${uid.slice(5, 9).toUpperCase()}`,
       preferred_language: langRef.current,
     })
       .then(() => loadUsers())
