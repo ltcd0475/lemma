@@ -161,13 +161,19 @@ def _api_request_json(
         return int(err.code), parsed
 
 
+def _open_course_mode_popover(page: Any) -> None:
+    popover = page.locator('[data-testid="course-mode-popover"]').first
+    if popover.count() == 0 or not popover.is_visible():
+        trigger = page.locator('[data-testid="course-mode-popover-trigger"]').first
+        if trigger.count() > 0 and trigger.is_visible():
+            trigger.click()
+            popover.wait_for(state="visible", timeout=8000)
+
+
 def _click_depth_mode(page: Any, target_mode: str) -> None:
     btn = page.locator(f'[data-testid="depth-mode-{target_mode}"]').first
     if btn.count() == 0 or not btn.is_visible():
-        pacing_btn = page.locator(
-            'button[aria-label="Tùy chọn nhịp giảng & Mô phỏng"], button[aria-label="Lesson pacing & simulation options"]'
-        ).first
-        pacing_btn.click()
+        _open_course_mode_popover(page)
         btn.wait_for(state="visible", timeout=8000)
     btn.click()
 
@@ -175,7 +181,11 @@ def _click_depth_mode(page: Any, target_mode: str) -> None:
 def _ensure_project_panel_open(page: Any) -> Any:
     panel = page.locator('[data-testid="course-project-panel"]').first
     if panel.count() == 0 or not panel.is_visible():
-        page.locator('[data-testid="course-project-panel-btn"]').first.click()
+        btn = page.locator('[data-testid="course-project-panel-btn"]').first
+        if btn.count() == 0 or not btn.is_visible():
+            _open_course_mode_popover(page)
+            btn.wait_for(state="visible", timeout=8000)
+        btn.click()
         panel.wait_for(state="visible", timeout=10000)
     return panel
 
@@ -618,11 +628,11 @@ def test_t4_s2_05_tutor_ui_action_bus_course_switching_and_undo_bar_rollback(
 
 
 # ==============================================================================
-# Scenario 6 (R1–R4 + Boundary): Full End-to-End Stage 2 Journey & Stage 3 404
+# Scenario 6 (R1–R4 + Boundary): Full End-to-End Stage 2 Journey, Stage 3 Studio & Stage 4 404
 # ==============================================================================
 
 
-def test_t4_s2_06_full_stage2_journey_and_stage3_negative_boundary(
+def test_t4_s2_06_full_stage2_journey_stage3_mounted_and_stage4_404(
     browser_page: Any,
     e2e_frontend: Any,
     e2e_backend: Any,
@@ -682,9 +692,31 @@ def test_t4_s2_06_full_stage2_journey_and_stage3_negative_boundary(
     undo_bar.wait_for(state="visible", timeout=8000)
     browser_page.locator('[data-testid="ui-action-undo-btn"]').first.click()
 
-    # Stage 3 negative boundary must remain strictly 404
-    st_s3, _ = _api_request_json(e2e_backend.base_url, "GET", "/api/project-studio/workspaces")
-    assert st_s3 == 404
+    # Stage 3 Project Studio UI & API mounted + Stage 4 negative boundary strictly 404
+    omni_proj_tab = browser_page.locator('[data-testid="omni-tab-project"]').first
+    omni_proj_tab.wait_for(state="visible", timeout=10000)
+    open_studio_btn = browser_page.locator('[data-testid="open-project-studio-btn"]').first
+    if open_studio_btn.count() > 0 and open_studio_btn.is_visible():
+        open_studio_btn.click()
+    else:
+        omni_proj_tab.click()
+    browser_page.locator('[data-testid="project-studio-panel"]').first.wait_for(state="visible", timeout=10000)
+
+    st_s3_missing, _ = _api_request_json(e2e_backend.base_url, "GET", "/api/project-studio/workspaces")
+    assert st_s3_missing == 400
+    st_courses, courses_data = _api_request_json(e2e_backend.base_url, "GET", "/api/courses")
+    assert st_courses == 200
+    matched_course = next(
+        c for c in (courses_data.get("courses") or []) if "full stage2 journey" in str(c.get("title") or "").lower()
+    )
+    st_s3_ok, ws_payload = _api_request_json(
+        e2e_backend.base_url,
+        "GET",
+        f"/api/project-studio/workspaces?course_id={matched_course['course_id']}&user_id=guest_01",
+    )
+    assert st_s3_ok == 200
+    assert isinstance(ws_payload.get("workspace"), dict)
+
     st_s4, _ = _api_request_json(e2e_backend.base_url, "GET", "/api/code-workbench/sessions")
     assert st_s4 == 404
 

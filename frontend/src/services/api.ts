@@ -1,12 +1,14 @@
 import type {
   ActiveLessonSession,
   BoardActionItem,
+  BuildingBlockSourceSurface,
   ChatHistoryTurnItem,
   CourseModeState,
   CourseNavigateTarget,
   CourseProjectState,
   CourseSyllabusView,
   CourseWorkspaceItem,
+  DeliverableCitation,
   DisciplineCategory,
   DocumentDetails,
   DocumentProgress,
@@ -26,7 +28,13 @@ import type {
   LosslessModeSwitchResult,
   MatchedCourseRef,
   PlayheadCommitPayload,
+  ProjectBuildingBlock,
+  ProjectBuildingBlockKind,
+  ProjectDeliverable,
+  ProjectMilestone,
   ProjectSelectionMode,
+  ProjectStudioWorkspace,
+  ProjectSubmissionRevision,
   ProjectSuggestion,
   QuizQuestionItem,
   SectionDetail,
@@ -38,7 +46,22 @@ import { getStoredAppLanguage, type AppLanguage } from "../i18n";
 
 export const DEFAULT_USER_ID = "guest_01";
 
-const API_BASE = (import.meta.env.VITE_API_BASE_URL || "http://localhost:8000").replace(/\/+$/, "");
+export const IS_NON_LOCAL_WEB_HOST =
+  typeof window !== "undefined" &&
+  !["localhost", "127.0.0.1", "[::1]", ""].includes(window.location.hostname);
+
+export const IS_WEB_DEMO_MODE =
+  import.meta.env.VITE_DEMO_MODE === "true" ||
+  (import.meta.env.VITE_DEMO_MODE !== "false" && IS_NON_LOCAL_WEB_HOST);
+
+const configuredApiBase = import.meta.env.VITE_API_BASE_URL;
+const API_BASE = (
+  configuredApiBase
+    ? configuredApiBase
+    : IS_NON_LOCAL_WEB_HOST
+      ? ""
+      : "http://localhost:8000"
+).replace(/\/+$/, "");
 
 export function resolveAssetUrl(url: string): string {
   if (!url) return "";
@@ -299,6 +322,7 @@ export async function uploadDocument(
     depthChoice?: IngestDepthChoice;
     disciplineOverride?: DisciplineCategory | null;
     ingestionConfig?: Partial<IngestionModeConfig>;
+    language?: AppLanguage;
   }
 ): Promise<{
   status: string;
@@ -344,6 +368,7 @@ export async function uploadDocument(
   if (courseOpts?.ingestionConfig) {
     formData.append("ingestion_config", JSON.stringify(courseOpts.ingestionConfig));
   }
+  formData.append("language", courseOpts?.language || getStoredAppLanguage());
 
   const res = await fetch(`${API_BASE}/api/ingest`, {
     method: "POST",
@@ -485,8 +510,9 @@ export async function clearChatHistory(opts: {
   return Number(data.deleted_turns || 0);
 }
 
-export async function fetchUsers(): Promise<UserProfileItem[]> {
-  const res = await fetch(`${API_BASE}/api/users`);
+export async function fetchUsers(userId?: string): Promise<UserProfileItem[]> {
+  const qs = userId ? `?user_id=${encodeURIComponent(userId)}` : "";
+  const res = await fetch(`${API_BASE}/api/users${qs}`);
   if (!res.ok) {
     throw new Error(`Failed to load learner profiles: HTTP ${res.status}`);
   }
@@ -598,8 +624,12 @@ export async function submitFsrsReview(payload: {
   return res.json();
 }
 
-export async function fetchCourses(userId: string = DEFAULT_USER_ID): Promise<CourseWorkspaceItem[]> {
-  const res = await fetch(`${API_BASE}/api/courses?user_id=${encodeURIComponent(userId)}`);
+export async function fetchCourses(
+  userId: string = DEFAULT_USER_ID,
+  language: AppLanguage = getStoredAppLanguage()
+): Promise<CourseWorkspaceItem[]> {
+  const params = new URLSearchParams({ user_id: userId, language });
+  const res = await fetch(`${API_BASE}/api/courses?${params.toString()}`);
   if (!res.ok) {
     throw new Error(`Failed to load courses: HTTP ${res.status}`);
   }
@@ -609,10 +639,12 @@ export async function fetchCourses(userId: string = DEFAULT_USER_ID): Promise<Co
 
 export async function fetchCourseDetails(
   courseId: string,
-  userId: string = DEFAULT_USER_ID
+  userId: string = DEFAULT_USER_ID,
+  language: AppLanguage = getStoredAppLanguage()
 ): Promise<CourseWorkspaceItem> {
+  const params = new URLSearchParams({ user_id: userId, language });
   const res = await fetch(
-    `${API_BASE}/api/courses/${encodeURIComponent(courseId)}?user_id=${encodeURIComponent(userId)}`
+    `${API_BASE}/api/courses/${encodeURIComponent(courseId)}?${params.toString()}`
   );
   if (!res.ok) {
     const err = await res.json().catch(() => ({ detail: res.statusText }));
@@ -717,9 +749,10 @@ export async function fetchCourseSyllabus(
 
 export async function fetchCourseMode(
   courseId: string,
-  userId: string = DEFAULT_USER_ID
+  userId: string = DEFAULT_USER_ID,
+  language: AppLanguage = getStoredAppLanguage()
 ): Promise<{ mode_state: CourseModeState; project_state: CourseProjectState }> {
-  const params = new URLSearchParams({ user_id: userId });
+  const params = new URLSearchParams({ user_id: userId, language });
   const res = await fetch(
     `${API_BASE}/api/courses/${encodeURIComponent(courseId)}/mode?${params.toString()}`
   );
@@ -764,6 +797,7 @@ export async function updateCourseDiscipline(
   payload: {
     user_id?: string;
     category: DisciplineCategory | null;
+    language?: AppLanguage;
   }
 ): Promise<{ mode_state: CourseModeState; project_state: CourseProjectState }> {
   const res = await fetch(
@@ -774,6 +808,7 @@ export async function updateCourseDiscipline(
       body: JSON.stringify({
         user_id: payload.user_id || DEFAULT_USER_ID,
         category: payload.category,
+        language: payload.language || getStoredAppLanguage(),
       }),
     }
   );
@@ -786,9 +821,10 @@ export async function updateCourseDiscipline(
 
 export async function fetchCourseProject(
   courseId: string,
-  userId: string = DEFAULT_USER_ID
+  userId: string = DEFAULT_USER_ID,
+  language: AppLanguage = getStoredAppLanguage()
 ): Promise<CourseProjectState> {
-  const params = new URLSearchParams({ user_id: userId });
+  const params = new URLSearchParams({ user_id: userId, language });
   const res = await fetch(
     `${API_BASE}/api/courses/${encodeURIComponent(courseId)}/project?${params.toString()}`
   );
@@ -804,11 +840,13 @@ export async function fetchProjectSuggestions(
   payload: {
     user_id?: string;
     refresh?: boolean;
+    language?: AppLanguage;
   } = {}
 ): Promise<{
   suggestions: ProjectSuggestion[];
   recommend_no_project: boolean;
   recommend_no_project_reason: string;
+  recommend_no_project_reason_code?: string;
   project_state: CourseProjectState;
 }> {
   const res = await fetch(
@@ -819,6 +857,7 @@ export async function fetchProjectSuggestions(
       body: JSON.stringify({
         user_id: payload.user_id || DEFAULT_USER_ID,
         refresh: Boolean(payload.refresh),
+        language: payload.language || getStoredAppLanguage(),
       }),
     }
   );
@@ -837,6 +876,7 @@ export async function selectCourseProject(
     suggestion_id?: string;
     custom_title?: string;
     custom_summary?: string;
+    language?: AppLanguage;
   }
 ): Promise<CourseProjectState> {
   const res = await fetch(
@@ -847,6 +887,7 @@ export async function selectCourseProject(
       body: JSON.stringify({
         user_id: payload.user_id || DEFAULT_USER_ID,
         selection_mode: payload.selection_mode,
+        language: payload.language || getStoredAppLanguage(),
         ...(payload.suggestion_id ? { suggestion_id: payload.suggestion_id } : {}),
         ...(payload.custom_title !== undefined ? { custom_title: payload.custom_title } : {}),
         ...(payload.custom_summary !== undefined ? { custom_summary: payload.custom_summary } : {}),
@@ -865,6 +906,7 @@ export async function toggleCourseProject(
   payload: {
     user_id?: string;
     enabled: boolean;
+    language?: AppLanguage;
   }
 ): Promise<CourseProjectState> {
   const res = await fetch(
@@ -875,6 +917,7 @@ export async function toggleCourseProject(
       body: JSON.stringify({
         user_id: payload.user_id || DEFAULT_USER_ID,
         enabled: payload.enabled,
+        language: payload.language || getStoredAppLanguage(),
       }),
     }
   );
@@ -883,6 +926,259 @@ export async function toggleCourseProject(
     throw new Error(err.detail || `Failed to toggle course project: HTTP ${res.status}`);
   }
   return res.json();
+}
+
+export async function fetchProjectStudioWorkspace(
+  courseId: string,
+  userId: string = DEFAULT_USER_ID,
+  language: AppLanguage = getStoredAppLanguage()
+): Promise<{
+  workspace: ProjectStudioWorkspace | null;
+  project_state?: CourseProjectState | null;
+} | null> {
+  const params = new URLSearchParams({
+    user_id: userId,
+    course_id: courseId,
+    language,
+  });
+  const res = await fetch(
+    `${API_BASE}/api/project-studio/workspaces?${params.toString()}`
+  );
+  if (res.status === 404) {
+    return null;
+  }
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({ detail: res.statusText }));
+    throw new Error(err.detail || `Failed to load project studio workspace: HTTP ${res.status}`);
+  }
+  const data = await res.json();
+  if (!data || typeof data !== "object") {
+    return null;
+  }
+  if ("workspace" in data || "project_state" in data) {
+    const projectState = (data.project_state ?? null) as CourseProjectState | null;
+    const workspace = (data.workspace ?? projectState?.workspace ?? null) as ProjectStudioWorkspace | null;
+    return { workspace, project_state: projectState };
+  }
+  if ("project_id" in data && "milestones" in data) {
+    return { workspace: data as ProjectStudioWorkspace, project_state: null };
+  }
+  return { workspace: null, project_state: null };
+}
+
+export async function syncProjectStudioChapters(payload: {
+  course_id: string;
+  user_id?: string;
+  chapter_name?: string;
+  learned_concepts?: string[];
+  language?: AppLanguage;
+}): Promise<{
+  workspace: ProjectStudioWorkspace | null;
+  project_state?: CourseProjectState | null;
+}> {
+  const res = await fetch(`${API_BASE}/api/project-studio/sync`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      user_id: payload.user_id || DEFAULT_USER_ID,
+      course_id: payload.course_id,
+      language: payload.language || getStoredAppLanguage(),
+      ...(payload.chapter_name ? { chapter_name: payload.chapter_name } : {}),
+      ...(payload.learned_concepts ? { learned_concepts: payload.learned_concepts } : {}),
+    }),
+  });
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({ detail: res.statusText }));
+    throw new Error(err.detail || `Failed to sync project studio chapters: HTTP ${res.status}`);
+  }
+  const data = await res.json();
+  return {
+    workspace: (data?.workspace ?? data?.project_state?.workspace ?? null) as ProjectStudioWorkspace | null,
+    project_state: (data?.project_state ?? null) as CourseProjectState | null,
+  };
+}
+
+export async function saveProjectStudioDraft(payload: {
+  course_id: string;
+  project_id: string;
+  milestone_id: string;
+  deliverable_id: string;
+  draft_content: string;
+  citations?: DeliverableCitation[];
+  user_id?: string;
+  language?: AppLanguage;
+}): Promise<{
+  workspace?: ProjectStudioWorkspace | null;
+  deliverable?: ProjectDeliverable | null;
+  updated_at_ms?: number;
+}> {
+  const res = await fetch(`${API_BASE}/api/project-studio/draft`, {
+    method: "PUT",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      user_id: payload.user_id || DEFAULT_USER_ID,
+      course_id: payload.course_id,
+      project_id: payload.project_id,
+      milestone_id: payload.milestone_id,
+      deliverable_id: payload.deliverable_id,
+      draft_content: payload.draft_content,
+      citations: payload.citations || [],
+      language: payload.language || getStoredAppLanguage(),
+    }),
+  });
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({ detail: res.statusText }));
+    throw new Error(err.detail || `Failed to save deliverable draft: HTTP ${res.status}`);
+  }
+  return res.json();
+}
+
+export async function submitProjectDeliverable(payload: {
+  course_id: string;
+  project_id: string;
+  milestone_id: string;
+  deliverable_id: string;
+  draft_content: string;
+  citations?: DeliverableCitation[];
+  user_id?: string;
+  language?: AppLanguage;
+}): Promise<{
+  workspace?: ProjectStudioWorkspace | null;
+  project_state?: CourseProjectState | null;
+  milestone?: ProjectMilestone | null;
+  revision?: ProjectSubmissionRevision | null;
+}> {
+  const res = await fetch(`${API_BASE}/api/project-studio/deliverables`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      user_id: payload.user_id || DEFAULT_USER_ID,
+      course_id: payload.course_id,
+      project_id: payload.project_id,
+      milestone_id: payload.milestone_id,
+      deliverable_id: payload.deliverable_id,
+      draft_content: payload.draft_content,
+      citations: payload.citations || [],
+      language: payload.language || getStoredAppLanguage(),
+    }),
+  });
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({ detail: res.statusText }));
+    throw new Error(err.detail || `Failed to submit project deliverable: HTTP ${res.status}`);
+  }
+  return res.json();
+}
+
+export async function pinProjectBuildingBlockApi(payload: {
+  course_id: string;
+  project_id?: string;
+  milestone_id?: string | null;
+  kind: ProjectBuildingBlockKind;
+  title: string;
+  content: string;
+  latex?: string;
+  diagram_spec?: string;
+  source_surface: BuildingBlockSourceSurface;
+  section_ref?: string;
+  page_number?: number | null;
+  source_file?: string;
+  user_id?: string;
+  language?: AppLanguage;
+}): Promise<{
+  block?: ProjectBuildingBlock | null;
+  workspace?: ProjectStudioWorkspace | null;
+}> {
+  const res = await fetch(`${API_BASE}/api/project-studio/building-blocks`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      user_id: payload.user_id || DEFAULT_USER_ID,
+      course_id: payload.course_id,
+      ...(payload.project_id ? { project_id: payload.project_id } : {}),
+      ...(payload.milestone_id ? { milestone_id: payload.milestone_id } : {}),
+      kind: payload.kind,
+      title: payload.title,
+      content: payload.content,
+      latex: payload.latex || "",
+      diagram_spec: payload.diagram_spec || "",
+      source_surface: payload.source_surface,
+      section_ref: payload.section_ref || "",
+      page_number: payload.page_number ?? null,
+      source_file: payload.source_file || "",
+      language: payload.language || getStoredAppLanguage(),
+    }),
+  });
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({ detail: res.statusText }));
+    throw new Error(err.detail || `Failed to pin project building block: HTTP ${res.status}`);
+  }
+  return res.json();
+}
+
+export async function deleteProjectBuildingBlockApi(
+  blockId: string,
+  opts: {
+    course_id: string;
+    project_id?: string;
+    user_id?: string;
+    language?: AppLanguage;
+  }
+): Promise<{
+  deleted_block_id?: string;
+  workspace?: ProjectStudioWorkspace | null;
+}> {
+  const params = new URLSearchParams({
+    user_id: opts.user_id || DEFAULT_USER_ID,
+    course_id: opts.course_id,
+    language: opts.language || getStoredAppLanguage(),
+  });
+  if (opts.project_id) {
+    params.set("project_id", opts.project_id);
+  }
+  const res = await fetch(
+    `${API_BASE}/api/project-studio/building-blocks/${encodeURIComponent(blockId)}?${params.toString()}`,
+    { method: "DELETE" }
+  );
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({ detail: res.statusText }));
+    throw new Error(err.detail || `Failed to delete project building block: HTTP ${res.status}`);
+  }
+  return res.json();
+}
+
+export async function exportProjectPortfolioApi(
+  courseId: string,
+  projectId: string = "",
+  userId: string = DEFAULT_USER_ID,
+  language: AppLanguage = getStoredAppLanguage()
+): Promise<{ markdown: string; filename?: string }> {
+  const params = new URLSearchParams({
+    user_id: userId,
+    course_id: courseId,
+    language,
+  });
+  if (projectId) {
+    params.set("project_id", projectId);
+  }
+  const res = await fetch(
+    `${API_BASE}/api/project-studio/export?${params.toString()}`
+  );
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({ detail: res.statusText }));
+    throw new Error(err.detail || `Failed to export project portfolio: HTTP ${res.status}`);
+  }
+  const contentType = (res.headers.get("content-type") || "").toLowerCase();
+  if (contentType.includes("text/markdown") || contentType.includes("text/plain")) {
+    const markdown = await res.text();
+    const disp = res.headers.get("content-disposition") || "";
+    const match = disp.match(/filename="?([^";]+)"?/i);
+    return { markdown, filename: match?.[1] };
+  }
+  const data = await res.json();
+  return {
+    markdown: typeof data?.markdown === "string" ? data.markdown : "",
+    filename: typeof data?.filename === "string" ? data.filename : undefined,
+  };
 }
 
 export async function fetchLLMSettings(): Promise<LLMSettingsState> {

@@ -1,20 +1,42 @@
-# 📘 PROJECT HANDOVER & ARCHITECTURAL BLUEPRINT
-**Omni-Tutor: AI-Native Cognitive Learning Platform**
+# PROJECT HANDOVER & ARCHITECTURAL BLUEPRINT
+**Lemma: AI-Native 1-on-1 Tutor for Your Study Materials** (repository `your-learning`, formerly Omni-Tutor)
+
+---
+
+## 0. Current State (Code-Verified)
+
+| Area | Ground truth in code |
+| :--- | :--- |
+| **Backend** | Python FastAPI (`main.py` runs `uvicorn api.app:app` on `:8000`), 7 routers in `api/routes/`: `health`, `llm_settings`, `documents`, `chat`, `users`, `project_studio`, `ws` |
+| **Frontend** | React 19 + TypeScript + Vite 8 + Tailwind + KaTeX (`frontend/`, `:5173`) |
+| **LLM defaults** | `config/settings.py`: `llm_provider="ollama"`, `llm_model_name="qwen2.5:7b"`. Runtime calls go through `KeyPoolManager` / `RotatingLLMProxy` (`orchestrator/key_pool.py`), which also loads `data/llm_settings.json` |
+| **Providers** | 6: `gemini` (default model `gemini-4-hydrogen`), `openai`, `claude`, `deepseek`, `groq`, `ollama`; vision fallback order `gemini -> openai -> claude` |
+| **Embeddings** | `fastembed` `sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2`, 384-d cosine (`database/structural_db.py`) |
+| **Storage** | Qdrant (`math_curriculum_v4` section anchors, `math_curriculum_v4_questions` HyDE questions, `user_memory_v1` episodic memory) + Neo4j. Without Docker: embedded Qdrant at `data/qdrant_local` and graph snapshot `data/graph_local.json`, dual-written and synced both ways when servers return |
+| **Agents** | `ProfessorAgent` (lessons, side frames), `CriticAgent` (after each main lesson beat, `critic_enabled=True`), `SimulationAgent`, `QuizAgent`, `GraderAgent` (deterministic MCQ scoring), `GraphAgent` + `MemoryAgent` (parallel prefetch), `SupervisorAgent` (pure-Python mode tagger), plus `SupportAgent` in `runtime/engine.py` for standalone and course-level Q&A |
+| **ReAct tools** | 4, max 3 steps per turn: `verify_math`, `diagnose_gap`, `lookup_section`, `inspect_project_studio` (read-only) |
+| **Board DSL** | 17 `BoardOpType`s across `teacher`, `side`, `student` sheets |
+| **UI Action Bus** | 67 typed ops: 54 Tier-1 `auto_undo`, 13 Tier-2 `confirm_required`, 4 Tier-1 ops dynamically escalated on overwrite; closed loop capped at `max_hops = 3`; 12 ghostwriting ops rejected |
+| **Proactive gate** | `evaluate_proactive_gate` (`runtime/telemetry_observer.py`): `FLOW_PROTECTED`, `COLD_START_STALL` (`12s`), `WHEEL_SPINNING`; zero LLM tokens |
+| **Memory** | FSRS-4.5 (19 weights, $R = (1 + t/(9S))^{-1}$) with `0.35` implicit credit to 1-hop prerequisites; Literal Evidence Guard on every misconception write |
+| **Tests** | 387 backend unit tests (`pytest tests/unit`), 75 frontend tests in 23 suites (`frontend/tests`), E2E tiers 1-5 in `tests/e2e` (Playwright for browser tiers), 6 PPCM research tests (`ppcm_research/tests`) |
 
 ---
 
 ## 1. Executive Summary & Project Vision
 
-**Your-Learning (Omni-Tutor)** is an advanced, AI-native personalized cognitive tutor and pedagogical knowledge companion. It transforms heterogeneous learning materials (lecture slides, academic research papers, comprehensive textbooks, and technical documents) into an interconnected **Hierarchical Pedagogical Knowledge Graph (Neo4j)** and **Dense Vector Index (Qdrant)**, enabling adaptive, multi-agent interactive learning experiences.
-
+**Lemma** is an AI-native personalized tutor. It turns heterogeneous learning materials (lecture slides, research papers, textbooks, Word documents, Markdown) into a pedagogical knowledge graph (Neo4j) and a dense vector index (Qdrant), then teaches step by step on a live chalkboard through a multi-agent runtime that verifies math symbolically, gates learner memory on literal evidence, and keeps learner authorship intact in Project Studio.
 ### Key Milestones Achieved
+
+*Chronological changelog. Counts and defaults inside each item reflect the codebase at that phase; Section 0 and Section 6 hold the current, code-verified numbers.*
+
 1. **Lean Architecture Standardized (M-YAGNI)**: Removed legacy Streamlit code (`main_streamlit_backup.py`, `core/data_ingestion.py`), dead wrappers (`runtime/blackboard.py`, `_OrchestratorCompat`), unused schema/config fields, `dependency-injector`, and 5 pass-through services; flattened use-case orchestration directly into `application/facade.py` (`LearningApplication`) and pure-Python `core/container.py`.
 2. **Modern Full-Stack Transition**: Replaced legacy Streamlit `main.py` with a clean FastAPI entrypoint (`main.py` -> `api/app.py`) paired with the **React (Vite + TypeScript + Tailwind CSS) Frontend (`frontend/`)**.
 3. **Multimodal Document Router & Ingestion Engine**: Eliminated brittle regex overfitting with native **Gemini Multimodal Vision** (`google.genai`), deterministic **Page Bounds Validation**, and type-specific routing (`PAPER`, `BOOK`, `SLIDE`), without duplicate API-layer conversion.
 4. **Anchor Entity Resolution & Graph Deduplication**: Implemented vector pre-filtering and divide-and-conquer batch resolution in `database/entity_resolver.py`, deduplicated visual graph Cypher queries in `database/semantic_dag.py`, and fixed `ComposerAgent` to filter orchestration traces (`supervisor`, `planner`).
 5. **Zero-Regression Test Suite**: Consolidated suite of **117 automated unit tests (100% passing in offline/mocked CI run)** covering Phase 7 3-Tier Course Engine & Instant-Start Progressive Ingestion, Phase 6 Unified Chalkboard Pinning & Reference Reader, Phase 5 Live Chalkboard Scratchpad & Streaming, 1-Pass Multimodal Visual Ingestion, `AssetStore`, `SimulationAgent`, Graph-Native & Visual Socratic Checkpoints on Neo4j, the 3-mode Critic, HITL prerequisite sync, REST endpoints, and WebSocket flows.
 6. **Graph-Native Socratic Checkpoints on Neo4j (Unified Tri-Graph)**: Replaced heavy external orchestrators/SQLite checkpointers with Neo4j-native stateful suspension (`(:User)-[:ACTIVE_SESSION]->(:LessonSession)-[:PAUSED_AT]->(:Concept)`) and live misconception tracking (`(:User)-[:HAS_MISCONCEPTION]->(:Concept)`). Zero RAM is held while paused across browser reloads or server restarts.
-7. **Living Visual Tutor & Generative `SimulationAgent` (Phase 4)**: Upgraded ingestion with `AssetStore` (`storage/assets/` served at `/api/assets`), fixed Qdrant `parent_id` sub-chunk overwrite via `_consolidate_sections`, extracted Office tables/GroupShapes/`<m:oMath>`/images + 250-DPI PDF figures & `[ymin, xmin, ymax, xmax]` hotspots in 1-pass `gemini-2.5-flash` calls (retaining safe Markdown + `LocalFastEmbedder` vector indexing), and added `SimulationAgent` + `SimulationSandbox.tsx` (`POST /api/documents/{file_name}/simulation` and closed-loop `WIDGET_CHANGE` telemetry).
+7. **Living Visual Tutor & Generative `SimulationAgent` (Phase 4)**: Upgraded ingestion with `AssetStore` (`storage/assets/` served at `/api/assets`), fixed Qdrant `parent_id` sub-chunk overwrite via `_consolidate_sections`, extracted Office tables/GroupShapes/`<m:oMath>`/images + 250-DPI PDF figures & `[ymin, xmin, ymax, xmax]` hotspots in 1-pass Gemini vision calls (retaining safe Markdown + `LocalFastEmbedder` vector indexing), and added `SimulationAgent` + `SimulationSandbox.tsx` (`POST /api/documents/{file_name}/simulation` and closed-loop `WIDGET_CHANGE` telemetry).
 8. **Omni-Board & Live Chalkboard Scratchpad Tutor (Phase 5)**: Flipped layout to **Left `38%` Socratic Voice Stream — Right `62%` AI-Directed Full-Screen Omni-Board**, added real `katex` rendering (`KatexMath.tsx`), `StreamingBeatExtractor` (`[[BOARD:{...}]]` DSL with `token_delta` + `board_action` live streaming), `"✋ Khoan đã Thầy!"` (`INTERRUPT_LESSON`) Neo4j pause/resume, Co-Solving `fill_blank` chalkboard checkpoints, click-element intermediate derivation unfolding (`SupportAgent`), Time-Travel `board_snapshot` playback, and Markdown Study Sheet export (`.md`).
 9. **Unified Chalkboard Pinning & Student Reference Reader (Phase 6)**: Extended the Board DSL with `pin_excerpt` and `pin_figure` (`12` ops) so AI `[[VISUAL]]` spotlights/arrows and Socratic visual checkpoints fold directly onto `ChalkboardScratchpad.tsx` (zero forced tab switching); simplified `MainCanvas.tsx` to 4 core surfaces (`Bảng Nháp | Mô Phỏng | Đồ Thị Neo4j | Kiểm Tra`) + independent `StudentReferenceReader.tsx` (`📖 Giáo Trình`, 24% or `54px`-collapsed Tutor column when open) supporting independent PDF/Markdown browsing, PDF rectangular crop-to-ask, Markdown highlight-to-ask, and 1-click source-jump (`📍 Về chỗ Thầy` / `📄 Trang X ↗`).
 10. **Living 3-Tier Course Engine & Instant-Start Progressive Ingestion (Phase 7)**: Preserved 3-level hierarchy (`Chapter > Section > Subsection`) with `Section` as canonical Qdrant unit + `subsections_json` slices; adaptive `<= 4-page` window slicing & stitching (`_build_section_windows`, `_stitch_window_extractions`, `_attach_subsection_markdown`); ~5s Instant-Start skeleton ingestion (`ingest_fast_start`, `async_mode=true`) with background priority queue (`POST /api/documents/{file_name}/prioritize`, WS `PRIORITIZE_SECTION`, WS `INGESTION_PROGRESS`), `0ms` per-section entity resolution + chapter-batched `flush_chapter_deferred`; multi-stage **Subsection Relay Teaching** preserving prior chalkboard sheets via `initial_board_state`; and `CourseOutlinePopover.tsx` + Subsection Stage Bar UI.
@@ -27,6 +49,10 @@
 17. **Cognitive Tutor v3.1 Upgrade — Adaptive Syllabus Beats, Dual-Depth Teaching & Continuous 3-Tier Course Call-Stack (Phase 14)**: Replaced verbose `teaching_roadmap` verbatim duplication and retired redundant `curriculum_group` Qdrant vectors in favor of **Stitch-Then-Segment Adaptive `TeachingBeat`s** (`plan_section_beats`, `slice_section_into_beats`, LaTeX/code-safe `fallback_slice_markdown_beats`); introduced **Dual-Depth Pacing (`Chuyên sâu` vs `Cấp tốc`)** with multi-beat Socratic checkpoints, `12,000`/`10,000`-char rigor prompts, and 1-sheet synthesis; and unified **Continuous 3-Tier Course Call-Stack (`Frame 0 Course Trunk ↔ Frame 1 Section Pop ↔ Frame 2 Side Clarification`)** with zero-classifier 2-layer `[[ESCALATE_GLOBAL]]` upward delegation to `Frame 0`, inline collapsible Milestone Capsules (`Đã chốt mục`), parked section resumption, and 1-click cross-chapter rollover (`161` passing unit tests).
 18. **Phase 15 (`v1.0-A`) — True Streaming ReAct Agent & Event-Driven Ambient Co-Pilot**: Added AST-whitelisted `SymPy` (`1.14.0`) + `NumPy` sandbox (`runtime/react_tools.py`), inline 3-step `[[TOOL_CALL:{...}]]` loop in `ProfessorAgent` & `SupportAgent`, opt-outable `10s` silent scratchpad watcher (`AMBIENT_BOARD_FEEDBACK`), `2`-error / `35s` struggle auto-remediation (`diagnose_gap` + `skipped_prerequisites` -> `Frame 2` side pop), and `2s` / `45s` settled simulation coaching.
 19. **Phase 16 (`v1.0-B`) — Full Bilingual Architecture (`VI | EN`)**: Added unified Quiet Luxury **`VI | EN`** header switcher (`#lang-toggle-vi`, `#lang-toggle-en`, persisted per profile via `PATCH /api/users/{user_id}/language` + `localStorage`), cross-language single-turn Q&A override with greeting guard (`hello`/`hi`/`ok` anchored to `"vi"`), ingest-once `title_en` + `3 VI + 3 EN` HyDE pairs (`0` extra LLM calls + `_ARCHETYPE_EN_TITLES` legacy fallback), and instant `0ms` UI/Graph (`canonical_name` vs `display_label`)/FSRS/Cold-Open/STT-TTS switching across all 19 frontend modules while keeping original textbook TOC verbatim.
+20. **Lemma Rebrand, Multi-File Course Workspaces & Multi-Provider KeyPool**: Renamed the product to Lemma (`LemmaAvatar.tsx`), introduced Course Workspaces with a Unified Course Syllabus (`application/syllabus_merger.py`: cross-file alignment by exact/acronym titles, entity overlap, and 384-d embeddings, Sibling Contrast Guard, greedy union-find clustering that never merges two slices from the same file, `skeleton -> deep_theory -> practice` role ordering, Kahn topological sort on `PREREQUISITE_OF`), the 6-provider `KeyPoolManager` with per-key sliding-window RPM, key quarantine, and vision fallback (`orchestrator/key_pool.py`, `/api/settings/llm`), and 5 studio themes (`swiss`, `sage`, `ivory`, `slate`, `dark`).
+21. **Stage 1: Workspace Telemetry & 2-Tier UI Action Bus**: `WorkspaceTelemetrySnapshot` (nested `reader`, `board`, `graph`, `quiz`, `simulation`, `lesson`, `project_studio`), `TelemetryObserver` implicit signals (quiz hesitation, misconception node click, difficult page dwell `>= 45s`), and the 67-op typed `UIAction` bus with 1-tap Undo (`UIActionUndoBar.tsx`), Tier-2 confirmations (`UIActionConfirmModal.tsx`, `PendingUIActionStore` TTL `300s`), and dynamic overwrite escalation (`runtime/ui_action_bus.py`, `frontend/src/hooks/useUIActionBus.ts`).
+22. **Stage 2: Discipline Profiling, Lossless Mode Switch & Project Onboarding**: `DisciplineProfiler` (`application/discipline_profiler.py`), `ModeSwitchService` for lossless Deep/Express switching (`application/mode_switch_service.py`), and course project topic selection (`CourseProjectPanel.tsx`, `/api/courses/{course_id}/project/*`).
+23. **Stage 3: Project Studio & Closed-Loop Proactive Engine**: Chapter-linked milestones, pinned building blocks, dual-quote rubric critique checked by `EvidenceGuard` and SymPy, anti-spoiler ZPD hints (`application/project_studio_service.py`, `ProjectStudioPanel.tsx`, `/api/project-studio/*`), structural anti-ghostwriting (bus rejection plus HTTP `403` for tutor actors), the 0-token proactive gate with priority-ranked cold-start nudges on Lobby and Course Trunk, and bounded `UI_ACTION -> UI_ACTION_RESULT -> continuation` loops with `HUMAN_BARGE_IN`.
 
 ---
 
@@ -34,44 +60,59 @@
 
 ```mermaid
 flowchart TD
-    subgraph Client ["Client Layer (React + Vite)"]
-        UI["Modern Web Interface (:5173)<br>• Main Canvas (Slides/Widgets)<br>• Cognitive Tutor (Socratic Chat + Voice)"]
-        WSClient["WebSocket Client<br>Telemetry & Real-time Stream"]
+    subgraph Client["Client (React + Vite :5173)"]
+        UI["Hub, Board, Graph, Review, Project Studio, Reader"]
+        WSClient["WebSocket client: telemetry, lesson streams, UI actions"]
     end
 
-    subgraph API ["Backend API Layer (FastAPI :8000)"]
-        RouterAPI["API Router (/api)"]
-        HealthEP["GET /api/health"]
-        DocsEP["GET/POST/DELETE /api/documents"]
-        ChatEP["POST /api/chat"]
-        WSEP["WS /api/ws/session/{id}"]
+    subgraph API["FastAPI (:8000)"]
+        REST["/api/courses, /api/documents, /api/ingest, /api/chat, /api/users, /api/fsrs, /api/project-studio, /api/settings/llm, /api/health"]
+        WSEP["WS /api/ws/session/{session_id}"]
     end
 
-    subgraph Core ["Application & Domain Engine"]
-        Facade["LearningApplication Facade"]
-        DocRouter["DocumentRouter (Multimodal Ingestion)"]
-        GeminiExt["GeminiStructureExtractor (google.genai)"]
-        PageVal["PageBoundsValidator (Deterministic Logic)"]
-        EntityRes["AnchorEntityResolver (Method 1 Graph Clustering)"]
-        RuntimeEng["RuntimeEngine (Multi-Agent System)"]
+    subgraph App["Application Layer"]
+        Facade["LearningApplication facade"]
+        Ingest["IngestionService + DocumentRouter"]
+        Syllabus["CourseSyllabusBuilder"]
+        Studio["ProjectStudioService"]
     end
 
-    subgraph Storage ["Persistent Knowledge Infrastructure"]
-        Neo4j[("Neo4j Graph Database (:7687)<br>Pedagogical Concept DAG")]
-        Qdrant[("Qdrant Vector Database (:6333)<br>math_curriculum_v4 Collection")]
+    subgraph Runtime["Runtime"]
+        Engine["RuntimeEngine + SupportAgent"]
+        MAR["MultiAgentRuntime: Professor, Critic, Simulation, Graph, Memory"]
+        Gate["Proactive gate + TelemetryObserver"]
+        Bus["UI Action Bus"]
+        Sleep["SleepTimeConsolidator"]
     end
 
-    UI -->|REST Requests| RouterAPI
-    WSClient <-->|Bi-directional Telemetry| WSEP
-    RouterAPI --> Facade
-    Facade --> DocRouter
-    DocRouter --> GeminiExt
-    DocRouter --> PageVal
-    DocRouter --> EntityRes
-    DocRouter --> Storage
-    Facade --> RuntimeEng
-    RuntimeEng --> Storage
+    subgraph Storage["Storage (remote or local disk)"]
+        Neo4j[("Neo4j / data/graph_local.json")]
+        Qdrant[("Qdrant / data/qdrant_local")]
+        Assets[("storage/assets")]
+    end
+
+    Pool["KeyPoolManager (6 providers)"]
+
+    UI --> REST
+    WSClient <--> WSEP
+    REST --> Facade
+    WSEP --> Facade
+    WSEP --> Gate
+    WSEP --> Bus
+    Facade --> Ingest
+    Facade --> Syllabus
+    Facade --> Studio
+    Facade --> Engine
+    Engine --> MAR
+    MAR --> Sleep
+    Ingest --> Storage
+    Engine --> Storage
+    Studio --> Storage
+    Ingest --> Pool
+    MAR --> Pool
+    Engine --> Pool
 ```
+
 
 ---
 
@@ -81,7 +122,7 @@ flowchart TD
 Intelligently classifies and processes multi-format documents (up to **50 MB**) with zero loss of visual or tabular information while keeping safe Markdown + `LocalFastEmbedder` Qdrant indexing:
 - **`PPTX`**: Recursively traverses `GroupShape` nodes, converts tables into Markdown tables, extracts embedded picture assets (`AssetStore.save_image_bytes`), and preserves **Speaker Notes**.
 - **`DOCX`**: Traverses body `Paragraph` and `Table` elements in document order, extracts `<m:oMath>` equations and embedded pictures, and parses native `Heading 1/2/3` hierarchy.
-- **`PDF`**: Renders 180-DPI page images (`render_pdf_pages`), slices multi-page sections, runs 4-worker parallel `analyze_section_multimodal` (`gemini-2.5-flash`) to obtain LaTeX Markdown + normalized figure/hotspot boxes `[ymin, xmin, ymax, xmax]`, and crops 250-DPI figure PNGs via `crop_pdf_figure`.
+- **`PDF`**: Renders 180-DPI page images (`render_pdf_pages`), slices multi-page sections, runs 4-worker parallel `analyze_section_multimodal` (the configured Gemini vision model) to obtain LaTeX Markdown + normalized figure/hotspot boxes `[ymin, xmin, ymax, xmax]`, and crops 250-DPI figure PNGs via `crop_pdf_figure`.
 - **Qdrant Sub-Chunk Integrity**: `IngestionService._consolidate_sections` merges same-section sub-chunks prior to `upsert_section` so long sections never overwrite earlier content in Qdrant.
 - **Zero-Downtime Fallback**: Automatically invokes `MathAwareDocumentProcessor` if `GOOGLE_API_KEY` is unavailable or if cloud quotas are exhausted.
 
@@ -108,24 +149,23 @@ Unifies three graph layers inside Neo4j:
    - `(:User)-[:HAS_LEARNED]->(:Concept)` & `(:User)-[:HAS_MISCONCEPTION {detail, timestamp}]->(:Concept)` exposed via `_fetch_visual_graph` as 4 live cognitive states.
 
 ### 3.5. FastAPI Application (`api/`)
-Provides modern asynchronous endpoints:
-- `GET /api/health`: Real-time health status of Neo4j, Qdrant, and LLM services.
-- `GET /api/documents`: Lists ingested documents and hierarchical curricula.
-- `GET /api/documents/{file_name}`: Returns curriculum and learner progress for one document.
-- `GET /api/documents/{file_name}/sections` & `GET /api/documents/{file_name}/graph`: Real section details (including `figures` and `page_images`) and 4-state Neo4j graph.
-- `GET/DELETE /api/documents/{file_name}/session`: Restores (including visual target boxes) or clears paused Graph-Native `:LessonSession` checkpoints across browser reloads.
-- `GET /api/documents/{file_name}/ingestion-status` & `POST /api/documents/{file_name}/prioritize`: Live progressive ingestion progress & VIP section priority jump.
-- `POST /api/documents/{file_name}/concepts/learn`: Syncs external concept mastery into Neo4j and clears misconceptions.
-- `POST /api/documents/{file_name}/simulation`: Generates an on-demand interactive HTML5/Canvas parameter sandbox via `SimulationAgent`.
-- `GET /api/documents/{file_name}/briefing`, `POST /api/quiz/generate`, `POST /api/quiz/grade`: Briefing and diagnostic quiz endpoints.
-- `POST /api/ingest`: Accepts file uploads up to **50 MB** (multipart) or JSON payloads (`async_mode=true` enables Instant-Start background enrichment).
-- `DELETE /api/documents/{file_name}`: Removes document records, active sessions, and disk visual assets under `/api/assets`.
-- `POST /api/chat`: Socratic Q&A and learning interaction (supports `annotated_image_b64`, `figure_id`, and `widget_state`).
-- `GET/DELETE /api/chat/history`: Restores cross-day chat/lecture history or deletes scoped section chat turns (`ChatTurn` + Qdrant `turn_ids`) while keeping mastery/FSRS intact.
-- `GET/POST/DELETE /api/users`: Lists, creates/switches, and deletes isolated learner profiles (sharing documents while isolating mastery, chat history, sessions, and FSRS states).
-- `PATCH /api/users/{user_id}/language`: Persists per-profile UI & tutor language preference (`"vi" | "en"`) in local snapshot JSON and Neo4j `(:User)`.
-- `GET /api/fsrs/due` & `POST /api/fsrs/review`: Computes priority-sorted FSRS-4.5 spaced repetition queues (`HAS_MISCONCEPTION` first) and persists ratings (`1..4`) with 1-hop prerequisite stability boost (`+0.35x`).
-- `WS /api/ws/session/{session_id}`: Real-time telemetry (`PING_IDLE`, `WIDGET_CHANGE`, `VIDEO_SEEK`), lesson streaming/resumption (`STREAM_LESSON`, `RESUME_LESSON`), and unified Q&A streaming (`CHAT_STREAM` -> `CHAT_STREAM_EVENT`).
+
+All routers are mounted in `api/app.py`; static assets are served at `/api/assets` from `storage/assets`.
+
+| Router | Endpoints |
+| :--- | :--- |
+| `health.py` | `GET /api/health` (Neo4j, Qdrant, LLM and key-pool status) |
+| `llm_settings.py` | `GET/PUT /api/settings/llm`, `POST /api/settings/llm/keys`, `PATCH/DELETE /api/settings/llm/keys/{provider}/{key_id}`, `POST /api/settings/llm/test` |
+| `documents.py` (courses) | `GET/POST /api/courses`, `GET/PATCH/DELETE /api/courses/{course_id}`, `GET /api/courses/{course_id}/graph`, `GET /api/courses/{course_id}/syllabus`, `GET /api/courses/{course_id}/mode`, `POST /api/courses/{course_id}/mode/switch`, `PATCH /api/courses/{course_id}/discipline`, `GET /api/courses/{course_id}/project`, `POST /api/courses/{course_id}/project/suggestions`, `POST /api/courses/{course_id}/project/select`, `POST /api/courses/{course_id}/project/toggle` |
+| `documents.py` (documents) | `GET /api/documents`, `GET/DELETE /api/documents/{file_name}`, `POST /api/ingest` (`.md .txt .pdf .pptx .ppt .docx`, max 50 MB), `GET /api/documents/{file_name}/ingestion-status`, `POST /api/documents/{file_name}/prioritize`, `GET /api/documents/{file_name}/sections`, `GET /api/documents/{file_name}/graph`, `POST /api/documents/{file_name}/concepts/learn`, `GET/DELETE /api/documents/{file_name}/session`, `GET /api/documents/{file_name}/briefing`, `POST /api/documents/{file_name}/simulation`, `POST /api/quiz/generate`, `POST /api/quiz/grade` |
+| `chat.py` | `POST /api/chat`, `GET/DELETE /api/chat/history` |
+| `users.py` | `GET/POST /api/users`, `PATCH /api/users/{user_id}/language`, `DELETE /api/users/{user_id}`, `POST /api/users/{user_id}/reset`, `GET /api/fsrs/due`, `POST /api/fsrs/review` |
+| `project_studio.py` | `GET /api/project-studio/workspaces`, `POST /api/project-studio/sync`, `PUT /api/project-studio/draft`, `POST /api/project-studio/deliverables`, `POST/DELETE /api/project-studio/building-blocks[/{block_id}]`, `GET /api/project-studio/export` (mutating routes reject tutor actors with `403`) |
+| `ws.py` | `WS /api/ws/session/{session_id}` |
+
+**WebSocket inbound events (`api/routes/ws.py`):** `STREAM_LESSON`, `RESUME_LESSON`, `INTERRUPT_LESSON`, `POP_STACK_FRAME`, `CHAT_STREAM` (aliases `USER_QUESTION`, `CHAT_QUERY`), `CHECKPOINT_STRUGGLE`, `SCRATCHPAD_WATCH`, `WIDGET_CHANGE`, `PING_IDLE`, `WORKSPACE_TELEMETRY`, `TELEMETRY_SIGNAL`, `AMBIENT_COPILOT_TOGGLE`, `PRIORITIZE_SECTION`, `UI_ACTION_CONFIRM`, `UI_ACTION_RESULT`, `HUMAN_BARGE_IN`, and a legacy `VIDEO_SEEK` stub with no frontend caller.
+
+**Key outbound events:** `CHAT_STREAM_EVENT`, lesson stream events (`token_delta`, `board_action`, `ui_action`, checkpoints), `AMBIENT_BOARD_FEEDBACK`, `IMPLICIT_OBSERVATION`, `PROACTIVE_NUDGE`, `UI_ACTION`, `UI_ACTION_CONFIRMED`, `UI_ACTION_CANCELLED`, `UI_ACTION_RESULT_ACK`, `BARGE_IN_ACK`, `INGESTION_PROGRESS`.
 
 ---
 
@@ -133,96 +173,80 @@ Provides modern asynchronous endpoints:
 
 ```
 your-learning/
-├── .agents/                      # Installed agent capabilities and skills
-├── agents/                       # Specialized runtime agents
-│   ├── assessment_agents.py      # QuizAgent and GraderAgent
+├── agents/                       # Blackboard agents
+│   ├── assessment_agents.py      # QuizAgent (figure-grounded MCQ) and GraderAgent (deterministic scoring)
 │   ├── base.py                   # BaseAgent abstraction
-│   ├── critic_agent.py           # Optional async CriticAgent verification (critic_enabled=False by default)
-│   ├── graph_agent.py            # Neo4j prerequisite & 1-hop lookup retrieval agent
-│   ├── memory_agent.py           # Qdrant/Neo4j episodic memory agent
-│   ├── professor_agent.py        # Unified ProfessorAgent ReAct teaching & branching tutor
-│   ├── simulation_agent.py       # Generative HTML5/Canvas parameter micro-lab agent
-│   └── supervisor_agent.py       # Workflow mode selector
-├── api/                          # FastAPI REST & WebSocket Backend
-│   ├── routes/                   # Endpoint routers (health, documents, chat, users, ws)
-│   ├── app.py                    # FastAPI application initialization & CORS
-│   └── dependencies.py           # Container-backed FastAPI dependency providers
-├── application/                  # Clean Architecture Application Layer
-│   ├── contracts.py              # Typed DTOs and command/query contracts
-│   ├── events.py                 # Framework-neutral ApplicationEvent & EventKind
-│   ├── exceptions.py             # Application-safe exceptions
-│   ├── facade.py                 # LearningApplication unified facade
-│   ├── ingestion_service.py      # Document ingestion application service
-│   └── mappers.py                # Runtime/DB dictionary to DTO mappers
-├── config/                       # Configuration & Settings
-│   └── settings.py               # Pydantic Settings (.env configuration, incl. local_data_dir)
-├── core/                         # Core Interfaces, Schemas & DI Container
-│   ├── container.py              # Pure-Python singleton container
-│   ├── fsrs_scheduler.py         # Pure-Python FSRS-4.5 power-law scheduler & interval preview
-│   ├── interfaces.py             # ILLMService, IVectorStore, IGraphStore interfaces
-│   └── schemas.py                # Pydantic schemas (DocumentStructure, Concept, Call-Stack & BlackboardState, etc.)
-├── data/                         # Auto-created durable local disk persistence (gitignored)
-│   ├── graph_local.json          # Atomic Neo4j fallback & dual-write snapshot
-│   └── qdrant_local/             # Local Qdrant embedded collection storage
-├── database/                     # Data Access & Processing Layer
-│   ├── asset_store.py            # Disk asset manager (180 DPI pages, 250 DPI figure crops, Office visuals)
-│   ├── document_processor.py     # Local typographic, header, and fallback chunking processor
-│   ├── document_router.py        # Multimodal Document Router (PPTX, DOCX, PDF)
-│   ├── entity_resolver.py        # Anchor-based graph entity resolver + sibling contrast guard & VERSUS edges
-│   ├── gemini_extractor.py       # Gemini Multimodal Vision structured extractor
-│   ├── page_validator.py         # Pure-logic deterministic page bounds validator
-│   ├── semantic_dag.py           # Neo4j Knowledge Graph (display_label, Call-Stack, Sleep-Time helpers)
-│   └── structural_db.py          # Qdrant Vector Storage client
-├── docs/
-│   └── world-model/              # Core-Tech R&D Specs (G-LWM v1 Scalar-Edge & v2 Pro Latent R-GAT + MCTS)
-│       ├── 01_roadmap_v1_and_v2_pro_notes.md
-│       └── 02_g_lwm_v1_specification.md
-├── frontend/                     # React Vite TypeScript Tailwind Client
-│   ├── src/                      # Components (MainCanvas, ChalkboardScratchpad, StudentReferenceReader, SimulationSandbox, TutorCompanion, KatexMath), services, utils, types
-│   ├── package.json              # NPM dependencies & scripts (incl. katex)
-│   └── vite.config.ts            # Vite bundler configuration
-├── orchestrator/                 # LLM Provider Factory & Extraction Service
-│   ├── llm_factory.py            # Lazy ChatModel instantiation factory
-│   └── llm_service.py            # LLMService (Canonical EN + display_label extraction, HyDE, briefing, rerank)
-├── runtime/                      # Multi-Agent Execution & Telemetry Engine
-│   ├── agent_runtime.py          # MultiAgentRuntime executor (Call-Stack PUSH/POP, Auto-Compaction, Handover)
-│   ├── engine.py                 # RuntimeEngine & SupportAgent
-│   ├── protocols.py              # StreamingBeatExtractor, Board reducer, JSON/KaTeX helpers
-│   ├── react_tools.py            # SymPy/NumPy/AST sandbox verifier, Neo4j gap diagnosis & section lookup
-│   ├── sleep_consolidator.py     # Debounced SleepTimeConsolidator (lesson_complete, idle_90s, ws_disconnect)
-│   └── tracing.py                # RuntimeTracer JSONL trace writer
-├── runtime_traces/               # Persisted JSONL execution traces
-├── tests/                        # Test Suite
-│   └── unit/                     # 176 passing unit tests
-│       ├── application/
-│       │   ├── test_facade.py
-│       │   └── test_mappers.py
-│       ├── test_api_endpoints.py
-│       ├── test_asset_store_and_visual.py
-│       ├── test_auto_scope_and_contextual_chips.py
-│       ├── test_chat_history_persistence.py
-│       ├── test_course_stack_and_adaptive_beats.py
-│       ├── test_document_processor_upgrade.py
-│       ├── test_document_router.py
-│       ├── test_dual_write_profiles_and_streaming_qa.py
-│       ├── test_entity_resolver.py
-│       ├── test_fsrs_and_graph_propagation.py
-│       ├── test_living_board_and_exercises.py
-│       ├── test_omni_interaction_v3.py
-│       ├── test_page_validator.py
-│       ├── test_pedagogical_relations.py
-│       ├── test_professor_and_call_stack.py
-│       ├── test_progressive_ingestion_and_relay.py
-│       ├── test_react_agent_and_ambient_copilot.py
-│       ├── test_react_stage0_hardening.py
-│       ├── test_scratchpad_and_streaming.py
-│       ├── test_sibling_guard_and_bilingual_graph.py
-│       ├── test_sleep_consolidator.py
-│       └── test_student_scratchpad_and_ux_fixes.py
-├── HANDOVER.md                   # This project handover & architecture guide
-├── main.py                       # FastAPI application entrypoint
-└── requirements.txt              # Python dependencies
+│   ├── critic_agent.py           # 3-mode Critic: KaTeX/board repair, prerequisite bridge, verify/replace/retry
+│   ├── graph_agent.py            # Prerequisite and 1-hop graph retrieval
+│   ├── memory_agent.py           # Episodic memory retrieval and persistence
+│   ├── professor_agent.py        # Streaming Socratic professor with ReAct tools and side frames
+│   ├── simulation_agent.py       # HTML5/Canvas parameter micro-labs
+│   └── supervisor_agent.py       # Pure-Python workflow mode tagger
+├── api/
+│   ├── routes/                   # health, llm_settings, documents, chat, users, project_studio, ws
+│   ├── app.py                    # FastAPI app, CORS, /api/assets mount
+│   └── dependencies.py           # Container-backed dependency providers
+├── application/
+│   ├── contracts.py, events.py, exceptions.py, mappers.py
+│   ├── discipline_profiler.py    # Course discipline detection and pedagogy blocks
+│   ├── facade.py                 # LearningApplication facade
+│   ├── ingestion_service.py      # Consolidation, <= 4-page windows, beat planning, HyDE
+│   ├── mode_switch_service.py    # Lossless Deep/Express switching
+│   ├── project_studio_service.py # Milestones, building blocks, dual-quote rubric critique
+│   └── syllabus_merger.py        # Unified multi-file course syllabus
+├── config/settings.py            # Pydantic settings (.env)
+├── core/
+│   ├── container.py              # Thread-safe singleton container
+│   ├── evidence_guard.py         # Literal Evidence Contract
+│   ├── extension_contracts.py, interfaces.py, i18n.py
+│   ├── fsrs_scheduler.py         # FSRS-4.5 + implicit prerequisite credit
+│   ├── schemas.py                # Pydantic schemas, BoardOpType, UIActionOp tiers
+│   └── visual_practice.py        # Source-cropped visual exercises
+├── data/                         # Local persistence (gitignored): graph_local.json, qdrant_local/, llm_settings.json
+├── database/
+│   ├── asset_store.py            # 180-DPI pages, 250-DPI figure crops
+│   ├── document_processor.py     # Offline Markdown/PDF fallback processor
+│   ├── document_router.py        # PDF / PPTX / PPT / DOCX / MD / TXT routing
+│   ├── entity_resolver.py        # AnchorEntityResolver + Sibling Contrast Guard
+│   ├── gemini_extractor.py       # Gemini structured TOC extraction
+│   ├── page_validator.py         # Deterministic page bounds and full coverage
+│   ├── ppt_ole_parser.py         # Pure-Python CFBF/OLE2 .ppt parser
+│   ├── semantic_dag.py           # Neo4jManager with local JSON fallback
+│   └── structural_db.py          # QdrantVectorStore (remote + embedded, dual-write)
+├── docs/                         # Architecture docs; docs/world-model/ holds Learner World Model R&D specs
+├── frontend/
+│   ├── src/components/canvas/    # MainCanvas, ChalkboardScratchpad, BoardVisualRenderers, StudentReferenceReader,
+│   │                             # SimulationSandbox, ProjectStudioPanel, CourseProjectPanel, CourseHubGrid,
+│   │                             # CourseOutlinePopover, CourseUploadModal, PinnedTakeawayRail
+│   ├── src/components/tutor/     # TutorCompanion, ImplicitHintBanner
+│   ├── src/components/layout/    # AppHeader, LLMSettingsModal
+│   ├── src/hooks/                # useUIActionBus, useWorkspaceTelemetry, useImplicitObserver, useGuidedStepper
+│   ├── src/services/             # api.ts, ws.ts, uiActionDispatcher.ts
+│   ├── src/types/, src/utils/    # uiActions, telemetry, tutorStreamBlocks, workspaceTelemetry, stage2CourseState, ...
+│   └── tests/                    # 5 files, 23 suites, 75 tests
+├── orchestrator/
+│   ├── key_pool.py               # KeyPoolManager + RotatingLLMProxy (6 providers)
+│   ├── llm_factory.py            # Direct ChatModel factory (settings overrides)
+│   ├── llm_service.py            # Extraction, multimodal analysis, HyDE, rerank, briefing
+│   └── rate_limiter.py           # Per-key sliding-window RPM limiter
+├── ppcm_research/                # Isolated Pre-Play Causal Memory research package (not imported by the app)
+├── runtime/
+│   ├── agent_runtime.py          # MultiAgentRuntime: call stack, checkpoints, critic, handovers
+│   ├── engine.py                 # RuntimeEngine + SupportAgent, scratchpad observer, prerequisite inspection
+│   ├── protocols.py              # StreamingBeatExtractor, board reducer, KaTeX helpers
+│   ├── react_tools.py            # AST math sandbox and 4 ReAct tools
+│   ├── sleep_consolidator.py     # Debounced background consolidation
+│   ├── telemetry_observer.py     # Implicit signals and proactive gate
+│   ├── tracing.py                # JSONL runtime traces
+│   └── ui_action_bus.py          # UI action normalization, tiers, confirmations, anti-ghostwriting
+├── tests/
+│   ├── unit/                     # 387 backend unit tests
+│   ├── e2e/                      # Tiers 1-5 (features, boundaries, pairwise, Playwright browser, adversarial)
+│   └── test_learning_eval.py, test_ablation_study.py, ...  # evaluation harness (benchmark being rebuilt)
+├── main.py
+└── requirements.txt
 ```
+
 
 ---
 
@@ -230,7 +254,7 @@ your-learning/
 
 1. **Unified `ProfessorAgent` & Streamed ReAct Loop (`agents/professor_agent.py`, `runtime/protocols.py`, `runtime/agent_runtime.py`)**:
    - Consolidated legacy specialist/planner/composer agents into a single unified `ProfessorAgent` driving structured streaming beats (`[[BOARD]]`, `[[VISUAL]]`, `[[CHECKPOINT]]`, `[[SPAWN_SIMULATION]]`, `[[LOOKUP_SECTION]]`, `[[LESSON_COMPLETE]]`).
-   - Parallelized `GraphAgent` + `MemoryAgent` pre-flight retrieval via `ThreadPoolExecutor` and disabled synchronous `CriticAgent` blocking by default (`critic_enabled: bool = False`).
+   - Parallelized `GraphAgent` + `MemoryAgent` pre-flight retrieval via `ThreadPoolExecutor` and disabled synchronous `CriticAgent` blocking by default at the time (`critic_enabled: bool = False`). *Current code: `config/settings.py` sets `critic_enabled = True`; the Critic runs once after each main lesson beat.*
 2. **Call-Stack Context Engineering (`PUSH/POP`), Auto-Compaction & 1-Hop Lookup (`core/schemas.py`, `runtime/agent_runtime.py`, `TutorCompanion.tsx`, `ChalkboardScratchpad.tsx`)**:
    - Student side-questions push an isolated `side` frame + `Nháp phụ:` scratchpad sheet while preserving the main lesson sheet clean; clicking `"Đã hiểu, quay lại bài chính"` pops the frame with a synthesized Return Digest and restores the primary sheet.
    - Added 1-hop `[[LOOKUP_SECTION]]` / `lookup_past_section` cross-section retrieval and compact section handover summaries.
@@ -261,7 +285,7 @@ your-learning/
 2. **Thread-Safe Cold Startup (`core/container.py`, `api/dependencies.py`)**:
    - Guarded singleton initialization with `threading.RLock()` / `threading.Lock()` to prevent concurrent local `qdrant_local` portalocker collisions during parallel initial browser fetches.
 3. **Vietnamese HyDE & `0ms` 4-State Contextual Chips (`orchestrator/llm_service.py`, `application/facade.py`, `TutorCompanion.tsx`, `FormattedContent.tsx`)**:
-   - Generates Vietnamese HyDE `qa_pairs` at ingestion, exposes `next_section` + `anticipatory_bridge` metadata, removes the manual `[Toàn tài liệu | Mục đang học]` toggle and top nudge card, and renders a 4-state (`paused_checkpoint`, `remediation`, `completed`, `pre_learning`) 1-click chip strip directly above `#tutor-chat-input` paired with flat provenance pills under tutor replies.
+   - Generates Vietnamese HyDE `qa_pairs` at ingestion, exposes `next_section` + `anticipatory_bridge` metadata, removes the manual `[Toàn tài liệu | Mục đang học]` toggle and top nudge card, and renders a 4-state (`paused_checkpoint`, `remediation`, `completed`, `pre_learning`) 1-click chip strip (later extended with `hub:*`, `course:*`, and `side:*` states) directly above `#tutor-chat-input` paired with flat provenance pills under tutor replies.
 
 ---
 
@@ -295,7 +319,7 @@ your-learning/
 ## 4.10. Phase 14 — Cognitive Tutor v3.1: Adaptive Syllabus Beats, Dual-Depth Teaching & Continuous 3-Tier Course Call-Stack
 
 1. **Stitch-Then-Segment Adaptive `TeachingBeat`s (`core/schemas.py`, `runtime/protocols.py`, `orchestrator/llm_service.py`, `application/ingestion_service.py`)**:
-   - Replaced verbatim `teaching_roadmap` extraction quotes and retired redundant `curriculum_group` Qdrant writes in favor of lightweight `TeachingBeat` anchors (`concept_intuition`, `math_derivation`, `worked_example`, `synthesis_check`).
+   - Replaced verbatim `teaching_roadmap` extraction quotes and retired redundant `curriculum_group` Qdrant writes in favor of lightweight `TeachingBeat` anchors. *Current code: `BeatArchetype` has 7 values (`intuition`, `definition_formula`, `derivation_proof`, `worked_example`, `algorithm_trace`, `comparison`, `synthesis`).*
    - Stitches multi-window (`> 4-page`) sections first (across both multimodal vision and text-fallback windows), runs 1 whole-section `plan_section_beats()` pass forbidding mid-proof/mid-example splits, and slices Markdown deterministically via `slice_section_into_beats()` / `fallback_slice_markdown_beats()` (never cutting inside `$$...$$` or fenced code blocks).
 2. **Dual-Depth Pacing (`Chuyên sâu` vs `Cấp tốc`, `agents/professor_agent.py`, `runtime/agent_runtime.py`, `MainCanvas.tsx`)**:
    - `Chuyên sâu` (`deep`): expands macro/micro context budgets (`12,000` / `10,000` chars), enforces Archetype Rigor Rules (symbol unpacking, zero step-skipping, auto-invented numerical dry-run/`trace_step` when textbook lacks examples), iterates beat `0 .. N-1` onto relay chalkboard sheets with intermediate `[[CHECKPOINT]]` pauses (reusing existing unsolved `fill_blank` items), and reserves `[[LESSON_COMPLETE]]` for the final beat.
@@ -307,7 +331,7 @@ your-learning/
 ### 4.11. Phase 15 (`v1.0-A`) — True Streaming ReAct Agent & Event-Driven Ambient Co-Pilot
 
 1. **Inline Streaming ReAct Loop (`_MAX_REACT_STEPS = 3`) & Deterministic Sandbox ([react_tools.py](file:///c:/Users/nguye/Project/your-learning/runtime/react_tools.py), [protocols.py](file:///c:/Users/nguye/Project/your-learning/runtime/protocols.py), [professor_agent.py](file:///c:/Users/nguye/Project/your-learning/agents/professor_agent.py), [engine.py](file:///c:/Users/nguye/Project/your-learning/runtime/engine.py))**:
-   - Added AST-whitelisted `SymPy` + `NumPy` math evaluator (`safe_eval_math`, `check_math_equivalence`) and `ReActToolExecutor` (`verify_math`, `diagnose_gap`, `lookup_section`) called mid-stream via `[[TOOL_CALL:{...}]]` with zero extra TTFT latency on pure conceptual turns.
+   - Added AST-whitelisted `SymPy` + `NumPy` math evaluator (`safe_eval_math`, `check_math_equivalence`) and `ReActToolExecutor` (`verify_math`, `diagnose_gap`, `lookup_section`; Stage 3 later added read-only `inspect_project_studio`) called mid-stream via `[[TOOL_CALL:{...}]]` with zero extra TTFT latency on pure conceptual turns.
 2. **Event-Driven Ambient Co-Pilot & Struggle Remediation ([ws.py](file:///c:/Users/nguye/Project/your-learning/api/routes/ws.py), [facade.py](file:///c:/Users/nguye/Project/your-learning/application/facade.py), [agent_runtime.py](file:///c:/Users/nguye/Project/your-learning/runtime/agent_runtime.py), [ChalkboardScratchpad.tsx](file:///c:/Users/nguye/Project/your-learning/frontend/src/components/canvas/ChalkboardScratchpad.tsx), [MainCanvas.tsx](file:///c:/Users/nguye/Project/your-learning/frontend/src/components/canvas/MainCanvas.tsx), [App.tsx](file:///c:/Users/nguye/Project/your-learning/frontend/src/App.tsx))**:
    - **`Tự quan sát (10s)` on `Nháp của em`**: `10s` inactivity watcher (typed items + canvas ink) emits `SCRATCHPAD_WATCH` -> `AMBIENT_BOARD_FEEDBACK` for silent emerald checks or inline Socratic `strike_out` + `insert_after` notes with zero Left Chat clutter.
    - **Proactive Struggle Gap & Simulation Critical-Point Coaching**: `1st` wrong blank try gives non-spoiling `Gợi ý lần 1`; `2nd` wrong try or `35s` focus-idle triggers `diagnose_gap` (including `skipped_prerequisites`) to auto-PUSH `Nhánh phụ (Frame 2)` or insert procedural scaffolding; simulation sliders use `2s` settle debounce + `45s` cooldown (`0` LLM calls off-critical).
@@ -343,76 +367,46 @@ your-learning/
 ## 5. Getting Started & Operations Guide
 
 ### 5.1. Prerequisites
-- **Python**: 3.10+ (Tested on Python 3.13)
-- **Node.js**: v18+ & npm
-- **Docker** (for Neo4j and Qdrant containers):
-  ```bash
-  # Start Qdrant Vector Database
-  docker run -d -p 6333:6333 -p 6334:6334 -v qdrant_storage:/qdrant/storage qdrant/qdrant
-
-  # Start Neo4j Graph Database
-  docker run -d -p 7474:7474 -p 7687:7687 -e NEO4J_AUTH=neo4j/ExpertMentor2026 neo4j:latest
-  ```
+- **Python** 3.11+ (tested on 3.13) and **Node.js** 20+.
+- **Docker is optional.** Without it, Lemma runs on embedded Qdrant (`data/qdrant_local`) and the local graph snapshot (`data/graph_local.json`). With it, `docker compose up -d` starts Qdrant (`:6333`) and Neo4j (`:7687`), and both stores are synced two ways.
 
 ### 5.2. Environment Setup
-Create a `.env` file in the project root:
+Create `.env` in the project root. Without `.env`, settings default to local Ollama (`qwen2.5:7b`).
 ```env
-# LLM Provider Configuration (gemini, groq, openai, or ollama)
 LLM_PROVIDER=gemini
-LLM_MODEL_NAME=gemini-2.5-flash
-GOOGLE_API_KEY=your_google_ai_studio_api_key_here
+LLM_MODEL_NAME=gemini-3.5-flash
+GOOGLE_API_KEY=key_1,key_2
 
-# Qdrant Vector Database
-QDRANT_HOST=localhost
-QDRANT_PORT=6333
-VECTOR_COLLECTION_NAME=math_curriculum_v4
-
-# Neo4j Graph Database
-NEO4J_URI=bolt://localhost:7687
-NEO4J_USER=neo4j
-NEO4J_PASSWORD=ExpertMentor2026
+LLM_MAX_RPM=12
+LLM_MAX_RETRIES=3
 ```
+Keys for `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `DEEPSEEK_API_KEY`, and `GROQ_API_KEY` accept comma-separated lists. Keys and per-role models can also be managed at runtime from **Profile → AI & Keys** (`/api/settings/llm`, persisted to `data/llm_settings.json`).
 
-### 5.3. Running the Backend (FastAPI)
+### 5.3. Running
 ```powershell
-# From the project root
-python -m uvicorn api.app:app --reload --port 8000
+python main.py                 # backend on :8000 (API docs at /docs)
+cd frontend; npm install; npm run dev   # frontend on :5173
 ```
-Interactive API documentation: `http://localhost:8000/docs`
-
-### 5.4. Running the Frontend (React + Vite)
-```powershell
-cd frontend
-npm install
-npm run dev
-```
-Client application: `http://localhost:5173`
 
 ---
 
 ## 6. Verification & Automated Testing
 
-To run the complete unit test suite (173 offline/mocked unit tests):
 ```powershell
-$tmp = Join-Path $env:TEMP ("omni_ut_" + [guid]::NewGuid().ToString("N")); $env:LOCAL_DATA_DIR = $tmp; .\.venv\Scripts\python.exe -m pytest tests/unit/ --tb=short -q; Remove-Item -Recurse -Force $tmp -ErrorAction SilentlyContinue
-```
-All **173 unit tests** execute and pass cleanly (`173 passed, 1 warning in 34.00s`, covering [test_living_board_and_exercises.py](file:///c:/Users/nguye/Project/your-learning/tests/unit/test_living_board_and_exercises.py), [test_student_scratchpad_and_ux_fixes.py](file:///c:/Users/nguye/Project/your-learning/tests/unit/test_student_scratchpad_and_ux_fixes.py), [test_omni_interaction_v3.py](file:///c:/Users/nguye/Project/your-learning/tests/unit/test_omni_interaction_v3.py), [test_course_stack_and_adaptive_beats.py](file:///c:/Users/nguye/Project/your-learning/tests/unit/test_course_stack_and_adaptive_beats.py), [test_react_agent_and_ambient_copilot.py](file:///c:/Users/nguye/Project/your-learning/tests/unit/test_react_agent_and_ambient_copilot.py), and [test_bilingual_vi_en.py](file:///c:/Users/nguye/Project/your-learning/tests/unit/test_bilingual_vi_en.py)).
-
-To verify frontend linting, compilation, and UI craft checks:
-```powershell
+.\.venv\Scripts\python.exe -m pytest tests/unit -q          # 387 tests, offline, no API keys
+.\.venv\Scripts\python.exe -m pytest ppcm_research/tests -q # 6 PPCM research tests
 cd frontend
-npm run lint
-npm run build
-cd ..
-$env:IMPECCABLE_BROWSER = "C:\Program Files\Google\Chrome\Application\chrome.exe"
-npx impeccable detect --json http://localhost:5173
+npm run lint                                                # oxlint
+node --experimental-strip-types --test tests/*.test.ts      # 75 tests, 23 suites
+npm run build                                               # tsc -b && vite build
 ```
-`oxlint` completes with **0 warnings and 0 errors** across 19 files (`201ms`), `tsc -b && vite build` succeeds (`1.37s`, all JS chunks `< 500 kB`, largest `katex-vendor` `259.13 kB`), and `npx impeccable detect` returns `[]` (`DETECT_EXIT:0`).
+Browser E2E tiers live in `tests/e2e/` (`run_e2e.py`, Playwright for the `*_browser*` tiers) and need running backend and frontend servers.
 
 ---
 
 ## 7. Next Steps & Development Roadmap
 
-1. **Live Gemini Multimodal Evaluation**: Test with a live `GOOGLE_API_KEY` across diverse PDF scans and multi-chapter books to evaluate real-world latency and token usage.
-2. **Streaming WebSocket Audio/Speech Synthesis**: Connect the frontend audio visualizer to ElevenLabs or Gemini Live WebRTC for conversational voice tutoring.
-3. **Adaptive Quiz Generation UI**: Wire the frontend stage to dynamically render interactive quizzes and formulas generated by `application/facade.py`.
+1. **Re-run retrieval and tutoring evaluation on the current pipeline** (retrieval, grounding, assessment accuracy, pedagogy) and publish per-component ablations. The previous RAGAS figures came from the predecessor project and were retired.
+2. **Learner World Model (G-LWM)** per `docs/world-model/`, replacing heuristic gap ranking with a learned graph-grounded learner state.
+3. **Integrate PPCM** (`ppcm_research/`) as a candidate replacement for heuristic context routing once its experiments mature.
+4. **Streaming voice**: the current voice layer uses the browser Web Speech API; a duplex speech pipeline is not implemented.

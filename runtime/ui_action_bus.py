@@ -18,6 +18,41 @@ from core.schemas import (
 
 ALL_UI_ACTION_OPS: frozenset[str] = TIER1_AUTO_UNDO_OPS | TIER2_CONFIRM_REQUIRED_OPS
 
+STAGE3_PROJECT_OPS: frozenset[str] = frozenset({
+    "focus_project_milestone",
+    "pin_project_building_block",
+    "highlight_project_criterion",
+})
+
+FORBIDDEN_GHOSTWRITING_OPS: frozenset[str] = frozenset({
+    "write_project_draft",
+    "edit_project_draft",
+    "edit_deliverable_draft",
+    "update_deliverable_draft",
+    "overwrite_draft",
+    "overwrite_project_draft",
+    "edit_draft_content",
+    "submit_deliverable",
+    "submit_project_deliverable",
+    "complete_project_milestone",
+    "force_complete_milestone",
+    "set_milestone_completed",
+})
+
+STAGE3_FORBIDDEN_PARAM_KEYS: frozenset[str] = frozenset({
+    "draft_content",
+    "force_complete",
+    "status",
+    "is_verified",
+    "passed",
+    "evidence_guard_passed",
+})
+
+_GLOBAL_FORBIDDEN_PARAM_KEYS: frozenset[str] = frozenset({
+    "draft_content",
+    "force_complete",
+})
+
 BACKEND_MUTATING_TIER2_OPS: frozenset[str] = frozenset({
     "delete_course",
     "delete_document",
@@ -137,12 +172,19 @@ def normalize_ui_action(
         return None
 
     op = str(data.get("op") or "").strip().lower()
-    if op not in ALL_UI_ACTION_OPS:
+    if op in FORBIDDEN_GHOSTWRITING_OPS or op not in ALL_UI_ACTION_OPS:
         return None
 
     action_id = str(data.get("action_id") or "").strip() or f"uia_{idx}_{uuid.uuid4().hex[:8]}"
     raw_params = data.get("params")
     params = dict(raw_params) if isinstance(raw_params, Mapping) else {}
+    forbidden_keys = (
+        STAGE3_FORBIDDEN_PARAM_KEYS if op in STAGE3_PROJECT_OPS else _GLOBAL_FORBIDDEN_PARAM_KEYS
+    )
+    for k in list(params.keys()):
+        if str(k).strip().lower() in forbidden_keys:
+            params.pop(k, None)
+
     if op == "set_course_discipline":
         if "course_id" in params and isinstance(params["course_id"], str):
             params["course_id"] = params["course_id"].strip()
@@ -156,6 +198,40 @@ def normalize_ui_action(
             params["selection_mode"] = params["selection_mode"].strip().lower()
         if "suggestion_id" in params and isinstance(params["suggestion_id"], str):
             params["suggestion_id"] = params["suggestion_id"].strip()
+    elif op == "switch_omni_tab":
+        raw_tab = params.get("tab") if isinstance(params.get("tab"), str) else params.get("active_tab")
+        if isinstance(raw_tab, str):
+            cleaned_tab = raw_tab.strip().lower()
+            if cleaned_tab:
+                params["tab"] = cleaned_tab
+    elif op == "focus_project_milestone":
+        if "milestone_id" in params and isinstance(params["milestone_id"], str):
+            params["milestone_id"] = params["milestone_id"].strip()
+    elif op == "pin_project_building_block":
+        for str_key in ("milestone_id", "title", "content", "latex", "diagram_spec", "section_ref", "source_file"):
+            if str_key in params and isinstance(params[str_key], str):
+                params[str_key] = params[str_key].strip()
+        if "kind" in params and isinstance(params["kind"], str):
+            cleaned_kind = params["kind"].strip().lower()
+            if cleaned_kind:
+                params["kind"] = cleaned_kind
+    elif op == "highlight_project_criterion":
+        for str_key in ("milestone_id", "criterion_text", "socratic_question"):
+            if str_key in params and isinstance(params[str_key], str):
+                params[str_key] = params[str_key].strip()
+    elif op == "switch_hub_view":
+        raw_view = str(params.get("view") or params.get("mode") or "projects").strip().lower()
+        params["view"] = "projects" if raw_view in {"project", "projects", "portfolio"} else "courses"
+    elif op == "select_course":
+        if "course_id" in params and isinstance(params["course_id"], str):
+            params["course_id"] = params["course_id"].strip()
+        raw_open_tab = params.get("open_tab")
+        if isinstance(raw_open_tab, str):
+            cleaned_ot = raw_open_tab.strip().lower()
+            if cleaned_ot in {"scratchpad", "simulation", "graph", "quiz", "project"}:
+                params["open_tab"] = cleaned_ot
+            else:
+                params.pop("open_tab", None)
 
     raw_tier = str(data.get("autonomy_tier") or "auto_undo").strip().lower()
     autonomy_tier = "confirm_required" if raw_tier == "confirm_required" else "auto_undo"
@@ -170,6 +246,18 @@ def normalize_ui_action(
         if target_profile:
             target_summary = f"profile:{target_profile}"
 
+    cont_turn_id = str(data.get("continuation_turn_id") or "").strip() or None
+    try:
+        hop_index = max(0, min(3, int(data.get("hop_index", 0) or 0)))
+    except (TypeError, ValueError):
+        hop_index = 0
+    try:
+        max_hops = max(1, min(3, int(data.get("max_hops", 3) or 3)))
+    except (TypeError, ValueError):
+        max_hops = 3
+    _NON_CONTINUATION_OPS = {"start_lesson", "resume_lesson", "restart_lesson"}
+    await_continuation = bool(data.get("await_continuation", False)) and (op not in _NON_CONTINUATION_OPS) and (hop_index < max_hops)
+
     try:
         action = UIAction(
             action_id=action_id,
@@ -182,6 +270,10 @@ def normalize_ui_action(
             reason=reason,
             confirmation_prompt=confirmation_prompt,
             target_summary=target_summary,
+            continuation_turn_id=cont_turn_id,
+            hop_index=hop_index,
+            max_hops=max_hops,
+            await_continuation=await_continuation,
         )
     except Exception:
         return None

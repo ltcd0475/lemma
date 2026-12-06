@@ -7,6 +7,7 @@ import {
 } from "../src/types/telemetry.ts";
 import {
   buildWorkspaceTelemetrySnapshot,
+  sanitizeProjectStudioTelemetry,
   serializeTelemetryTransitionKey,
   truncateTelemetryText,
 } from "../src/utils/workspaceTelemetry.ts";
@@ -212,6 +213,93 @@ describe("workspaceTelemetry pure snapshot builder", () => {
       serializeTelemetryTransitionKey(base),
       serializeTelemetryTransitionKey(diffTitle)
     );
+  });
+
+  it("supports active_tab='project', defaults project_studio to null, sanitizes fields, and detects transitions", () => {
+    const defaults = buildWorkspaceTelemetrySnapshot({});
+    assert.equal(defaults.project_studio, null);
+
+    const projectTabSnap = buildWorkspaceTelemetrySnapshot({
+      active_tab: "project",
+      project_enabled: true,
+      project_studio: {
+        active_milestone_id: " ms_1 ",
+        active_milestone_status: "in_progress",
+        active_deliverable_id: "   ",
+        draft_char_count: -12,
+        submission_count: 2.9,
+        pinned_blocks_count: Number.NaN,
+        unmet_criteria_count: 1,
+        linked_chapter: "Chapter 3",
+      },
+    });
+    assert.equal(projectTabSnap.active_tab, "project");
+    assert.deepEqual(projectTabSnap.project_studio, {
+      active_milestone_id: "ms_1",
+      active_milestone_status: "in_progress",
+      active_deliverable_id: null,
+      draft_char_count: 0,
+      submission_count: 2,
+      pinned_blocks_count: 0,
+      unmet_criteria_count: 1,
+      linked_chapter: "Chapter 3",
+    });
+
+    const nextDraftSnap = buildWorkspaceTelemetrySnapshot({
+      ...projectTabSnap,
+      project_studio: {
+        ...projectTabSnap.project_studio!,
+        draft_char_count: 420,
+      },
+    });
+    assert.notEqual(
+      serializeTelemetryTransitionKey(projectTabSnap),
+      serializeTelemetryTransitionKey(nextDraftSnap)
+    );
+    assert.notEqual(
+      serializeTelemetryTransitionKey(defaults),
+      serializeTelemetryTransitionKey(projectTabSnap)
+    );
+
+    // Array and non-object inputs must be rejected cleanly
+    assert.equal(sanitizeProjectStudioTelemetry(null), null);
+    assert.equal(sanitizeProjectStudioTelemetry(undefined), null);
+    assert.equal(sanitizeProjectStudioTelemetry([] as unknown as Record<string, unknown>), null);
+    assert.equal(sanitizeProjectStudioTelemetry("bad" as unknown as Record<string, unknown>), null);
+
+    // Truncation & transition key detection across submission/block/unmet/milestone fields
+    const longChapter = "Ch_" + "😀".repeat(120);
+    const sanitizedLong = sanitizeProjectStudioTelemetry({
+      active_milestone_id: "ms_2",
+      submission_count: 3,
+      pinned_blocks_count: 2,
+      unmet_criteria_count: 1,
+      linked_chapter: longChapter,
+    });
+    assert.ok(sanitizedLong);
+    assert.ok(sanitizedLong.linked_chapter.length <= 200);
+    assert.equal(
+      /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/.test(
+        sanitizedLong.linked_chapter
+      ),
+      false
+    );
+
+    const subChanged = buildWorkspaceTelemetrySnapshot({
+      ...projectTabSnap,
+      project_studio: { ...projectTabSnap.project_studio!, submission_count: 3 },
+    });
+    const blocksChanged = buildWorkspaceTelemetrySnapshot({
+      ...projectTabSnap,
+      project_studio: { ...projectTabSnap.project_studio!, pinned_blocks_count: 2 },
+    });
+    const unmetChanged = buildWorkspaceTelemetrySnapshot({
+      ...projectTabSnap,
+      project_studio: { ...projectTabSnap.project_studio!, unmet_criteria_count: 0 },
+    });
+    assert.notEqual(serializeTelemetryTransitionKey(projectTabSnap), serializeTelemetryTransitionKey(subChanged));
+    assert.notEqual(serializeTelemetryTransitionKey(projectTabSnap), serializeTelemetryTransitionKey(blocksChanged));
+    assert.notEqual(serializeTelemetryTransitionKey(projectTabSnap), serializeTelemetryTransitionKey(unmetChanged));
   });
 });
 

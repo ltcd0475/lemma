@@ -289,7 +289,7 @@ export const CourseOutlinePopover: React.FC<CourseOutlinePopoverProps> = ({
                         </span>
                       )}
                       <span className="text-[11px] font-mono tabular-nums text-[#697586]">
-                        {secList.length} {tx("mục", "sections")}
+                        {secList.length} {secList.length === 1 ? tx("mục", "section") : tx("mục", "sections")}
                       </span>
                     </div>
                   </button>
@@ -344,6 +344,16 @@ export const CourseOutlinePopover: React.FC<CourseOutlinePopoverProps> = ({
                               </button>
 
                               <div className="flex items-center gap-1.5 shrink-0">
+                                {(secObj?.source_slices?.length || 0) > 1 && (
+                                  <span
+                                    className="px-1.5 py-0.5 rounded bg-[#F1F5F9] border border-[#CBD5E1] text-[9.5px] font-semibold text-[#334155] whitespace-nowrap"
+                                    title={(secObj?.source_slices || [])
+                                      .map((sl) => `${sl.display_name || sl.doc_id} (${sl.role || "source"})`)
+                                      .join(" + ")}
+                                  >
+                                    {secObj!.source_slices!.length} {tx("nguồn", "sources")}
+                                  </span>
+                                )}
                                 {secObj?.has_new_supplement && (
                                   <span
                                     className="px-1.5 py-0.5 rounded bg-[#EFF6FF] border border-[#BFDBFE] text-[9.5px] font-semibold text-[#1D4ED8] whitespace-nowrap"

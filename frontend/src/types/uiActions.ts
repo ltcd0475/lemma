@@ -1,4 +1,5 @@
 import type { DisciplineCategory, ProjectSelectionMode } from "./futureStages.ts";
+import type { OmniBoardTab } from "./telemetry.ts";
 
 export const UI_AUTONOMY_TIERS = {
   AUTO_UNDO: "auto_undo",
@@ -59,6 +60,10 @@ export const UI_ACTION_TIER1_OPS = [
   "create_user_profile",
   "enter_time_travel",
   "exit_time_travel",
+  "focus_project_milestone",
+  "pin_project_building_block",
+  "highlight_project_criterion",
+  "switch_hub_view",
 ] as const;
 
 export const UI_ACTION_TIER2_OPS = [
@@ -101,6 +106,10 @@ export interface UIActionPayload {
   reason: string;
   confirmation_prompt?: string | null;
   target_summary?: string | null;
+  continuation_turn_id?: string | null;
+  hop_index?: number;
+  max_hops?: number;
+  await_continuation?: boolean;
 }
 
 export type UIAction = UIActionPayload;
@@ -129,6 +138,10 @@ export interface UIActionResultPayload {
   op: UIActionOp;
   status: UIActionStatus;
   error?: string | null;
+  workspace_telemetry?: Record<string, unknown> | null;
+  continuation_turn_id?: string | null;
+  hop_index?: number;
+  barge_in?: boolean;
 }
 
 export interface UIUndoReaderSnapshot {
@@ -157,7 +170,7 @@ export interface UIUndoSnapshot {
   project_suggestion_id?: string;
   project_title?: string;
   stage_lock?: "auto" | "dialogue" | "split" | "board";
-  active_omni_tab?: "scratchpad" | "simulation" | "graph" | "quiz";
+  active_omni_tab?: OmniBoardTab;
   quiz_sub_mode?: "quiz" | "fsrs";
   course_view_mode?: "section" | "course";
   course_id?: string;

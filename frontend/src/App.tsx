@@ -4,6 +4,10 @@ import { AppHeader } from "./components/layout/AppHeader";
 import { LemmaAvatar } from "./components/common/LemmaAvatar";
 import { CourseUploadModal } from "./components/canvas/CourseUploadModal";
 import { MainCanvas, type OmniBoardTab } from "./components/canvas/MainCanvas";
+import type {
+  HighlightedProjectCriterionState,
+  ProjectChapterJumpTarget,
+} from "./components/canvas/ProjectStudioPanel";
 import type { SimulationParamSyncRequest } from "./components/canvas/SimulationSandbox";
 import type { ReaderJumpTarget } from "./components/canvas/StudentReferenceReader";
 import { UIActionConfirmModal } from "./components/common/UIActionConfirmModal";
@@ -25,8 +29,10 @@ import {
   DEFAULT_USER_ID,
   deleteCourse,
   deleteDocument,
+  deleteProjectBuildingBlockApi,
   deleteProviderKey,
   deleteUserProfile,
+  exportProjectPortfolioApi,
   fetchActiveSession,
   fetchChatHistory,
   fetchCourseDetails,
@@ -42,19 +48,25 @@ import {
   fetchDueFsrsCards,
   fetchHealth,
   fetchIngestionStatus,
+  fetchProjectStudioWorkspace,
   fetchProjectSuggestions,
   fetchUsers,
+  IS_WEB_DEMO_MODE,
   generateQuiz,
   generateSectionSimulation,
   gradeQuiz,
   markConceptsLearned,
+  pinProjectBuildingBlockApi,
   prioritizeDocumentSection,
   resetUserProfile,
+  saveProjectStudioDraft,
   selectCourseProject,
   sendChatMessage,
   setUserLanguage,
   submitFsrsReview,
+  submitProjectDeliverable,
   switchCourseMode,
+  syncProjectStudioChapters,
   toggleCourseProject,
   updateCourse,
   updateCourseDiscipline,
@@ -65,6 +77,7 @@ import { createWebSocketClient } from "./services/ws";
 import {
   appendLiveNarrationToBoard,
   applyBoardActionsClient,
+  buildProjectPortfolioMarkdown,
   buildStudySheetMarkdown,
   createInitialBoardState,
   removeBoardItemClient,
@@ -77,17 +90,22 @@ import {
   computeProjectActionPlan,
   computeStage2MergeGuardFlags,
   deriveProjectSelectionUndoMeta,
+  getDisciplineLabel,
   guardCourseListStage2Fields,
   mergeCourseModeAndProject,
   mergeGuardedCourseDetails,
+  mergeLocalizedProjectStatePreservingUserContent,
+  mergeLocalizedProjectWorkspacePreservingUserContent,
   patchCourseBgExtractionFields,
   patchCourseDepthModeFields,
   patchCourseDisciplineFields,
   readStage2SeqSnapshot,
   resolveEffectiveCourseDepth,
   resolveEffectiveDisciplineCategory,
+  type PinToProjectBlockInput,
   type Stage2SeqSnapshot,
 } from "./utils/stage2CourseState";
+import { truncateTelemetryText } from "./utils/workspaceTelemetry";
 import type {
   ActiveLessonSession,
   BgExtractionStatus,
@@ -101,6 +119,7 @@ import type {
   CourseProjectState,
   CourseWorkspaceItem,
   CurriculumStepItem,
+  DeliverableCitation,
   DepthMode,
   DisciplineCategory,
   DocumentDetails,
@@ -112,7 +131,11 @@ import type {
   ImplicitObservationPayload,
   IngestionStatusData,
   InteractiveSimulationData,
+  ProjectBuildingBlock,
   ProjectSelectionMode,
+  ProjectStudioTelemetry,
+  ProjectStudioWorkspace,
+  ProjectSubmissionRevision,
   KnowledgeGraphData,
   LessonSummaryCardData,
   MatchedCourseRef,
@@ -140,6 +163,17 @@ const StudentReferenceReader = React.lazy(() =>
 const PROFILE_STORAGE_KEY = "yl_active_user_id";
 const AMBIENT_COPILOT_KEY = "yl_ambient_copilot";
 const STUDIO_THEME_KEY = "yl_studio_theme";
+
+// Public web demo: every new browser gets its own learner profile instead of the shared default.
+const DEMO_MODE = IS_WEB_DEMO_MODE;
+const HAD_STORED_PROFILE = (() => {
+  try {
+    return Boolean(localStorage.getItem(PROFILE_STORAGE_KEY));
+  } catch {
+    return false;
+  }
+})();
+const INITIAL_DEMO_USER_ID = DEMO_MODE ? `demo_${Math.random().toString(36).slice(2, 10)}` : "";
 
 const MAX_UI_MESSAGES = 120;
 
@@ -351,9 +385,9 @@ export const App: React.FC = () => {
 
   const [activeUserId, setActiveUserId] = useState<string>(() => {
     try {
-      return localStorage.getItem(PROFILE_STORAGE_KEY) || DEFAULT_USER_ID;
+      return localStorage.getItem(PROFILE_STORAGE_KEY) || INITIAL_DEMO_USER_ID || DEFAULT_USER_ID;
     } catch {
-      return DEFAULT_USER_ID;
+      return INITIAL_DEMO_USER_ID || DEFAULT_USER_ID;
     }
   });
   const [userProfiles, setUserProfiles] = useState<UserProfileItem[]>([]);
@@ -459,6 +493,8 @@ export const App: React.FC = () => {
   const [quizQuestionFocusSeq, setQuizQuestionFocusSeq] = useState<number>(0);
   const [revealedFsrsConceptId, setRevealedFsrsConceptId] = useState<string | null>(null);
   const [courseSearchQuery, setCourseSearchQuery] = useState<string>("");
+  const [hubViewMode, setHubViewMode] = useState<"courses" | "projects">("courses");
+  const [isContinuationActive, setIsContinuationActive] = useState<boolean>(false);
   const [boardDrawingMode, setBoardDrawingMode] = useState<boolean>(false);
   const [boardSyncSeq, setBoardSyncSeq] = useState<number>(0);
   const [inkCommand, setInkCommand] = useState<{
@@ -473,6 +509,11 @@ export const App: React.FC = () => {
   const [isProjectPanelOpen, setIsProjectPanelOpen] = useState<boolean>(false);
   const [isUpdatingProject, setIsUpdatingProject] = useState<boolean>(false);
   const [projectSuggestionIdByCourse, setProjectSuggestionIdByCourse] = useState<Record<string, string>>({});
+  const [activeProjectMilestoneId, setActiveProjectMilestoneId] = useState<string>("");
+  const [highlightedProjectCriterion, setHighlightedProjectCriterion] =
+    useState<HighlightedProjectCriterionState | null>(null);
+  const [projectPanelTelemetry, setProjectPanelTelemetry] =
+    useState<ProjectStudioTelemetry | null>(null);
   const [isLLMModalOpen, setIsLLMModalOpen] = useState<boolean>(false);
   const [llmRefreshSeq, setLlmRefreshSeq] = useState<number>(0);
 
@@ -481,12 +522,42 @@ export const App: React.FC = () => {
   const pendingStepRef = useRef<CurriculumStepItem | undefined>(undefined);
   const activeContextRef = useRef({ file: "", section: "" });
   const activeUserRef = useRef<string>(activeUserId);
+  const activeContinuationRef = useRef<boolean>(false);
+  const isChatComposingRef = useRef<boolean>(false);
+  const draftEditLogRef = useRef<Array<{ ts: number; chars: number }>>([]);
+  const manualTabSwitchTsRef = useRef<number[]>([]);
+  const interactionCountInScopeRef = useRef<number>(0);
+
+  const computeDraftVelocityCpm = useCallback((): { cpm: number; delta60s: number } => {
+    const now = Date.now();
+    const recent = draftEditLogRef.current.filter((e) => now - e.ts <= 60_000);
+    draftEditLogRef.current = recent;
+    if (recent.length < 2) {
+      const last = recent[recent.length - 1];
+      if (last && now - last.ts <= 12_000) return { cpm: 30, delta60s: 1 };
+      return { cpm: 0, delta60s: 0 };
+    }
+    const delta = Math.abs(recent[recent.length - 1].chars - recent[0].chars);
+    const spanMin = Math.max(0.15, (recent[recent.length - 1].ts - recent[0].ts) / 60_000);
+    return { cpm: Math.round(delta / spanMin), delta60s: recent[recent.length - 1].chars - recent[0].chars };
+  }, []);
+
+  const triggerHumanBargeIn = useCallback((reason: string) => {
+    if (!activeContinuationRef.current) return;
+    activeContinuationRef.current = false;
+    setIsContinuationActive(false);
+    wsClientRef.current?.sendHumanBargeIn(reason, activeUserRef.current);
+  }, []);
   const sectionsRef = useRef<SectionDetail[]>(sections);
   const boardStateRef = useRef<BoardStateData>(boardState);
   const sectionBoardsRef = useRef<Record<string, BoardStateData>>({});
   const loadedDocHistoryKeyRef = useRef<string>("");
   const selectedCourseIdRef = useRef<string>(selectedCourseId);
   const projectSuggestionIdByCourseRef = useRef<Record<string, string>>({});
+  const projectDirtyDraftsRef = useRef<Record<string, string>>({});
+  const pendingPinBlockIdsRef = useRef<Set<string>>(new Set());
+  const activeProjectMilestoneIdRef = useRef<string>("");
+  const highlightedProjectCriterionRef = useRef<HighlightedProjectCriterionState | null>(null);
   const stage2MutationSeqRef = useRef<Record<string, number>>({});
   const coursesRef = useRef<CourseWorkspaceItem[]>(courses);
   const updateCoursesState = useCallback(
@@ -567,6 +638,42 @@ export const App: React.FC = () => {
     activeCourseRef.current = activeCourse;
   }, [activeCourse]);
   useEffect(() => {
+    activeProjectMilestoneIdRef.current = activeProjectMilestoneId;
+  }, [activeProjectMilestoneId]);
+  useEffect(() => {
+    highlightedProjectCriterionRef.current = highlightedProjectCriterion;
+  }, [highlightedProjectCriterion]);
+
+  const updateActiveCourseProjectWorkspace = useCallback(
+    (
+      courseId: string,
+      updater: (
+        prevWs: ProjectStudioWorkspace | null | undefined,
+        prevProj: CourseProjectState | null | undefined
+      ) => ProjectStudioWorkspace | null
+    ) => {
+      if (!courseId) return;
+      updateCoursesState((prev) =>
+        prev.map((c) => {
+          if (c.course_id !== courseId) return c;
+          const prevProj = c.project_state;
+          if (!prevProj) return c;
+          const nextWs = updater(prevProj.workspace, prevProj);
+          if (!nextWs) return c;
+          return {
+            ...c,
+            project_state: {
+              ...prevProj,
+              workspace: nextWs,
+              updated_at_ms: Date.now(),
+            },
+          };
+        })
+      );
+    },
+    [updateCoursesState]
+  );
+  useEffect(() => {
     document.documentElement.dataset.theme = studioTheme;
     try {
       localStorage.setItem(STUDIO_THEME_KEY, studioTheme);
@@ -629,6 +736,54 @@ export const App: React.FC = () => {
         : null,
     [activeCourse]
   );
+  const derivedProjectStudioTelemetry = useMemo<ProjectStudioTelemetry | null>(() => {
+    const projState = activeCourse?.project_state;
+    const ws = projState?.workspace;
+    if (!projState?.enabled || !ws) {
+      return null;
+    }
+    const milestones = ws.milestones || [];
+    const targetMs =
+      (activeProjectMilestoneId
+        ? milestones.find((m) => m.milestone_id === activeProjectMilestoneId)
+        : undefined) ||
+      (ws.active_milestone_id
+        ? milestones.find((m) => m.milestone_id === ws.active_milestone_id)
+        : undefined) ||
+      milestones[0] ||
+      null;
+    const targetDeliv =
+      (projectPanelTelemetry?.active_deliverable_id
+        ? targetMs?.deliverables?.find(
+            (d) => d.deliverable_id === projectPanelTelemetry.active_deliverable_id
+          )
+        : undefined) ||
+      targetMs?.deliverables?.[0] ||
+      null;
+    const revisions = targetMs?.revisions || [];
+    const latestRev = revisions.length > 0 ? revisions[revisions.length - 1] : null;
+    const unmetCount = latestRev?.criteria_results?.length
+      ? latestRev.criteria_results.filter((c) => c.status !== "met").length
+      : targetMs?.status === "completed"
+        ? 0
+        : (targetMs?.acceptance_criteria || []).length;
+    const draftChars =
+      projectPanelTelemetry &&
+      projectPanelTelemetry.active_milestone_id === (targetMs?.milestone_id ?? null) &&
+      projectPanelTelemetry.active_deliverable_id === (targetDeliv?.deliverable_id ?? null)
+        ? projectPanelTelemetry.draft_char_count
+        : (targetDeliv?.draft_content || "").length;
+    return {
+      active_milestone_id: targetMs?.milestone_id ?? null,
+      active_milestone_status: targetMs?.status ?? null,
+      active_deliverable_id: targetDeliv?.deliverable_id ?? null,
+      draft_char_count: draftChars,
+      submission_count: revisions.length,
+      pinned_blocks_count: (ws.building_blocks || []).length,
+      unmet_criteria_count: unmetCount,
+      linked_chapter: targetMs?.linked_chapter || "",
+    };
+  }, [activeCourse?.project_state, activeProjectMilestoneId, projectPanelTelemetry]);
   const workspaceTelemetry = useWorkspaceTelemetry({
     userId: activeUserId,
     language: lang,
@@ -656,6 +811,7 @@ export const App: React.FC = () => {
     simulation,
     latestWidgetState,
     activeSession,
+    projectStudio: derivedProjectStudioTelemetry,
     onSyncWorkspaceTelemetry: syncWorkspaceTelemetryWs,
   });
   const handleSendMessageRef = useRef<
@@ -696,6 +852,108 @@ export const App: React.FC = () => {
     }
   }, [activeUserId, userProfiles, setLang]);
 
+  const refreshLocalizationForLanguage = useCallback(
+    async (uid: string, nextLang: AppLanguage) => {
+      const listSeqSnap = { ...stage2MutationSeqRef.current };
+      try {
+        const list = await fetchCourses(uid, nextLang);
+        if (activeUserRef.current !== uid || langRef.current !== nextLang) return;
+        updateCoursesState((prev) => {
+          const prevById = new Map(prev.map((c) => [c.course_id, c]));
+          const guarded = guardCourseListStage2Fields(list, prev, (cid, field) => {
+            const inflight = Boolean(stage2MutationSeqRef.current[`${cid}::${field}_inflight`]);
+            const seqAdvanced =
+              (stage2MutationSeqRef.current[`${cid}::${field}`] || 0) !==
+              (listSeqSnap[`${cid}::${field}`] || 0);
+            return inflight || seqAdvanced;
+          });
+          return guarded.map((c) => {
+            const prevCourse = prevById.get(c.course_id);
+            if (!prevCourse?.project_state && !c.project_state) return c;
+            return {
+              ...c,
+              project_state: mergeLocalizedProjectStatePreservingUserContent(
+                prevCourse?.project_state,
+                c.project_state,
+                c.course_id === selectedCourseIdRef.current
+                  ? projectDirtyDraftsRef.current
+                  : {}
+              ),
+            };
+          });
+        });
+      } catch {
+        // Ignore network error during language refresh without wiping local state
+      }
+
+      const cid = selectedCourseIdRef.current;
+      if (!cid) return;
+      const capturedSeqs = captureStage2SeqSnapshot(cid);
+      try {
+        const [modeRes, suggRes, studioRes] = await Promise.all([
+          fetchCourseMode(cid, uid, nextLang).catch(() => null),
+          fetchProjectSuggestions(cid, {
+            user_id: uid,
+            refresh: false,
+            language: nextLang,
+          }).catch(() => null),
+          fetchProjectStudioWorkspace(cid, uid, nextLang).catch(() => null),
+        ]);
+        if (
+          activeUserRef.current !== uid ||
+          langRef.current !== nextLang ||
+          selectedCourseIdRef.current !== cid
+        ) {
+          return;
+        }
+        const guard = computeStage2MergeGuardFlags(
+          stage2MutationSeqRef.current,
+          cid,
+          capturedSeqs
+        );
+        updateCoursesState((prev) => {
+          const prevCourse = prev.find((c) => c.course_id === cid);
+          const incomingProj =
+            studioRes?.project_state ??
+            suggRes?.project_state ??
+            modeRes?.project_state;
+          const patchedProj = incomingProj
+            ? {
+                ...incomingProj,
+                ...(studioRes?.workspace ? { workspace: studioRes.workspace } : {}),
+                ...(suggRes?.suggestions?.length ? { suggestions: suggRes.suggestions } : {}),
+              }
+            : studioRes?.workspace && prevCourse?.project_state
+              ? {
+                  ...prevCourse.project_state,
+                  workspace: studioRes.workspace,
+                }
+              : undefined;
+          const preservedProj =
+            patchedProj !== undefined
+              ? mergeLocalizedProjectStatePreservingUserContent(
+                  prevCourse?.project_state,
+                  patchedProj,
+                  projectDirtyDraftsRef.current
+                )
+              : undefined;
+          return applyGuardedStage2CourseState(
+            prev,
+            cid,
+            {
+              ...(modeRes?.mode_state ? { mode_state: modeRes.mode_state } : {}),
+              ...(preservedProj !== undefined ? { project_state: preservedProj } : {}),
+            },
+            guard
+          );
+        });
+      } catch {
+        // Keep local workspace intact on transient failure
+      }
+    },
+    [captureStage2SeqSnapshot, updateCoursesState]
+  );
+
   const handleSelectLanguage = useCallback(
     (nextLang: AppLanguage) => {
       const uid = activeUserRef.current || DEFAULT_USER_ID;
@@ -708,8 +966,9 @@ export const App: React.FC = () => {
       void setUserLanguage(uid, nextLang).catch((err) =>
         console.warn("Could not persist user language:", err)
       );
+      void refreshLocalizationForLanguage(uid, nextLang);
     },
-    [setLang]
+    [refreshLocalizationForLanguage, setLang]
   );
 
   useEffect(() => {
@@ -1006,6 +1265,7 @@ export const App: React.FC = () => {
   }, [stepper]);
 
   const handleInputFocusChange = useCallback((focused: boolean, hasDraft: boolean) => {
+    isChatComposingRef.current = Boolean(focused || hasDraft);
     if (focused || hasDraft) {
       stepperRef.current.freeze("input");
     } else {
@@ -1059,12 +1319,23 @@ export const App: React.FC = () => {
 
   const loadUsers = useCallback(async () => {
     try {
-      const list = await fetchUsers();
+      const list = await fetchUsers(activeUserRef.current);
       setUserProfiles(list);
     } catch (err) {
       console.warn("Could not load learner profiles:", err);
     }
   }, []);
+
+  useEffect(() => {
+    if (!DEMO_MODE || HAD_STORED_PROFILE) return;
+    upsertUserProfile({
+      user_id: INITIAL_DEMO_USER_ID,
+      display_name: `Guest ${INITIAL_DEMO_USER_ID.slice(5, 9).toUpperCase()}`,
+      preferred_language: langRef.current,
+    })
+      .then(() => loadUsers())
+      .catch((err) => console.warn("Could not create demo profile:", err));
+  }, [loadUsers]);
 
   const loadDueFsrs = useCallback(
     async (uid: string, fileName: string, courseIdOverride?: string) => {
@@ -1080,21 +1351,37 @@ export const App: React.FC = () => {
     []
   );
 
-  const loadCourses = useCallback(async (uidOverride?: string): Promise<CourseWorkspaceItem[]> => {
+  const loadCourses = useCallback(async (uidOverride?: string, langOverride?: AppLanguage): Promise<CourseWorkspaceItem[]> => {
     const uid = uidOverride || activeUserRef.current;
+    const reqLang = langOverride || langRef.current;
     const seqSnap = { ...stage2MutationSeqRef.current };
     try {
-      const list = await fetchCourses(uid);
+      const list = await fetchCourses(uid, reqLang);
       if (activeUserRef.current !== uid) return list;
-      updateCoursesState((prev) =>
-        guardCourseListStage2Fields(list, prev, (cid, field) => {
+      updateCoursesState((prev) => {
+        const prevById = new Map(prev.map((c) => [c.course_id, c]));
+        const guarded = guardCourseListStage2Fields(list, prev, (cid, field) => {
           const inflight = Boolean(stage2MutationSeqRef.current[`${cid}::${field}_inflight`]);
           const seqAdvanced =
             (stage2MutationSeqRef.current[`${cid}::${field}`] || 0) !==
             (seqSnap[`${cid}::${field}`] || 0);
           return inflight || seqAdvanced;
-        })
-      );
+        });
+        return guarded.map((c) => {
+          const prevCourse = prevById.get(c.course_id);
+          if (!prevCourse?.project_state && !c.project_state) return c;
+          return {
+            ...c,
+            project_state: mergeLocalizedProjectStatePreservingUserContent(
+              prevCourse?.project_state,
+              c.project_state,
+              c.course_id === selectedCourseIdRef.current
+                ? projectDirtyDraftsRef.current
+                : {}
+            ),
+          };
+        });
+      });
       return list;
     } catch (err) {
       console.warn("Could not load courses:", err);
@@ -1127,7 +1414,7 @@ export const App: React.FC = () => {
     try {
       const [docs, courseList] = await Promise.all([
         fetchDocuments(),
-        fetchCourses(activeUserRef.current).catch(() => [] as CourseWorkspaceItem[]),
+        fetchCourses(activeUserRef.current, langRef.current).catch(() => [] as CourseWorkspaceItem[]),
       ]);
       setDocuments(docs);
       updateCoursesState((prev) =>
@@ -1272,6 +1559,11 @@ export const App: React.FC = () => {
         .catch(() => {});
     }
   };
+
+  const handleSelectSectionRef = useRef(handleSelectSection);
+  useEffect(() => {
+    handleSelectSectionRef.current = handleSelectSection;
+  });
 
   const handleSelectSubsection = (sec: string, subIdx: number) => {
     if (sec && sec !== selectedSection) {
@@ -1428,7 +1720,7 @@ export const App: React.FC = () => {
         cid
           ? fetchCourseGraph(cid, uid)
           : fetchDocumentGraph(fileName, undefined, uid),
-        cid ? fetchCourseDetails(cid, uid).catch(() => null) : Promise.resolve(null),
+        cid ? fetchCourseDetails(cid, uid, langRef.current).catch(() => null) : Promise.resolve(null),
       ]);
       if (activeUserRef.current !== uid) return;
       if (fileName && activeContextRef.current.file && activeContextRef.current.file !== fileName) return;
@@ -1472,7 +1764,7 @@ export const App: React.FC = () => {
           ? fetchCourseGraph(cid, uid)
           : fetchDocumentGraph(fileName, undefined, uid),
         fileName ? fetchIngestionStatus(fileName).catch(() => null) : Promise.resolve(null),
-        cid ? fetchCourseDetails(cid, uid).catch(() => null) : Promise.resolve(null),
+        cid ? fetchCourseDetails(cid, uid, langRef.current).catch(() => null) : Promise.resolve(null),
       ]);
       if (activeUserRef.current !== uid) return;
       setDocumentDetails(details);
@@ -1523,8 +1815,9 @@ export const App: React.FC = () => {
   }, [captureStage2SeqSnapshot, loadActiveSession, loadDueFsrs, loadUsers, updateCoursesState]);
 
   const handleSelectCourse = useCallback(
-    async (courseId: string, preferredDocId?: string) => {
+    async (courseId: string, preferredDocId?: string, openTab?: OmniBoardTab) => {
       const uid = activeUserRef.current;
+      interactionCountInScopeRef.current = 0;
       loadedDocHistoryKeyRef.current = "";
       setQuizQuestions([]);
       setQuizAnswers({});
@@ -1547,9 +1840,14 @@ export const App: React.FC = () => {
       setActiveSubsectionIdx(0);
       setCompletedSubKeys([]);
       setActiveBoardItemId("");
+      setActiveProjectMilestoneId("");
+      setHighlightedProjectCriterion(null);
+      setProjectPanelTelemetry(null);
+      projectDirtyDraftsRef.current = {};
+      pendingPinBlockIdsRef.current.clear();
       streamingBoardNarrationRef.current = null;
       syncBoardState(createInitialBoardState(langRef.current === "en" ? "Sheet 1" : "Tờ nháp 1"));
-      syncOmniTab("scratchpad");
+      syncOmniTab(openTab || "scratchpad");
 
       if (!courseId) {
         selectedCourseIdRef.current = "";
@@ -1586,7 +1884,7 @@ export const App: React.FC = () => {
         (preferredDocId && !targetCourse.documents?.length)
       ) {
         try {
-          const fetchedCourse = await fetchCourseDetails(courseId, uid);
+          const fetchedCourse = await fetchCourseDetails(courseId, uid, langRef.current);
           const guard = computeStage2MergeGuardFlags(
             stage2MutationSeqRef.current,
             fetchedCourse.course_id,
@@ -1627,6 +1925,33 @@ export const App: React.FC = () => {
         refreshDocumentWorkspace(nextDocId, uid),
         loadActiveSession(nextDocId, "", uid, courseId),
       ]);
+      if (targetCourse?.project_state?.enabled || targetCourse?.project_state?.workspace) {
+        void fetchProjectStudioWorkspace(courseId, uid, langRef.current)
+          .then((studioRes) => {
+            if (!studioRes || selectedCourseIdRef.current !== courseId) return;
+            updateCoursesState((prev) =>
+              prev.map((c) => {
+                if (c.course_id !== courseId || !c.project_state) return c;
+                const incomingWs = studioRes.workspace ?? studioRes.project_state?.workspace;
+                if (!incomingWs) return c;
+                return {
+                  ...c,
+                  project_state: {
+                    ...c.project_state,
+                    ...(studioRes.project_state || {}),
+                    workspace: mergeLocalizedProjectWorkspacePreservingUserContent(
+                      c.project_state.workspace,
+                      incomingWs,
+                      projectDirtyDraftsRef.current,
+                      { selectionMode: c.project_state.selection_mode }
+                    ),
+                  },
+                };
+              })
+            );
+          })
+          .catch(() => {});
+      }
     },
     [captureStage2SeqSnapshot, loadActiveSession, loadCourses, loadDueFsrs, refreshDocumentWorkspace, syncBoardState, syncOmniTab, updateCoursesState]
   );
@@ -1699,7 +2024,7 @@ export const App: React.FC = () => {
     await deleteDocument(docId);
     await loadDocuments();
     if (cid) {
-      const updated = await fetchCourseDetails(cid, uid).catch(() => null);
+      const updated = await fetchCourseDetails(cid, uid, langRef.current).catch(() => null);
       const remainingCount = updated?.documents?.length || 0;
       if (remainingCount === 0) {
         setSelectedDocument("");
@@ -1819,6 +2144,7 @@ export const App: React.FC = () => {
         const res = await updateCourseDiscipline(cid, {
           user_id: uid,
           category,
+          language: langRef.current,
         });
         if (stage2MutationSeqRef.current[seqKey] !== nextSeq) return;
         updateCoursesState((prev) =>
@@ -1830,6 +2156,7 @@ export const App: React.FC = () => {
               discipline_profile: res.mode_state.discipline_profile,
               recommend_no_project: res.mode_state.recommend_no_project,
               recommend_no_project_reason: res.mode_state.recommend_no_project_reason,
+              recommend_no_project_reason_code: res.mode_state.recommend_no_project_reason_code,
               updated_at_ms: res.mode_state.updated_at_ms,
             },
             res.project_state,
@@ -1844,6 +2171,7 @@ export const App: React.FC = () => {
               discipline_profile: prevModeState.discipline_profile,
               recommend_no_project: prevModeState.recommend_no_project,
               recommend_no_project_reason: prevModeState.recommend_no_project_reason,
+              recommend_no_project_reason_code: prevModeState.recommend_no_project_reason_code,
               updated_at_ms: Date.now(),
             })
           );
@@ -1864,7 +2192,11 @@ export const App: React.FC = () => {
       if (!cid) return;
       const uid = activeUserRef.current || DEFAULT_USER_ID;
       const capturedSeqs = captureStage2SeqSnapshot(cid);
-      const res = await fetchProjectSuggestions(cid, { user_id: uid, refresh });
+      const res = await fetchProjectSuggestions(cid, {
+        user_id: uid,
+        refresh,
+        language: langRef.current,
+      });
       updateCoursesState((prev) =>
         applyGuardedProjectSuggestionsState(
           prev,
@@ -1949,6 +2281,7 @@ export const App: React.FC = () => {
       try {
         const nextProjectState = await selectCourseProject(cid, {
           user_id: uid,
+          language: langRef.current,
           ...payload,
         });
         if (stage2MutationSeqRef.current[seqKey] !== nextSeq) return;
@@ -2018,6 +2351,7 @@ export const App: React.FC = () => {
         const nextProjectState = await toggleCourseProject(cid, {
           user_id: uid,
           enabled,
+          language: langRef.current,
         });
         if (stage2MutationSeqRef.current[seqKey] !== nextSeq) return;
         updateCoursesState((prev) =>
@@ -2170,6 +2504,7 @@ export const App: React.FC = () => {
           nextProjectState = await selectCourseProject(cid, {
             user_id: uid,
             selection_mode: "none",
+            language: langRef.current,
           });
         } else if (plan.kind === "select_custom") {
           nextProjectState = await selectCourseProject(cid, {
@@ -2177,22 +2512,26 @@ export const App: React.FC = () => {
             selection_mode: "custom",
             custom_title: plan.customTitle,
             custom_summary: plan.customSummary,
+            language: langRef.current,
           });
         } else if (plan.kind === "select_suggested") {
           nextProjectState = await selectCourseProject(cid, {
             user_id: uid,
             selection_mode: "suggested",
             suggestion_id: plan.suggestionId,
+            language: langRef.current,
           });
         } else if (plan.kind === "toggle_freeze") {
           nextProjectState = await toggleCourseProject(cid, {
             user_id: uid,
             enabled: false,
+            language: langRef.current,
           });
         } else if (plan.kind === "toggle_unfreeze") {
           nextProjectState = await toggleCourseProject(cid, {
             user_id: uid,
             enabled: true,
+            language: langRef.current,
           });
         } else {
           // select_then_freeze: restore prior selection then freeze intact
@@ -2202,17 +2541,20 @@ export const App: React.FC = () => {
               selection_mode: "custom",
               custom_title: plan.customTitle || "Project",
               custom_summary: plan.customSummary,
+              language: langRef.current,
             });
           } else {
             await selectCourseProject(cid, {
               user_id: uid,
               selection_mode: "suggested",
               suggestion_id: plan.suggestionId,
+              language: langRef.current,
             });
           }
           nextProjectState = await toggleCourseProject(cid, {
             user_id: uid,
             enabled: false,
+            language: langRef.current,
           });
         }
         if (stage2MutationSeqRef.current[seqKey] !== nextSeq) return;
@@ -2234,6 +2576,506 @@ export const App: React.FC = () => {
       }
     },
     [updateCoursesState]
+  );
+
+  const handleSyncProjectStudio = useCallback(async () => {
+    const cid = selectedCourseIdRef.current;
+    if (!cid) return;
+    const uid = activeUserRef.current || DEFAULT_USER_ID;
+    const res = await syncProjectStudioChapters({
+      course_id: cid,
+      user_id: uid,
+      language: langRef.current,
+    });
+    const nextWs = res.workspace ?? res.project_state?.workspace ?? null;
+    if (nextWs) {
+      updateCoursesState((prev) =>
+        prev.map((c) => {
+          if (c.course_id !== cid || !c.project_state) return c;
+          return {
+            ...c,
+            project_state: {
+              ...c.project_state,
+              ...(res.project_state || {}),
+              workspace: mergeLocalizedProjectWorkspacePreservingUserContent(
+                c.project_state.workspace,
+                nextWs,
+                cid === selectedCourseIdRef.current ? projectDirtyDraftsRef.current : {},
+                { selectionMode: c.project_state.selection_mode }
+              ),
+            },
+          };
+        })
+      );
+    }
+  }, [updateCoursesState]);
+
+  const handleSaveProjectDraft = useCallback(
+    async (
+      milestoneId: string,
+      deliverableId: string,
+      draftContent: string,
+      citations: DeliverableCitation[],
+      options?: { flush?: boolean; courseId?: string; projectId?: string }
+    ) => {
+      const cid = options?.courseId || selectedCourseIdRef.current;
+      const targetCourse = coursesRef.current.find((c) => c.course_id === cid);
+      const ws = targetCourse?.project_state?.workspace;
+      const targetProjectId = options?.projectId || ws?.project_id || "";
+      if (!cid || !targetProjectId) return;
+      const uid = activeUserRef.current || DEFAULT_USER_ID;
+      const nowMs = Date.now();
+
+      updateActiveCourseProjectWorkspace(cid, (prevWs) => {
+        if (!prevWs) return null;
+        return {
+          ...prevWs,
+          updated_at_ms: nowMs,
+          milestones: (prevWs.milestones || []).map((ms) => {
+            if (ms.milestone_id !== milestoneId) return ms;
+            const nextStatus =
+              ms.status === "available" || ms.status === "locked" ? "in_progress" : ms.status;
+            return {
+              ...ms,
+              status: nextStatus,
+              deliverables: (ms.deliverables || []).map((deliv) =>
+                deliv.deliverable_id === deliverableId
+                  ? {
+                      ...deliv,
+                      draft_content: draftContent,
+                      citations,
+                      updated_at_ms: nowMs,
+                    }
+                  : deliv
+              ),
+            };
+          }),
+        };
+      });
+
+      try {
+        const res = await saveProjectStudioDraft({
+          course_id: cid,
+          project_id: targetProjectId,
+          milestone_id: milestoneId,
+          deliverable_id: deliverableId,
+          draft_content: draftContent,
+          citations,
+          user_id: uid,
+          language: langRef.current,
+        });
+        if (res.workspace) {
+          updateActiveCourseProjectWorkspace(cid, (prevWs) =>
+            mergeLocalizedProjectWorkspacePreservingUserContent(
+              prevWs,
+              res.workspace,
+              cid === selectedCourseIdRef.current ? projectDirtyDraftsRef.current : {}
+            )
+          );
+        }
+      } catch (err) {
+        console.warn("Project Studio draft save warning:", err);
+        if (selectedCourseIdRef.current === cid) {
+          const scopedDirtyKey = `${milestoneId}::${deliverableId}`;
+          if (projectDirtyDraftsRef.current[scopedDirtyKey] === undefined) {
+            projectDirtyDraftsRef.current[scopedDirtyKey] = draftContent;
+          }
+        }
+        throw err;
+      }
+    },
+    [updateActiveCourseProjectWorkspace]
+  );
+
+  const handleSubmitProjectDeliverable = useCallback(
+    async (
+      milestoneId: string,
+      deliverableId: string,
+      draftContent: string,
+      citations: DeliverableCitation[]
+    ): Promise<ProjectSubmissionRevision | null> => {
+      const cid = selectedCourseIdRef.current;
+      const ws = activeCourseRef.current?.project_state?.workspace;
+      if (!cid || !ws) return null;
+      const uid = activeUserRef.current || DEFAULT_USER_ID;
+
+      const res = await submitProjectDeliverable({
+        course_id: cid,
+        project_id: ws.project_id,
+        milestone_id: milestoneId,
+        deliverable_id: deliverableId,
+        draft_content: draftContent,
+        citations,
+        user_id: uid,
+        language: langRef.current,
+      });
+
+      delete projectDirtyDraftsRef.current[`${milestoneId}::${deliverableId}`];
+      delete projectDirtyDraftsRef.current[deliverableId];
+      if (res.project_state) {
+        updateCoursesState((prev) =>
+          mergeCourseModeAndProject(prev, cid, { project_state: res.project_state })
+        );
+      } else if (res.workspace) {
+        updateActiveCourseProjectWorkspace(cid, () => res.workspace ?? null);
+      } else if (res.milestone || res.revision) {
+        updateActiveCourseProjectWorkspace(cid, (prevWs) => {
+          if (!prevWs) return null;
+          return {
+            ...prevWs,
+            milestones: (prevWs.milestones || []).map((ms) => {
+              if (ms.milestone_id !== milestoneId) return ms;
+              const nextMs = res.milestone ? { ...ms, ...res.milestone } : { ...ms };
+              if (
+                res.revision &&
+                !(nextMs.revisions || []).some(
+                  (r) => r.revision_id === res.revision!.revision_id
+                )
+              ) {
+                nextMs.revisions = [...(nextMs.revisions || []), res.revision];
+              }
+              return nextMs;
+            }),
+          };
+        });
+      }
+      return res.revision ?? null;
+    },
+    [updateActiveCourseProjectWorkspace, updateCoursesState]
+  );
+
+  const handlePinToProjectBlock = useCallback(
+    async (input: PinToProjectBlockInput): Promise<ProjectBuildingBlock | null> => {
+      const cid = selectedCourseIdRef.current;
+      const projState = activeCourseRef.current?.project_state;
+      const ws = projState?.workspace;
+      if (!cid || !projState?.enabled || !ws) {
+        setActiveFeedback(
+          langRef.current === "en"
+            ? "Enable a Course Project first to pin building blocks."
+            : "Hãy bật Project cho môn học trước khi ghim nguyên liệu."
+        );
+        setTimeout(() => setActiveFeedback(null), 3200);
+        return null;
+      }
+      const uid = activeUserRef.current || DEFAULT_USER_ID;
+      const targetMsId =
+        input.milestone_id ||
+        activeProjectMilestoneIdRef.current ||
+        ws.active_milestone_id ||
+        ws.milestones?.[0]?.milestone_id ||
+        null;
+
+      const optimisticBlock: ProjectBuildingBlock = {
+        block_id: `blk_opt_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+        milestone_id: targetMsId,
+        kind: input.kind,
+        title: truncateTelemetryText(
+          input.title || input.content || input.latex || input.diagram_spec || "Pinned Block",
+          80
+        ),
+        content: input.content || "",
+        latex: input.latex || "",
+        diagram_spec: input.diagram_spec || "",
+        source_surface: input.source_surface,
+        section_ref: input.section_ref || "",
+        page_number: input.page_number ?? null,
+        source_file: input.source_file || "",
+        created_at_ms: Date.now(),
+      };
+
+      pendingPinBlockIdsRef.current.add(optimisticBlock.block_id);
+      updateActiveCourseProjectWorkspace(cid, (prevWs) => {
+        if (!prevWs) return null;
+        return {
+          ...prevWs,
+          building_blocks: [...(prevWs.building_blocks || []), optimisticBlock],
+        };
+      });
+
+      setActiveFeedback(
+        langRef.current === "en"
+          ? `Pinned "${optimisticBlock.title}" to Project tray.`
+          : `Đã ghim "${optimisticBlock.title}" vào Khay Project.`
+      );
+      setTimeout(() => setActiveFeedback(null), 2600);
+
+      try {
+        const res = await pinProjectBuildingBlockApi({
+          course_id: cid,
+          project_id: ws.project_id,
+          milestone_id: targetMsId,
+          kind: input.kind,
+          title: optimisticBlock.title,
+          content: optimisticBlock.content,
+          latex: optimisticBlock.latex,
+          diagram_spec: optimisticBlock.diagram_spec,
+          source_surface: input.source_surface,
+          section_ref: optimisticBlock.section_ref,
+          page_number: optimisticBlock.page_number,
+          source_file: optimisticBlock.source_file,
+          user_id: uid,
+          language: langRef.current,
+        });
+        pendingPinBlockIdsRef.current.delete(optimisticBlock.block_id);
+        if (res.workspace) {
+          updateActiveCourseProjectWorkspace(cid, (prevWs) => {
+            const merged = mergeLocalizedProjectWorkspacePreservingUserContent(
+              prevWs,
+              res.workspace,
+              cid === selectedCourseIdRef.current ? projectDirtyDraftsRef.current : {}
+            );
+            if (!merged) return prevWs ?? null;
+            const serverBlockIds = new Set(
+              (merged.building_blocks || []).map((b) => b.block_id)
+            );
+            const pendingConcurrent = (prevWs?.building_blocks || []).filter(
+              (b) =>
+                b.block_id !== optimisticBlock.block_id &&
+                pendingPinBlockIdsRef.current.has(b.block_id) &&
+                !serverBlockIds.has(b.block_id)
+            );
+            return pendingConcurrent.length > 0
+              ? {
+                  ...merged,
+                  building_blocks: [
+                    ...(merged.building_blocks || []),
+                    ...pendingConcurrent,
+                  ],
+                }
+              : merged;
+          });
+          if (res.block) {
+            return res.block;
+          }
+          const matchedServerBlock = res.workspace.building_blocks?.find(
+            (b) =>
+              b.title === optimisticBlock.title &&
+              b.source_surface === optimisticBlock.source_surface
+          );
+          return (
+            matchedServerBlock ??
+            res.workspace.building_blocks?.slice(-1)[0] ??
+            optimisticBlock
+          );
+        } else if (res.block) {
+          updateActiveCourseProjectWorkspace(cid, (prevWs) => {
+            if (!prevWs) return null;
+            return {
+              ...prevWs,
+              building_blocks: (prevWs.building_blocks || []).map((b) =>
+                b.block_id === optimisticBlock.block_id ? res.block! : b
+              ),
+            };
+          });
+          return res.block;
+        }
+      } catch (err) {
+        pendingPinBlockIdsRef.current.delete(optimisticBlock.block_id);
+        console.warn("Project building block pin API fallback (kept locally):", err);
+      }
+      return optimisticBlock;
+    },
+    [updateActiveCourseProjectWorkspace]
+  );
+
+  const handleRemoveProjectBuildingBlock = useCallback(
+    async (blockId: string) => {
+      const cid = selectedCourseIdRef.current;
+      const ws = activeCourseRef.current?.project_state?.workspace;
+      if (!cid || !ws) return;
+      const uid = activeUserRef.current || DEFAULT_USER_ID;
+
+      updateActiveCourseProjectWorkspace(cid, (prevWs) => {
+        if (!prevWs) return null;
+        return {
+          ...prevWs,
+          building_blocks: (prevWs.building_blocks || []).filter(
+            (b) => b.block_id !== blockId
+          ),
+        };
+      });
+
+      try {
+        const res = await deleteProjectBuildingBlockApi(blockId, {
+          course_id: cid,
+          project_id: ws.project_id,
+          user_id: uid,
+          language: langRef.current,
+        });
+        if (res.workspace) {
+          updateActiveCourseProjectWorkspace(cid, (prevWs) =>
+            mergeLocalizedProjectWorkspacePreservingUserContent(
+              prevWs,
+              res.workspace,
+              cid === selectedCourseIdRef.current ? projectDirtyDraftsRef.current : {}
+            )
+          );
+        }
+      } catch (err) {
+        console.warn("Delete project building block warning:", err);
+      }
+    },
+    [updateActiveCourseProjectWorkspace]
+  );
+
+  const handleExportProjectPortfolio = useCallback(async () => {
+    const cid = selectedCourseIdRef.current;
+    const course = activeCourseRef.current;
+    const ws = course?.project_state?.workspace;
+    if (!cid || !ws) return;
+    const uid = activeUserRef.current || DEFAULT_USER_ID;
+    const curLang = langRef.current;
+
+    const dirtyMap = projectDirtyDraftsRef.current;
+    let hasDirtyForWs = false;
+    const wsWithDirtyDrafts: ProjectStudioWorkspace = {
+      ...ws,
+      milestones: (ws.milestones || []).map((ms) => ({
+        ...ms,
+        deliverables: (ms.deliverables || []).map((deliv) => {
+          const scopedKey = `${ms.milestone_id}::${deliv.deliverable_id}`;
+          const dirty =
+            dirtyMap[scopedKey] !== undefined
+              ? dirtyMap[scopedKey]
+              : dirtyMap[deliv.deliverable_id];
+          if (dirty !== undefined) {
+            hasDirtyForWs = true;
+            return { ...deliv, draft_content: dirty };
+          }
+          return deliv;
+        }),
+      })),
+    };
+
+    let markdown = "";
+    let filename = "";
+    if (!hasDirtyForWs) {
+      try {
+        const apiRes = await exportProjectPortfolioApi(cid, ws.project_id, uid, curLang);
+        markdown = apiRes.markdown || "";
+        filename = apiRes.filename || "";
+      } catch {
+        // Fallback cleanly to client-side academic portfolio builder
+      }
+    }
+
+    if (!markdown.trim()) {
+      const discLabel = course?.mode_state
+        ? getDisciplineLabel(resolveEffectiveDisciplineCategory(course.mode_state), curLang)
+        : undefined;
+      markdown = buildProjectPortfolioMarkdown({
+        workspace: wsWithDirtyDrafts,
+        courseTitle: course?.title,
+        disciplineLabel: discLabel,
+        language: curLang,
+      });
+    }
+
+    const safeTitle = (ws.title || "capstone_portfolio")
+      .replace(/[^a-zA-Z0-9_-]+/g, "_")
+      .replace(/^_+|_+$/g, "")
+      .slice(0, 48);
+    const resolvedFilename =
+      filename ||
+      `${curLang === "en" ? "project_portfolio" : "ho_so_du_an"}_${safeTitle || "export"}.md`;
+
+    const blob = new Blob(["\uFEFF" + markdown], { type: "text/markdown;charset=utf-8" });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement("a");
+    link.href = url;
+    link.download = resolvedFilename.endsWith(".md")
+      ? resolvedFilename
+      : `${resolvedFilename}.md`;
+    document.body.appendChild(link);
+    link.click();
+    document.body.removeChild(link);
+    URL.revokeObjectURL(url);
+  }, []);
+
+  const handleJumpFromProjectToChapter = useCallback(
+    (target: ProjectChapterJumpTarget) => {
+      const course = activeCourseRef.current;
+      const projState = course?.project_state;
+      const ws = projState?.workspace;
+      const chapterLinks = projState?.chapter_links?.length
+        ? projState.chapter_links
+        : ws?.chapter_links || [];
+      const matchedMs = target.milestoneId
+        ? ws?.milestones?.find((m) => m.milestone_id === target.milestoneId)
+        : undefined;
+      const matchedLink = chapterLinks.find(
+        (lnk) =>
+          (target.milestoneId && lnk.milestone_ids?.includes(target.milestoneId)) ||
+          (target.chapterName &&
+            lnk.chapter_name &&
+            lnk.chapter_name.trim().toLowerCase() === target.chapterName.trim().toLowerCase())
+      );
+
+      const tocEntries = documentDetails?.table_of_contents || {};
+      const tocSection =
+        target.chapterName && tocEntries[target.chapterName]?.length
+          ? tocEntries[target.chapterName][0]
+          : "";
+      const secMatch = sectionsRef.current.find(
+        (s) =>
+          (target.sectionName &&
+            s.section.trim().toLowerCase() === target.sectionName.trim().toLowerCase()) ||
+          (target.chapterName &&
+            (s.chapter || "").trim().toLowerCase() === target.chapterName.trim().toLowerCase())
+      );
+
+      const resolvedSec =
+        target.sectionName ||
+        matchedMs?.linked_sections?.[0] ||
+        matchedLink?.section_names?.[0] ||
+        tocSection ||
+        secMatch?.section ||
+        sectionsRef.current[0]?.section ||
+        target.chapterName ||
+        "";
+
+      const resolvedDocId = target.sourceFile || matchedLink?.document_name || "";
+      const secExistsInCurrent = resolvedSec
+        ? sectionsRef.current.some(
+            (s) => s.section.trim().toLowerCase() === resolvedSec.trim().toLowerCase()
+          )
+        : false;
+
+      if (resolvedSec) {
+        if (!secExistsInCurrent && resolvedDocId && resolvedDocId !== activeContextRef.current.file) {
+          handleSelectCourseDoc(resolvedDocId);
+          setTimeout(() => {
+            handleSelectSectionRef.current(resolvedSec);
+          }, 80);
+        } else {
+          handleSelectSectionRef.current(resolvedSec);
+        }
+      } else {
+        syncOmniTab("scratchpad");
+      }
+
+      if (target.openReader || target.pageNumber != null) {
+        readerSeqRef.current += 1;
+        setReaderJumpRequest({
+          seq: readerSeqRef.current,
+          section: resolvedSec || activeContextRef.current.section,
+          pageNumber: target.pageNumber,
+          sourceFile: resolvedDocId || undefined,
+        });
+        setIsReaderOpen(true);
+      }
+
+      if (target.focusConcept) {
+        setActiveFeedback(
+          langRef.current === "en"
+            ? `Jumped to "${resolvedSec || target.chapterName}" to review: ${target.focusConcept}`
+            : `Đã nhảy về "${resolvedSec || target.chapterName}" để ôn lại: ${target.focusConcept}`
+        );
+        setTimeout(() => setActiveFeedback(null), 3500);
+      }
+    },
+    [documentDetails?.table_of_contents, handleSelectCourseDoc, syncOmniTab]
   );
 
   useEffect(() => {
@@ -2273,7 +3115,7 @@ export const App: React.FC = () => {
     const timer = setInterval(() => {
       const targetCid = selectedCourseId;
       const capturedSeqs = captureStage2SeqSnapshot(targetCid);
-      void fetchCourseMode(targetCid, uid)
+      void fetchCourseMode(targetCid, uid, langRef.current)
         .then((res) => {
           handleMergeCourseStage2State(
             targetCid,
@@ -2306,6 +3148,10 @@ export const App: React.FC = () => {
     });
 
     const unsubscribeUIActions = ws.onUIActionEvent((ev) => {
+      if (ev.type === "UI_ACTION" && ev.payload?.await_continuation) {
+        activeContinuationRef.current = true;
+        setIsContinuationActive(true);
+      }
       uiActionEventHandlersRef.current.forEach((h) => h(ev));
     });
 
@@ -2340,6 +3186,45 @@ export const App: React.FC = () => {
       if (msg.type === "CONNECTED") {
         if (!ambientCopilotRef.current) {
           ws.sendAmbientCopilotToggle(false, activeUserRef.current);
+        }
+      } else if (msg.type === "BARGE_IN_ACK") {
+        activeContinuationRef.current = false;
+        setIsContinuationActive(false);
+      } else if (msg.type === "PROACTIVE_NUDGE") {
+        const nudgeMsg = String(msg.payload?.message || "").trim();
+        const rawChips = Array.isArray(msg.payload?.action_chips)
+          ? (msg.payload.action_chips as import("./types").ProactiveActionChip[])
+          : [];
+        const regime = String(msg.payload?.regime || "IDLE_NUDGE");
+        if (nudgeMsg && ambientCopilotRef.current) {
+          setMessages((prev) => {
+            const last = prev[prev.length - 1];
+            if (last && last.role === "tutor" && last.content.trim() === nudgeMsg) {
+              return prev;
+            }
+            const frameTier = !selectedCourseIdRef.current && !activeContextRef.current.file
+              ? ("global" as const)
+              : courseViewModeRef.current === "course" || !activeContextRef.current.section
+                ? ("course" as const)
+                : ("section" as const);
+            return capUiMessages([
+              ...prev,
+              {
+                id: `proactive_${Date.now()}`,
+                role: "tutor",
+                content: nudgeMsg,
+                timestamp: new Date().toLocaleTimeString(),
+                metadata: {
+                  agent_name: "professor",
+                  frame_tier: frameTier,
+                  course_id: selectedCourseIdRef.current || undefined,
+                  section_scope: frameTier === "section" ? activeContextRef.current.section : "",
+                  ...(rawChips.length > 0 ? { action_chips: rawChips } : {}),
+                  proactive_regime: regime,
+                },
+              },
+            ]);
+          });
         }
       } else if (msg.type === "WIDGET_FEEDBACK") {
         setActiveFeedback(
@@ -2453,7 +3338,8 @@ export const App: React.FC = () => {
               const capturedSeqs = captureStage2SeqSnapshot(targetCid);
               void fetchCourseMode(
                 targetCid,
-                activeUserRef.current
+                activeUserRef.current,
+                langRef.current
               )
                 .then((res) =>
                   handleMergeCourseStage2State(
@@ -2860,6 +3746,16 @@ export const App: React.FC = () => {
             });
             if (verifiedList?.length && (activeContextRef.current.file || selectedCourseIdRef.current)) {
               void refreshDocumentWorkspace(activeContextRef.current.file);
+            }
+            const hasMoreCont =
+              Array.isArray(extra.ui_actions) &&
+              extra.ui_actions.some(
+                (ua: unknown) =>
+                  Boolean(ua && typeof ua === "object" && (ua as { await_continuation?: boolean }).await_continuation)
+              );
+            if (!hasMoreCont) {
+              activeContinuationRef.current = false;
+              setIsContinuationActive(false);
             }
             if (navTarget?.course_id) {
               setTimeout(() => {
@@ -3413,54 +4309,76 @@ export const App: React.FC = () => {
     speakBoardText,
   ]);
 
-  // Context-aware Idle Telemetry (20s nudge + >=90s Sleep-Time Compute trigger)
+  // Context-aware Idle Telemetry (12s Cold-Start Proactive Gate + >=90s Sleep-Time Compute trigger)
   useEffect(() => {
     let lastActivity = Date.now();
-    let idleTimer20: ReturnType<typeof setTimeout> | null = null;
+    let idleTimer12: ReturnType<typeof setTimeout> | null = null;
     let idleTimer90: ReturnType<typeof setTimeout> | null = null;
+    const scheduleColdStart = () => {
+      if (idleTimer12) clearTimeout(idleTimer12);
+      idleTimer12 = setTimeout(() => {
+        // Reconsider-Before-Execute: never interrupt active streaming, typing, or drawing
+        if (!ambientCopilotRef.current || isChatComposingRef.current || lessonStreamNetworkActiveRef.current) {
+          return;
+        }
+        const { cpm, delta60s } = computeDraftVelocityCpm();
+        if (cpm > 15) return;
+        const now = Date.now();
+        manualTabSwitchTsRef.current = manualTabSwitchTsRef.current.filter((t) => now - t <= 60_000);
+        const inCourse = Boolean(selectedCourseIdRef.current || activeContextRef.current.file);
+        wsClientRef.current?.sendIdlePing(12, {
+          user_id: activeUserRef.current,
+          course_id: selectedCourseIdRef.current,
+          target_file: activeContextRef.current.file,
+          target_section: activeContextRef.current.section,
+          language: langRef.current,
+          reason: inCourse ? "course_cold_start" : "lobby_cold_start",
+          interaction_count: interactionCountInScopeRef.current,
+          draft_velocity_cpm: cpm,
+          draft_delta_60s: delta60s,
+          tab_switches_60s: manualTabSwitchTsRef.current.length,
+          is_chat_composing: isChatComposingRef.current,
+          course_view_mode: courseViewModeRef.current,
+        });
+      }, 12_000);
+    };
+
     const resetIdle = () => {
       const now = Date.now();
       if (now - lastActivity < 500) return;
       lastActivity = now;
-      if (idleTimer20) clearTimeout(idleTimer20);
+      scheduleColdStart();
       if (idleTimer90) clearTimeout(idleTimer90);
-      idleTimer20 = setTimeout(() => {
-        wsClientRef.current?.sendIdlePing(20, {
-          user_id: activeUserRef.current,
-          target_file: activeContextRef.current.file,
-          target_section: activeContextRef.current.section,
-          language: langRef.current,
-        });
-      }, 20000);
       idleTimer90 = setTimeout(() => {
         wsClientRef.current?.sendIdlePing(90, {
           user_id: activeUserRef.current,
+          course_id: selectedCourseIdRef.current,
           target_file: activeContextRef.current.file,
           target_section: activeContextRef.current.section,
           language: langRef.current,
         });
-      }, 90000);
+      }, 90_000);
     };
 
-    window.addEventListener("mousemove", resetIdle);
     window.addEventListener("keydown", resetIdle);
     window.addEventListener("click", resetIdle);
-    resetIdle();
+    scheduleColdStart();
 
     return () => {
-      if (idleTimer20) clearTimeout(idleTimer20);
+      if (idleTimer12) clearTimeout(idleTimer12);
       if (idleTimer90) clearTimeout(idleTimer90);
-      window.removeEventListener("mousemove", resetIdle);
       window.removeEventListener("keydown", resetIdle);
       window.removeEventListener("click", resetIdle);
     };
-  }, []);
+  }, [selectedCourseId, computeDraftVelocityCpm]);
 
   const handleSendMessage = async (
     query: string,
     mode: "AUTO_QA" | "GLOBAL_QA" | "LOCAL_QA" | "LEARNING" = "AUTO_QA",
     opts?: { annotatedImageB64?: string; figureId?: string; focusedElementId?: string }
   ) => {
+    interactionCountInScopeRef.current += 1;
+    setPrerequisiteCheck(null);
     const uid = activeUserRef.current;
     const activeCid = selectedCourseIdRef.current;
     const isGlobalHubView = !activeCid && !selectedDocument;
@@ -3744,6 +4662,7 @@ export const App: React.FC = () => {
   ) => {
     const targetSec = targetSecOverride || selectedSection;
     if (!selectedDocument || !targetSec) return;
+    interactionCountInScopeRef.current += 1;
     setCourseViewMode("section");
     if (targetSec !== selectedSection) {
       setSelectedSection(targetSec);
@@ -4615,7 +5534,7 @@ export const App: React.FC = () => {
       const targetCid = selectedCourseIdRef.current;
       if (targetCid && activeCourseRef.current?.project_state?.enabled) {
         const capturedSeqs = captureStage2SeqSnapshot(targetCid);
-        void fetchCourseProject(targetCid, activeUserRef.current)
+        void fetchCourseProject(targetCid, activeUserRef.current, langRef.current)
           .then((proj) => handleMergeCourseStage2State(targetCid, undefined, proj, capturedSeqs))
           .catch(() => {});
       }
@@ -4963,6 +5882,8 @@ export const App: React.FC = () => {
     handleChangeDepthMode,
     handleChangeCourseDiscipline,
     handleSetCourseProject,
+    handlePinToProjectBlock,
+    updateActiveCourseProjectWorkspace,
     syncBoardState,
     syncOmniTab,
     getTelemetrySnapshot: workspaceTelemetry.getTelemetrySnapshot,
@@ -5018,6 +5939,8 @@ export const App: React.FC = () => {
       handleChangeDepthMode,
       handleChangeCourseDiscipline,
       handleSetCourseProject,
+      handlePinToProjectBlock,
+      updateActiveCourseProjectWorkspace,
       syncBoardState,
       syncOmniTab,
       getTelemetrySnapshot: workspaceTelemetry.getTelemetrySnapshot,
@@ -5122,6 +6045,15 @@ export const App: React.FC = () => {
         stepper.stepperState.isFrozenByInput ||
         stepper.stepperState.isFrozenByHover ||
         (stepper.stepperState.isActive && !stepper.stepperState.isPlaying),
+      active_project_milestone_id:
+        activeProjectMilestoneId ||
+        activeCourse?.project_state?.workspace?.active_milestone_id ||
+        "",
+      highlighted_project_criterion: highlightedProjectCriterion
+        ? { ...highlightedProjectCriterion }
+        : null,
+      project_building_blocks:
+        activeCourse?.project_state?.workspace?.building_blocks || [],
     };
   }, [
     workspaceTelemetry,
@@ -5134,6 +6066,8 @@ export const App: React.FC = () => {
     courses,
     activeCourse,
     projectSuggestionIdByCourse,
+    activeProjectMilestoneId,
+    highlightedProjectCriterion,
     stageLock,
     activeOmniTab,
     quizSubMode,
@@ -5206,9 +6140,21 @@ export const App: React.FC = () => {
         ...projMeta,
       };
     }
+    const activeCourseLive = coursesRef.current.find(
+      (c) => c.course_id === selectedCourseIdRef.current
+    );
     return {
       ...base,
       course_states: liveCourseStates,
+      active_project_milestone_id:
+        activeProjectMilestoneIdRef.current ||
+        activeCourseLive?.project_state?.workspace?.active_milestone_id ||
+        "",
+      highlighted_project_criterion: highlightedProjectCriterionRef.current
+        ? { ...highlightedProjectCriterionRef.current }
+        : null,
+      project_building_blocks:
+        activeCourseLive?.project_state?.workspace?.building_blocks || [],
       reader: {
         ...base.reader,
         is_open: tel.reader.is_open,
@@ -5283,8 +6229,11 @@ export const App: React.FC = () => {
       closeReader: () => {
         setIsReaderOpen(false);
       },
-      selectCourse: (courseId, preferredDocId) =>
-        uiActionContextRef.current.handleSelectCourse(courseId, preferredDocId),
+      selectCourse: (courseId, preferredDocId, openTab) =>
+        uiActionContextRef.current.handleSelectCourse(courseId, preferredDocId, openTab),
+      setHubViewMode: (view) => {
+        setHubViewMode(view);
+      },
       selectDocument: (docName) => {
         uiActionContextRef.current.handleSelectDocument(docName);
       },
@@ -5612,7 +6561,8 @@ export const App: React.FC = () => {
         if (cid && activeContextRef.current.file === fileName) {
           const updated = await fetchCourseDetails(
             cid,
-            activeUserRef.current
+            activeUserRef.current,
+            langRef.current
           ).catch(() => null);
           if ((updated?.documents?.length || 0) > 0) {
             uiActionContextRef.current.handleSelectUnifiedSyllabus();
@@ -5632,7 +6582,7 @@ export const App: React.FC = () => {
         const uid = activeUserRef.current;
         await uiActionContextRef.current.loadDocuments();
         if (cid) {
-          const updated = await fetchCourseDetails(cid, uid).catch(() => null);
+          const updated = await fetchCourseDetails(cid, uid, langRef.current).catch(() => null);
           const remainingCount = updated?.documents?.length || 0;
           if (remainingCount === 0) {
             setSelectedDocument("");
@@ -5878,6 +6828,117 @@ export const App: React.FC = () => {
       restoreCourseSearchQuery: (query) => {
         setCourseSearchQuery(query);
       },
+      focusProjectMilestone: ({ milestoneId, switchTab }) => {
+        setActiveProjectMilestoneId(milestoneId);
+        if (
+          highlightedProjectCriterionRef.current &&
+          highlightedProjectCriterionRef.current.milestone_id !== milestoneId
+        ) {
+          setHighlightedProjectCriterion(null);
+        }
+        if (switchTab) {
+          setTimeTravelSnapshot(null);
+          uiActionContextRef.current.syncOmniTab("project");
+        }
+      },
+      pinProjectBuildingBlock: async (opts) => {
+        const block = await uiActionContextRef.current.handlePinToProjectBlock({
+          milestone_id: opts.milestoneId ?? null,
+          kind: opts.kind,
+          title: opts.title,
+          content: opts.content,
+          latex: opts.latex,
+          diagram_spec: opts.diagramSpec,
+          source_surface: "tutor",
+          section_ref: opts.sectionRef,
+          page_number: opts.pageNumber ?? null,
+          source_file: opts.sourceFile,
+        });
+        return block?.block_id;
+      },
+      highlightProjectCriterion: ({
+        milestoneId,
+        criterionIndex,
+        criterionText,
+        socraticQuestion,
+      }) => {
+        setActiveProjectMilestoneId(milestoneId);
+        setHighlightedProjectCriterion({
+          milestone_id: milestoneId,
+          criterion_index: criterionIndex ?? null,
+          criterion_text: criterionText,
+          socratic_question: socraticQuestion,
+        });
+        setTimeTravelSnapshot(null);
+        uiActionContextRef.current.syncOmniTab("project");
+      },
+      restoreProjectBuildingBlocks: (blocks) => {
+        const cid = selectedCourseIdRef.current;
+        if (!cid) return;
+        const wsBeforeUndo = coursesRef.current.find(
+          (c) => c.course_id === cid
+        )?.project_state?.workspace;
+        const keptIds = new Set(blocks.map((b) => b.block_id));
+        const removedPersisted = (wsBeforeUndo?.building_blocks || []).filter(
+          (b) =>
+            b.block_id &&
+            !b.block_id.startsWith("blk_opt_") &&
+            !keptIds.has(b.block_id)
+        );
+        uiActionContextRef.current.updateActiveCourseProjectWorkspace(cid, (prevWs) =>
+          prevWs ? { ...prevWs, building_blocks: [...blocks] } : null
+        );
+        if (wsBeforeUndo?.project_id && removedPersisted.length > 0) {
+          const uid = activeUserRef.current || DEFAULT_USER_ID;
+          const curLang = langRef.current;
+          for (const removed of removedPersisted) {
+            void deleteProjectBuildingBlockApi(removed.block_id, {
+              course_id: cid,
+              project_id: wsBeforeUndo.project_id,
+              user_id: uid,
+              language: curLang,
+            }).catch(() => {});
+          }
+        }
+      },
+      restoreProjectStudioActionState: ({
+        activeMilestoneId,
+        highlightedCriterion,
+        buildingBlocks,
+      }) => {
+        setActiveProjectMilestoneId(activeMilestoneId || "");
+        setHighlightedProjectCriterion(
+          highlightedCriterion ? { ...highlightedCriterion } : null
+        );
+        const cid = selectedCourseIdRef.current;
+        if (cid) {
+          const wsBeforeUndo = coursesRef.current.find(
+            (c) => c.course_id === cid
+          )?.project_state?.workspace;
+          const keptIds = new Set(buildingBlocks.map((b) => b.block_id));
+          const removedPersisted = (wsBeforeUndo?.building_blocks || []).filter(
+            (b) =>
+              b.block_id &&
+              !b.block_id.startsWith("blk_opt_") &&
+              !keptIds.has(b.block_id)
+          );
+          uiActionContextRef.current.updateActiveCourseProjectWorkspace(cid, (prevWs) =>
+            prevWs ? { ...prevWs, building_blocks: [...buildingBlocks] } : null
+          );
+          if (wsBeforeUndo?.project_id && removedPersisted.length > 0) {
+            const uid = activeUserRef.current || DEFAULT_USER_ID;
+            const curLang = langRef.current;
+            for (const removed of removedPersisted) {
+              void deleteProjectBuildingBlockApi(removed.block_id, {
+                course_id: cid,
+                project_id: wsBeforeUndo.project_id,
+                user_id: uid,
+                language: curLang,
+              }).catch(() => {});
+            }
+          }
+        }
+      },
     }),
     []
   );
@@ -5895,6 +6956,11 @@ export const App: React.FC = () => {
     sendUIActionResult: (payload) => {
       wsClientRef.current?.sendUIActionResult(payload);
     },
+    resolveTelemetrySnapshot: () =>
+      (workspaceTelemetry.getTelemetrySnapshot() as unknown as Record<string, unknown>) || null,
+    onHumanBargeIn: (reason) => {
+      triggerHumanBargeIn(reason);
+    },
   });
   useEffect(() => {
     uiActionBusRef.current = uiActionBus;
@@ -5911,6 +6977,11 @@ export const App: React.FC = () => {
   const canSubmitCollapsedComposer = isCollapsedCheckpointMode
     ? (Boolean(collapsedDraft.trim()) || Boolean(selectedSocraticBox)) && !isThinking
     : Boolean(collapsedDraft.trim()) && !isThinking;
+  const canPinToProject = Boolean(
+    selectedCourseId &&
+      activeCourse?.project_state?.enabled &&
+      activeCourse?.project_state?.workspace
+  );
 
   return (
     <div className="min-h-[100dvh] lg:h-[100dvh] bg-[var(--bg-canvas)] text-[var(--ink-primary)] flex flex-col font-sans">
@@ -6031,6 +7102,23 @@ export const App: React.FC = () => {
             onSelectCourse={(cid, prefDoc) => {
               void handleSelectCourse(cid, prefDoc);
             }}
+            onTriggerActionChip={(chip) => {
+              interactionCountInScopeRef.current += 1;
+              if (chip.ui_actions && chip.ui_actions.length > 0) {
+                void (async () => {
+                  for (const act of chip.ui_actions || []) {
+                    await uiActionBusRef.current?.dispatchLocalAction(act);
+                  }
+                })();
+              } else if (chip.prompt) {
+                void handleSendMessage(chip.prompt, "AUTO_QA");
+              }
+            }}
+            onUserTypingBargeIn={() => {
+              isChatComposingRef.current = true;
+              interactionCountInScopeRef.current += 1;
+              triggerHumanBargeIn("chat_typing");
+            }}
             onOpenCourseUpload={handleOpenUploadModal}
             depthMode={depthMode}
             courseViewMode={courseViewMode}
@@ -6075,6 +7163,10 @@ export const App: React.FC = () => {
             onAcceptImplicitHint={implicitObserver.acceptObservation}
             onDismissImplicitHint={implicitObserver.dismissObservation}
             suppressTestIds={isTutorCollapsed}
+            canPinToProject={canPinToProject}
+            onPinToProjectBlock={(blk) => {
+              void handlePinToProjectBlock(blk);
+            }}
           />
         </div>
 
@@ -6138,7 +7230,32 @@ export const App: React.FC = () => {
               isLoadingBriefing={isLoadingBriefing}
               activeFeedback={activeFeedback}
               activeOmniTab={activeOmniTab}
-              onOmniTabChange={syncOmniTab}
+              onOmniTabChange={(tab) => {
+                const now = Date.now();
+                manualTabSwitchTsRef.current = [
+                  ...manualTabSwitchTsRef.current.filter((t) => now - t <= 60_000),
+                  now,
+                ];
+                triggerHumanBargeIn("manual_tab_switch");
+                syncOmniTab(tab);
+                const { cpm, delta60s } = computeDraftVelocityCpm();
+                if (manualTabSwitchTsRef.current.length >= 5 && delta60s <= 0 && cpm <= 15 && ambientCopilotRef.current) {
+                  manualTabSwitchTsRef.current = [];
+                  wsClientRef.current?.sendIdlePing(15, {
+                    user_id: activeUserRef.current,
+                    course_id: selectedCourseIdRef.current,
+                    target_file: activeContextRef.current.file,
+                    target_section: activeContextRef.current.section,
+                    language: langRef.current,
+                    reason: "wheel_spinning",
+                    interaction_count: interactionCountInScopeRef.current,
+                    draft_velocity_cpm: cpm,
+                    draft_delta_60s: delta60s,
+                    tab_switches_60s: 5,
+                    is_chat_composing: isChatComposingRef.current,
+                  });
+                }
+              }}
               isReaderOpen={isReaderOpen}
               onToggleReader={handleToggleReader}
               onJumpToSource={handleJumpToSource}
@@ -6308,11 +7425,87 @@ export const App: React.FC = () => {
               onRevealedFsrsConceptChange={setRevealedFsrsConceptId}
               courseSearchQuery={courseSearchQuery}
               onCourseSearchQueryChange={setCourseSearchQuery}
+              hubViewMode={hubViewMode}
+              onHubViewModeChange={setHubViewMode}
+              onOpenCourseProject={(cid, initTopicPicker) => {
+                void (async () => {
+                  await handleSelectCourse(cid, undefined, "project");
+                  if (initTopicPicker) {
+                    setIsProjectPanelOpen(true);
+                  }
+                })();
+              }}
+              onToggleCourseProjectForCourse={async (cid, enabled) => {
+                const updatedPs = await toggleCourseProject(cid, {
+                  enabled,
+                  user_id: activeUserRef.current,
+                  language: langRef.current,
+                });
+                handleMergeCourseStage2State(cid, undefined, updatedPs);
+              }}
+              onExportCourseProject={async (cid) => {
+                try {
+                  const res = await exportProjectPortfolioApi(cid, activeUserRef.current, langRef.current);
+                  const md = res.markdown || "";
+                  if (!md) return;
+                  const blob = new Blob([md], { type: "text/markdown;charset=utf-8" });
+                  const url = URL.createObjectURL(blob);
+                  const a = document.createElement("a");
+                  a.href = url;
+                  a.download = res.filename || `project_${cid}.md`;
+                  document.body.appendChild(a);
+                  a.click();
+                  document.body.removeChild(a);
+                  URL.revokeObjectURL(url);
+                } catch (err) {
+                  console.warn("Hub project export failed:", err);
+                }
+              }}
               boardDrawingMode={boardDrawingMode}
               onBoardDrawingModeChange={setBoardDrawingMode}
               boardSyncSeq={boardSyncSeq}
               inkCommand={inkCommand}
               simParamSyncRequest={simParamSyncRequest}
+              activeProjectMilestoneId={activeProjectMilestoneId}
+              onSelectProjectMilestone={setActiveProjectMilestoneId}
+              highlightedProjectCriterion={highlightedProjectCriterion}
+              onClearHighlightedProjectCriterion={() => setHighlightedProjectCriterion(null)}
+              onOpenProjectPanel={() => setIsProjectPanelOpen(true)}
+              onOpenProjectStudioTab={(milestoneId) => {
+                if (milestoneId) setActiveProjectMilestoneId(milestoneId);
+                syncOmniTab("project");
+              }}
+              onSyncProjectStudio={handleSyncProjectStudio}
+              onSaveProjectDraft={handleSaveProjectDraft}
+              onSubmitProjectDeliverable={handleSubmitProjectDeliverable}
+              onRemoveProjectBuildingBlock={handleRemoveProjectBuildingBlock}
+              onExportProjectPortfolio={handleExportProjectPortfolio}
+              onJumpToChapterFromProject={handleJumpFromProjectToChapter}
+              onProjectStudioTelemetryChange={setProjectPanelTelemetry}
+              onProjectDraftDirtyChange={(deliverableId, draftContent) => {
+                if (draftContent === null) {
+                  delete projectDirtyDraftsRef.current[deliverableId];
+                  const sepIdx = deliverableId.indexOf("::");
+                  if (sepIdx !== -1) {
+                    delete projectDirtyDraftsRef.current[deliverableId.slice(sepIdx + 2)];
+                  }
+                } else {
+                  projectDirtyDraftsRef.current[deliverableId] = draftContent;
+                  interactionCountInScopeRef.current += 1;
+                  draftEditLogRef.current.push({ ts: Date.now(), chars: draftContent.length });
+                  if (draftEditLogRef.current.length > 30) {
+                    draftEditLogRef.current = draftEditLogRef.current.slice(-30);
+                  }
+                  triggerHumanBargeIn("project_draft_typing");
+                }
+              }}
+              onPinToProjectBlock={
+                canPinToProject
+                  ? (blk) => {
+                      void handlePinToProjectBlock(blk);
+                    }
+                  : undefined
+              }
             />
           </div>
 
@@ -6349,6 +7542,10 @@ export const App: React.FC = () => {
                     onPinExcerptToBoard={handlePinExcerptFromReader}
                     onPinPdfCropToBoard={handlePinPdfCropFromReader}
                     onPinFigureToBoard={handlePinFigureFromReader}
+                    canPinToProject={canPinToProject}
+                    onPinToProjectBlock={(blk) => {
+                      void handlePinToProjectBlock(blk);
+                    }}
                     onMarkConceptsLearned={handleMarkConceptsLearned}
                     onMagicAction={handleReaderMagicAction}
                     onReaderTelemetryChange={workspaceTelemetry.reportReaderTelemetry}
@@ -6525,6 +7722,8 @@ export const App: React.FC = () => {
         entry={uiActionBus.latestUndoEntry}
         undoCount={uiActionBus.undoCount}
         language={lang}
+        isContinuationActive={isContinuationActive}
+        onStopContinuation={() => triggerHumanBargeIn("stop_button")}
         onUndo={uiActionBus.undoLatest}
         onDismiss={uiActionBus.dismissUndo}
       />

@@ -360,7 +360,7 @@ def _format_math_result(value: Any) -> str:
 
 
 class ReActToolExecutor:
-    """Executes deterministic verification, graph-gap diagnosis, and section lookup tools mid-stream."""
+    """Executes deterministic verification, graph-gap diagnosis, section lookup, and read-only project inspection."""
 
     def __init__(
         self,
@@ -368,10 +368,12 @@ class ReActToolExecutor:
         graph_db: Any = None,
         vector_db: Any = None,
         lookup_fn: Optional[Callable[..., str]] = None,
+        project_inspector_fn: Optional[Callable[..., Dict[str, Any]]] = None,
     ) -> None:
         self.graph_db = graph_db
         self.vector_db = vector_db
         self.lookup_fn = lookup_fn
+        self.project_inspector_fn = project_inspector_fn
 
     def execute(
         self,
@@ -389,10 +391,12 @@ class ReActToolExecutor:
             return self._run_diagnose_gap(safe_args, ctx)
         if clean_tool == "lookup_section":
             return self._run_lookup_section(safe_args, ctx)
+        if clean_tool == "inspect_project_studio":
+            return self._run_inspect_project_studio(safe_args, ctx)
         return {
             "ok": False,
             "tool": clean_tool,
-            "error": f"Unknown tool '{clean_tool}'. Supported: verify_math, diagnose_gap, lookup_section.",
+            "error": f"Unknown tool '{clean_tool}'. Supported: verify_math, diagnose_gap, lookup_section, inspect_project_studio.",
         }
 
     def _run_verify_math(self, args: Dict[str, Any]) -> Dict[str, Any]:
@@ -592,3 +596,140 @@ class ReActToolExecutor:
             }
         except Exception as exc:
             return {"ok": False, "tool": "lookup_section", "error": str(exc), "excerpt": ""}
+
+    def _run_inspect_project_studio(self, args: Dict[str, Any], ctx: Dict[str, Any]) -> Dict[str, Any]:
+        """Read-only inspection of learner's Project Studio workspace, draft, and latest rubric review."""
+        user_id = str(args.get("user_id") or ctx.get("user_id") or "guest_01").strip() or "guest_01"
+        course_id = str(args.get("course_id") or ctx.get("course_id") or "").strip()
+        milestone_id = str(args.get("milestone_id") or "").strip()
+        language = str(args.get("language") or ctx.get("language") or "vi").strip()
+
+        if not course_id and self.graph_db is not None and ctx.get("target_file"):
+            tf = str(ctx.get("target_file") or "").strip()
+            if tf.startswith("course::"):
+                course_id = tf[len("course::"):].strip()
+            elif hasattr(self.graph_db, "find_course_by_doc"):
+                try:
+                    found = self.graph_db.find_course_by_doc(tf)
+                    if isinstance(found, dict):
+                        course_id = str(found.get("course_id") or "").strip()
+                except Exception:
+                    pass
+
+        if not course_id:
+            return {
+                "ok": False,
+                "tool": "inspect_project_studio",
+                "read_only": True,
+                "error": "No active course_id available to inspect Project Studio.",
+            }
+
+        raw_ps: Optional[Dict[str, Any]] = None
+        if callable(self.project_inspector_fn):
+            try:
+                raw_ps = self.project_inspector_fn(
+                    user_id=user_id,
+                    course_id=course_id,
+                    milestone_id=milestone_id,
+                    language=language,
+                )
+            except Exception as exc:
+                return {"ok": False, "tool": "inspect_project_studio", "read_only": True, "error": str(exc)}
+        elif self.graph_db is not None and hasattr(self.graph_db, "get_course"):
+            try:
+                course = self.graph_db.get_course(course_id)
+                if isinstance(course, dict):
+                    p_states = course.get("project_states")
+                    if isinstance(p_states, dict) and isinstance(p_states.get(user_id), dict):
+                        raw_ps = p_states[user_id]
+                    elif isinstance(course.get("project_state"), dict):
+                        raw_ps = course["project_state"]
+            except Exception as exc:
+                return {"ok": False, "tool": "inspect_project_studio", "read_only": True, "error": str(exc)}
+
+        if not isinstance(raw_ps, dict):
+            return {
+                "ok": True,
+                "tool": "inspect_project_studio",
+                "read_only": True,
+                "course_id": course_id,
+                "enabled": False,
+                "frozen": False,
+                "has_workspace": False,
+            }
+
+        ws = raw_ps.get("workspace") if isinstance(raw_ps.get("workspace"), dict) else None
+        if not ws:
+            return {
+                "ok": True,
+                "tool": "inspect_project_studio",
+                "read_only": True,
+                "course_id": course_id,
+                "enabled": bool(raw_ps.get("enabled", False)),
+                "frozen": bool(raw_ps.get("frozen", False)),
+                "has_workspace": False,
+            }
+
+        milestones = [m for m in (ws.get("milestones") or []) if isinstance(m, dict)]
+        target_ms = None
+        if milestone_id:
+            target_ms = next((m for m in milestones if str(m.get("milestone_id") or "") == milestone_id), None)
+        if target_ms is None and ws.get("active_milestone_id"):
+            target_ms = next((m for m in milestones if str(m.get("milestone_id") or "") == str(ws.get("active_milestone_id"))), None)
+        if target_ms is None and milestones:
+            target_ms = milestones[0]
+
+        active_ms_summary: Optional[Dict[str, Any]] = None
+        if isinstance(target_ms, dict):
+            delivs = [d for d in (target_ms.get("deliverables") or []) if isinstance(d, dict)]
+            first_deliv = delivs[0] if delivs else {}
+            draft_text = str(first_deliv.get("draft_content") or "")
+            revs = [r for r in (target_ms.get("revisions") or []) if isinstance(r, dict)]
+            latest_rev = revs[-1] if revs else None
+            latest_rev_summary = None
+            if isinstance(latest_rev, dict):
+                crit_results = [c for c in (latest_rev.get("criteria_results") or []) if isinstance(c, dict)]
+                unmet = [
+                    {
+                        "criterion_index": c.get("criterion_index"),
+                        "criterion_text": str(c.get("criterion_text") or "")[:200],
+                        "status": c.get("status"),
+                        "feedback": str(c.get("feedback") or "")[:240],
+                    }
+                    for c in crit_results
+                    if str(c.get("status") or "").lower() != "met"
+                ]
+                latest_rev_summary = {
+                    "version": int(latest_rev.get("version") or len(revs)),
+                    "passed": bool(latest_rev.get("passed", False)),
+                    "unmet_criteria": unmet[:5],
+                    "socratic_hint": str(latest_rev.get("socratic_hint") or "")[:300],
+                }
+            active_ms_summary = {
+                "milestone_id": str(target_ms.get("milestone_id") or ""),
+                "title": str(target_ms.get("title") or ""),
+                "status": str(target_ms.get("status") or ""),
+                "linked_chapter": str(target_ms.get("linked_chapter") or ""),
+                "acceptance_criteria": [str(c) for c in (target_ms.get("acceptance_criteria") or [])][:6],
+                "draft_char_count": len(draft_text),
+                "draft_content": draft_text[:2000],
+                "citations_count": len(first_deliv.get("citations") or []),
+                "submission_count": len(revs),
+                "latest_revision": latest_rev_summary,
+            }
+
+        return {
+            "ok": True,
+            "tool": "inspect_project_studio",
+            "read_only": True,
+            "course_id": course_id,
+            "project_title": str(ws.get("title") or ""),
+            "enabled": bool(raw_ps.get("enabled", False)),
+            "frozen": bool(raw_ps.get("frozen", False)),
+            "discipline": str(ws.get("discipline") or ""),
+            "completion_percent": float(ws.get("completion_percent", 0.0) or 0.0),
+            "milestones_total": len(milestones),
+            "milestones_completed": sum(1 for m in milestones if str(m.get("status") or "") == "completed"),
+            "building_blocks_count": len(ws.get("building_blocks") or []),
+            "active_milestone": active_ms_summary,
+        }

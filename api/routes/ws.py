@@ -6,14 +6,17 @@ import json
 import logging
 import threading
 import time
+import uuid
 from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Tuple
 from fastapi import APIRouter, Depends, WebSocket, WebSocketDisconnect
 from starlette.concurrency import run_in_threadpool
 
+from api.demo_guard import BLOCKED_UI_OPS, is_demo_active
 from api.dependencies import get_learning_app
 from application.contracts import LessonRequest, QuestionRequest, ResumeLessonRequest
 from application.events import EventKind
 from application.facade import LearningApplication
+from config.settings import settings
 from core.i18n import normalize_lang, tr
 from core.schemas import (
     TelemetrySignal,
@@ -23,7 +26,7 @@ from core.schemas import (
     WorkspaceTelemetrySnapshot,
 )
 from runtime.protocols import coerce_text_content, parse_json_object
-from runtime.telemetry_observer import TelemetryObserver, _coerce_snapshot
+from runtime.telemetry_observer import TelemetryObserver, _coerce_snapshot, evaluate_proactive_gate
 from runtime.ui_action_bus import (
     BACKEND_MUTATING_TIER2_OPS,
     PendingUIActionStore,
@@ -68,6 +71,500 @@ _SESSION_AMBIENT_COPILOT: Dict[str, bool] = {}
 telemetry_observer = TelemetryObserver()
 _PENDING_UI_ACTIONS = PendingUIActionStore(ttl_seconds=300.0)
 _UI_ACTION_AUDIT: Dict[str, List[Dict[str, Any]]] = {}
+_SESSION_COLD_START_EMITTED: Dict[str, set[str]] = {}
+_SESSION_LAST_PROACTIVE_OFFER: Dict[str, Dict[str, Any]] = {}
+_SESSION_CONTINUATION_STATE: Dict[str, Dict[str, Any]] = {}
+
+_AFFIRMATIVE_PROACTIVE_REPLIES = frozenset({
+    "ok", "okay", "oke", "okie", "ừ", "ừm", "uh", "um", "vâng", "dạ", "được", "đồng ý",
+    "dạy đi", "dạy luôn", "dạy luôn đi", "giảng đi", "giảng luôn", "giảng luôn đi",
+    "mở đi", "mở luôn", "mở project đi", "xem project", "học tiếp", "bắt đầu đi", "bắt đầu luôn",
+    "yes", "yep", "yeah", "sure", "go ahead", "let's go", "lets go", "teach me", "start", "start lesson", "open it",
+})
+
+
+def _is_affirmative_proactive_reply(text: str) -> bool:
+    clean = " ".join(str(text or "").strip().lower().rstrip(".!~").split())
+    if not clean or "?" in clean or len(clean) > 48:
+        return False
+    return clean in _AFFIRMATIVE_PROACTIVE_REPLIES
+
+
+def _build_lobby_proactive_nudge(
+    facade: LearningApplication,
+    user_id: str,
+    lang: str,
+) -> Dict[str, Any]:
+    """0-token deterministic CPU ranker for proactive Main Lobby recommendations."""
+    courses: List[Dict[str, Any]] = []
+    if hasattr(facade, "list_courses"):
+        try:
+            courses = list(facade.list_courses(user_id=user_id, language=lang) or [])
+        except TypeError:
+            try:
+                courses = list(facade.list_courses(user_id=user_id) or [])
+            except Exception:
+                courses = []
+        except Exception:
+            courses = []
+
+    if not courses:
+        return {
+            "message": tr(
+                lang,
+                "Chào em! Sảnh học tập đang sẵn sàng — em muốn tải lên tài liệu đầu tiên để tạo môn học mới không?",
+                "Welcome! Your workspace is ready — would you like to upload your first study material to create a course?",
+            ),
+            "suggestions": [
+                tr(lang, "Tạo môn học đầu tiên", "Create my first course"),
+            ],
+            "action_chips": [
+                {
+                    "id": "lobby_upload",
+                    "label": tr(lang, "+ Tạo môn học mới", "+ New Course"),
+                    "ui_actions": [
+                        {
+                            "op": "open_upload_modal",
+                            "params": {"mode": "create_course"},
+                            "label": tr(lang, "Mở hộp thoại tạo môn học", "Open upload modal"),
+                            "reason": "lobby_empty_onboarding",
+                        }
+                    ],
+                }
+            ],
+            "regime": "COLD_START_STALL",
+        }
+
+    # Priority 1: Active Project with uncompleted milestone (prioritize unmet criteria or in-progress)
+    best_proj_course: Optional[Dict[str, Any]] = None
+    best_proj_ms: Optional[Dict[str, Any]] = None
+    best_proj_score = -1
+    for c in courses:
+        ps = c.get("project_state") if isinstance(c.get("project_state"), dict) else None
+        ws = ps.get("workspace") if isinstance(ps, dict) and isinstance(ps.get("workspace"), dict) else None
+        if not ps or not ps.get("enabled") or not ws:
+            continue
+        milestones = [m for m in (ws.get("milestones") or []) if isinstance(m, dict)]
+        pending_ms = [m for m in milestones if str(m.get("status") or "") != "completed"]
+        if not pending_ms:
+            continue
+        active_ms = next(
+            (m for m in pending_ms if str(m.get("milestone_id") or "") == str(ws.get("active_milestone_id") or "")),
+            pending_ms[0],
+        )
+        revs = [r for r in (active_ms.get("revisions") or []) if isinstance(r, dict)]
+        has_unmet = bool(revs and not revs[-1].get("passed", False))
+        score = 100 if has_unmet else (70 if str(active_ms.get("status") or "") == "in_progress" else 40)
+        if score > best_proj_score:
+            best_proj_score = score
+            best_proj_course = c
+            best_proj_ms = active_ms
+
+    if best_proj_course is not None and best_proj_ms is not None:
+        cid = str(best_proj_course.get("course_id") or "")
+        ctitle = str(best_proj_course.get("title") or cid)
+        pws = best_proj_course["project_state"]["workspace"]
+        ptitle = str(pws.get("title") or "Project")
+        ms_title = str(best_proj_ms.get("title") or "Milestone 1")
+        msg = tr(
+            lang,
+            f'Dự án "{ptitle}" (môn {ctitle}) đang dở ở cột mốc "{ms_title}" — mình mở thẳng vào Project Studio hoàn thiện nốt nhé?',
+            f'Your project "{ptitle}" ({ctitle}) has an active milestone "{ms_title}" — want to jump straight into Project Studio to continue?',
+        )
+        return {
+            "message": msg,
+            "suggestions": [
+                tr(lang, f"Mở tiếp Project môn {ctitle}", f"Continue {ctitle} Project"),
+                tr(lang, "Xem tổng quan tất cả Dự án", "View all Projects"),
+            ],
+            "action_chips": [
+                {
+                    "id": f"lobby_proj_{cid}",
+                    "label": tr(lang, f"📂 Mở tiếp Project: {ctitle}", f"📂 Continue Project: {ctitle}"),
+                    "ui_actions": [
+                        {
+                            "op": "select_course",
+                            "params": {"course_id": cid, "open_tab": "project"},
+                            "label": tr(lang, f"Mở Project môn {ctitle}", f"Open {ctitle} Project"),
+                            "reason": "lobby_proactive_project",
+                        }
+                    ],
+                },
+                {
+                    "id": "lobby_all_projects",
+                    "label": tr(lang, "📋 Xem tất cả Dự án", "📋 View All Projects"),
+                    "ui_actions": [
+                        {
+                            "op": "switch_hub_view",
+                            "params": {"view": "projects"},
+                            "label": tr(lang, "Mở danh sách Dự án", "Open Projects Portfolio"),
+                            "reason": "lobby_proactive_portfolio",
+                        }
+                    ],
+                },
+            ],
+            "regime": "COLD_START_STALL",
+        }
+
+    # Priority 2: Parked lesson or FSRS due cards
+    parked_course = next((c for c in courses if isinstance(c.get("active_parked"), dict) and c["active_parked"].get("section")), None)
+    due_course = max(courses, key=lambda c: int(c.get("due_count", 0) or 0), default=None)
+    if parked_course is not None:
+        cid = str(parked_course.get("course_id") or "")
+        ctitle = str(parked_course.get("title") or cid)
+        psec = str(parked_course["active_parked"].get("section") or "")
+        msg = tr(
+            lang,
+            f'Môn "{ctitle}" đang tạm dừng ở mục "{psec}" — mình vào học tiếp luôn nhé?',
+            f'Your course "{ctitle}" has a paused lesson on "{psec}" — ready to pick up right where you left off?',
+        )
+        return {
+            "message": msg,
+            "suggestions": [tr(lang, f"Học tiếp {ctitle}", f"Resume {ctitle}")],
+            "action_chips": [
+                {
+                    "id": f"lobby_resume_{cid}",
+                    "label": tr(lang, f"▶ Học tiếp: {ctitle}", f"▶ Resume: {ctitle}"),
+                    "ui_actions": [
+                        {
+                            "op": "select_course",
+                            "params": {"course_id": cid},
+                            "label": tr(lang, f"Mở môn {ctitle}", f"Open {ctitle}"),
+                            "reason": "lobby_proactive_parked",
+                        }
+                    ],
+                }
+            ],
+            "regime": "COLD_START_STALL",
+        }
+
+    if due_course is not None and int(due_course.get("due_count", 0) or 0) > 0:
+        cid = str(due_course.get("course_id") or "")
+        ctitle = str(due_course.get("title") or cid)
+        due_n = int(due_course.get("due_count", 0) or 0)
+        msg = tr(
+            lang,
+            f'Môn "{ctitle}" đang có {due_n} thẻ ghi nhớ FSRS đến hạn ôn — mình ôn nhanh vài phút cho chắc kiến thức nhé?',
+            f'"{ctitle}" has {due_n} FSRS review cards due — want a quick refresher before diving into new material?',
+        )
+        return {
+            "message": msg,
+            "suggestions": [tr(lang, f"Ôn {due_n} thẻ môn {ctitle}", f"Review {due_n} due cards in {ctitle}")],
+            "action_chips": [
+                {
+                    "id": f"lobby_fsrs_{cid}",
+                    "label": tr(lang, f"🧠 Ôn {due_n} thẻ: {ctitle}", f"🧠 Review {due_n} cards: {ctitle}"),
+                    "ui_actions": [
+                        {
+                            "op": "open_fsrs_review",
+                            "params": {"course_id": cid},
+                            "label": tr(lang, f"Mở ôn tập FSRS môn {ctitle}", f"Open FSRS review for {ctitle}"),
+                            "reason": "lobby_proactive_fsrs",
+                        }
+                    ],
+                }
+            ],
+            "regime": "COLD_START_STALL",
+        }
+
+    # Priority 3: Lowest mastery course
+    target_c = min(courses, key=lambda c: float((c.get("progress") or {}).get("percent", 0.0) or 0.0))
+    cid = str(target_c.get("course_id") or "")
+    ctitle = str(target_c.get("title") or cid)
+    pct = int(round(float((target_c.get("progress") or {}).get("percent", 0.0) or 0.0)))
+    msg = tr(
+        lang,
+        f'Môn "{ctitle}" hiện đạt {pct}% — hôm nay mình bắt đầu học tiếp môn này hoặc mở Dự án thực hành nhé?',
+        f'"{ctitle}" is currently at {pct}% — would you like to jump into this course or check its Project today?',
+    )
+    return {
+        "message": msg,
+        "suggestions": [tr(lang, f"Vào học môn {ctitle}", f"Open {ctitle}")],
+        "action_chips": [
+            {
+                "id": f"lobby_open_{cid}",
+                "label": tr(lang, f"▶ Vào môn: {ctitle}", f"▶ Open: {ctitle}"),
+                "ui_actions": [
+                    {
+                        "op": "select_course",
+                        "params": {"course_id": cid},
+                        "label": tr(lang, f"Mở môn {ctitle}", f"Open {ctitle}"),
+                        "reason": "lobby_proactive_course",
+                    }
+                ],
+            }
+        ],
+        "regime": "COLD_START_STALL",
+    }
+
+
+def _build_course_cold_start_nudge(
+    facade: LearningApplication,
+    payload: Dict[str, Any],
+    lang: str,
+    telemetry: Optional[Mapping[str, Any]] = None,
+) -> Dict[str, Any]:
+    """0-token course-wide proactive check-in (Course Main Trunk & Section Pop).
+
+    Mirrors the Main Lobby Advisor's priority order at the course level:
+      1. Parked Section Pop (paused lesson in this course)
+      2. Active uncompleted Project Milestone in this course
+      3. Due FSRS flashcards in this course
+      4. Next uncompleted section in the course syllabus (or current section)
+    """
+    user_id = str(payload.get("user_id") or "guest_01").strip() or "guest_01"
+    course_id = _resolve_ws_course_id(facade, payload)
+    target_section = str(payload.get("target_section") or (telemetry or {}).get("section_name") or "").strip()
+    course_view_mode = str(payload.get("course_view_mode") or (telemetry or {}).get("course_view_mode") or "").strip().lower()
+    lesson_tel = (telemetry or {}).get("lesson") if isinstance((telemetry or {}).get("lesson"), Mapping) else {}
+    has_parked = bool(lesson_tel.get("has_active_session"))
+    proj_enabled = bool((telemetry or {}).get("project_enabled"))
+    proj_title = str((telemetry or {}).get("project_title") or "").strip()
+
+    parked_sec = ""
+    parked_step_label = ""
+    active_ms: Optional[Dict[str, Any]] = None
+    done_ms_count = 0
+    total_ms_count = 0
+    next_unlearned_sec = ""
+    due_count = 0
+
+    if course_id and hasattr(facade, "get_course_syllabus_view"):
+        try:
+            syl = facade.get_course_syllabus_view(
+                course_id,
+                user_id=user_id,
+                polish_with_llm=False,
+                language=lang,
+            )
+            if isinstance(syl, dict):
+                parked_list = [p for p in (syl.get("parked_sessions") or []) if isinstance(p, dict) and p.get("section")]
+                if parked_list:
+                    p0 = parked_list[0]
+                    parked_sec = str(p0.get("section") or "").strip()
+                    cur_s = int(p0.get("current_step_idx", 0) or 0) + 1
+                    tot_s = int(p0.get("total_steps", 0) or 0)
+                    if tot_s > 0:
+                        parked_step_label = f"{min(cur_s, tot_s)}/{tot_s}"
+                    has_parked = True
+
+                completed_secs = {
+                    str(h.get("from_section") or "").strip()
+                    for h in (syl.get("handovers") or [])
+                    if isinstance(h, dict) and str(h.get("from_section") or "").strip()
+                }
+                for sec_item in (syl.get("sections") or []):
+                    if not isinstance(sec_item, dict):
+                        continue
+                    sname = str(sec_item.get("section") or "").strip()
+                    if sname and sname not in completed_secs:
+                        next_unlearned_sec = sname
+                        break
+
+                p_state = syl.get("project_state") if isinstance(syl.get("project_state"), dict) else {}
+                ws_obj = p_state.get("workspace") if isinstance(p_state.get("workspace"), dict) else {}
+                if p_state.get("enabled") and not p_state.get("frozen") and ws_obj:
+                    proj_enabled = True
+                    proj_title = str(ws_obj.get("title") or proj_title).strip()
+                    ms_list = [m for m in (ws_obj.get("milestones") or []) if isinstance(m, dict)]
+                    total_ms_count = len(ms_list)
+                    done_ms_count = sum(1 for m in ms_list if str(m.get("status") or "") == "completed")
+                    uncompleted = [m for m in ms_list if str(m.get("status") or "") != "completed"]
+                    if uncompleted:
+                        act_id = str(ws_obj.get("active_milestone_id") or "")
+                        active_ms = next((m for m in uncompleted if str(m.get("milestone_id") or "") == act_id), uncompleted[0])
+        except Exception:
+            pass
+
+    if course_id and hasattr(facade, "get_due_flashcards"):
+        try:
+            due_cards = facade.get_due_flashcards(user_id=user_id, limit=20, course_id=course_id) or []
+            due_count = len(due_cards)
+        except Exception:
+            due_count = 0
+
+    recommended_sec = parked_sec or next_unlearned_sec or target_section
+    sec_label = recommended_sec or tr(lang, "mục hiện tại", "this section")
+
+    def _project_chip() -> Optional[Dict[str, Any]]:
+        if active_ms and active_ms.get("milestone_id"):
+            ms_idx = int(active_ms.get("order_index", 0) or 0) + 1
+            ms_title = str(active_ms.get("title") or f"M{ms_idx}").strip()
+            return {
+                "id": f"course_focus_ms_{active_ms['milestone_id']}",
+                "label": tr(lang, f"📂 Làm tiếp M{ms_idx}", f"📂 Continue M{ms_idx}"),
+                "ui_actions": [
+                    {
+                        "op": "focus_project_milestone",
+                        "params": {"milestone_id": str(active_ms["milestone_id"]), "switch_tab": True},
+                        "label": tr(lang, f"Mở cột mốc {ms_title}", f"Open milestone {ms_title}"),
+                        "reason": "course_cold_start_project_milestone",
+                    }
+                ],
+            }
+        if proj_enabled or proj_title:
+            return {
+                "id": "course_open_project",
+                "label": tr(lang, "📂 Xem Project", "📂 Open Project"),
+                "ui_actions": [
+                    {
+                        "op": "switch_omni_tab",
+                        "params": {"tab": "project"},
+                        "label": tr(lang, "Mở tab Project Studio", "Open Project Studio"),
+                        "reason": "course_cold_start_project",
+                    }
+                ],
+            }
+        return None
+
+    # Priority 1: Parked lesson Pop in this course
+    if has_parked and (parked_sec or target_section):
+        p_sec = parked_sec or target_section
+        step_suffix = f" ({parked_step_label})" if parked_step_label else ""
+        msg = tr(
+            lang,
+            f'Chào mừng em quay lại! Trong môn này mục "{p_sec}"{step_suffix} đang học dở — em muốn Thầy mở Bảng giảng tiếp từng bước luôn không?',
+            f'Welcome back! Your lesson on "{p_sec}"{step_suffix} is paused — want me to resume Step-by-Step on the Board now?',
+        )
+        primary_action = (
+            {
+                "op": "start_lesson",
+                "params": {"section": p_sec},
+                "label": tr(lang, f"Tiếp tục bài giảng: {p_sec}", f"Resume lesson: {p_sec}"),
+                "reason": "course_cold_start_resume_parked",
+            }
+            if (parked_sec and course_view_mode == "course")
+            else {
+                "op": "resume_lesson",
+                "params": {"action": "continue"},
+                "label": tr(lang, f"Tiếp tục bài giảng: {p_sec}", f"Resume lesson: {p_sec}"),
+                "reason": "course_cold_start_resume",
+            }
+        )
+        chips: List[Dict[str, Any]] = [
+            {
+                "id": "course_start_lesson",
+                "label": tr(lang, f"▶ Học tiếp: {p_sec}", f"▶ Resume: {p_sec}"),
+                "ui_actions": [primary_action],
+            }
+        ]
+        p_chip = _project_chip()
+        if p_chip:
+            chips.append(p_chip)
+        return {
+            "message": msg,
+            "suggestions": [c["label"] for c in chips],
+            "action_chips": chips,
+            "regime": "COLD_START_STALL",
+        }
+
+    # Priority 2 (on Course Main Trunk): Active uncompleted Project Milestone
+    if course_view_mode == "course" and active_ms and total_ms_count > 0 and done_ms_count < total_ms_count:
+        ms_idx = int(active_ms.get("order_index", 0) or 0) + 1
+        ms_title = str(active_ms.get("title") or f"M{ms_idx}").strip()
+        msg = tr(
+            lang,
+            f'Ở môn này, cột mốc Project M{ms_idx} ("{ms_title}") đang chờ hoàn thiện ({done_ms_count}/{total_ms_count} mốc) — em muốn vào Project làm tiếp hay học mục "{sec_label}" trên Bảng?',
+            f'In this course, Project Milestone M{ms_idx} ("{ms_title}") is ready to work on ({done_ms_count}/{total_ms_count} done) — want to open Project Studio or start "{sec_label}" on the Board?',
+        )
+        chips = []
+        p_chip = _project_chip()
+        if p_chip:
+            chips.append(p_chip)
+        chips.append(
+            {
+                "id": "course_start_lesson",
+                "label": tr(lang, f"▶ Dạy từng bước: {sec_label}", f"▶ Teach: {sec_label}"),
+                "ui_actions": [
+                    {
+                        "op": "start_lesson",
+                        "params": {"section": recommended_sec} if recommended_sec else {},
+                        "label": tr(lang, f"Bắt đầu giảng: {sec_label}", f"Start lesson: {sec_label}"),
+                        "reason": "course_cold_start_teach",
+                    }
+                ],
+            }
+        )
+        return {
+            "message": msg,
+            "suggestions": [c["label"] for c in chips],
+            "action_chips": chips,
+            "regime": "COLD_START_STALL",
+        }
+
+    # Priority 3 (on Course Main Trunk): Course FSRS due cards
+    if course_view_mode == "course" and due_count > 0:
+        msg = tr(
+            lang,
+            f'Môn này đang có {due_count} thẻ FSRS đến hạn ôn — mình ôn nhanh vài phút cho chắc kiến thức, hoặc vào thẳng mục "{sec_label}" nhé?',
+            f'This course has {due_count} FSRS cards due for review — want a quick refresher or jump into "{sec_label}"?',
+        )
+        chips = [
+            {
+                "id": "course_fsrs_review",
+                "label": tr(lang, f"🧠 Ôn {due_count} thẻ FSRS", f"🧠 Review {due_count} cards"),
+                "ui_actions": [
+                    {
+                        "op": "open_fsrs_review",
+                        "params": {"course_id": course_id},
+                        "label": tr(lang, "Mở ôn tập FSRS", "Open FSRS review"),
+                        "reason": "course_cold_start_fsrs",
+                    }
+                ],
+            },
+            {
+                "id": "course_start_lesson",
+                "label": tr(lang, f"▶ Dạy từng bước: {sec_label}", f"▶ Teach: {sec_label}"),
+                "ui_actions": [
+                    {
+                        "op": "start_lesson",
+                        "params": {"section": recommended_sec} if recommended_sec else {},
+                        "label": tr(lang, f"Bắt đầu giảng: {sec_label}", f"Start lesson: {sec_label}"),
+                        "reason": "course_cold_start_teach",
+                    }
+                ],
+            },
+        ]
+        return {
+            "message": msg,
+            "suggestions": [c["label"] for c in chips],
+            "action_chips": chips,
+            "regime": "COLD_START_STALL",
+        }
+
+    # Priority 4: Next uncompleted section in syllabus / current section
+    msg = tr(
+        lang,
+        f'Chào em! Mình bắt đầu bài giảng từng bước cho mục "{sec_label}" trên Bảng luôn nhé, hay em muốn ghé qua Project trước?',
+        f'Hi there! Shall we start a Step-by-Step lesson on "{sec_label}" on the Board, or check your Project first?',
+    )
+    primary_action = {
+        "op": "start_lesson",
+        "params": {"section": recommended_sec} if recommended_sec else {},
+        "label": tr(lang, f"Bắt đầu giảng: {sec_label}", f"Start lesson: {sec_label}"),
+        "reason": "course_cold_start_teach",
+    }
+    primary_chip_label = tr(lang, "▶ Dạy từng bước mục này", "▶ Teach Step-by-Step")
+
+    chips = [
+        {
+            "id": "course_start_lesson",
+            "label": primary_chip_label,
+            "ui_actions": [primary_action],
+        }
+    ]
+    p_chip = _project_chip()
+    if p_chip:
+        chips.append(p_chip)
+    return {
+        "message": msg,
+        "suggestions": [
+            primary_chip_label.replace("▶ ", ""),
+            tr(lang, "Xem Project của môn này", "Open this course's Project"),
+        ],
+        "action_chips": chips,
+        "regime": "COLD_START_STALL",
+    }
 
 
 class ConnectionManager:
@@ -252,7 +749,7 @@ def _is_session_streaming(session_id: str, active_stream_task: Optional[asyncio.
     )
 
 
-_TELEMETRY_SUBMODEL_KEYS = frozenset({"reader", "board", "graph", "quiz", "simulation", "lesson"})
+_TELEMETRY_SUBMODEL_KEYS = frozenset({"reader", "board", "graph", "quiz", "simulation", "lesson", "project_studio"})
 
 
 def _deep_merge_telemetry_dict(existing: Mapping[str, Any], patch: Mapping[str, Any]) -> Dict[str, Any]:
@@ -262,10 +759,16 @@ def _deep_merge_telemetry_dict(existing: Mapping[str, Any], patch: Mapping[str, 
             base_sub = merged.get(key)
             sub_merged = copy.deepcopy(dict(base_sub)) if isinstance(base_sub, Mapping) else {}
             for sub_k, sub_v in val.items():
-                if sub_v is not None or sub_k in {"score", "crop_box"}:
+                if sub_v is not None or sub_k in {
+                    "score",
+                    "crop_box",
+                    "active_milestone_id",
+                    "active_milestone_status",
+                    "active_deliverable_id",
+                }:
                     sub_merged[sub_k] = copy.deepcopy(sub_v)
             merged[key] = sub_merged
-        elif val is not None or key in {"discipline_category", "project_title"}:
+        elif val is not None or key in {"discipline_category", "project_title", "project_studio"}:
             merged[key] = copy.deepcopy(val)
     return merged
 
@@ -295,6 +798,7 @@ def _reset_course_scoped_telemetry_on_switch(
         out["project_enabled"] = False
         out["project_frozen"] = False
         out["project_title"] = None
+        out["project_studio"] = None
     return out
 
 
@@ -348,6 +852,7 @@ def _merge_session_telemetry(
                 effective_wt["project_enabled"] = False
                 effective_wt["project_frozen"] = False
                 effective_wt["project_title"] = None
+                effective_wt["project_studio"] = None
         else:
             effective_wt = {
                 k: (str(v or "").strip() if k == "course_id" else v)
@@ -443,6 +948,7 @@ async def _stream_application_events(
     send_lock: Optional[asyncio.Lock] = None,
     event_type: str = "LESSON_EVENT",
     session_user_id: str = "guest_01",
+    continuation_context: Optional[Dict[str, Any]] = None,
 ) -> None:
     """Stream ApplicationEvents over WebSocket incrementally using an asyncio Queue."""
     loop = asyncio.get_running_loop()
@@ -500,6 +1006,43 @@ async def _stream_application_events(
                     if reg_aid:
                         streamed_action_ids.add(reg_aid)
                     out_payload = registered
+                if (
+                    event_type == "CHAT_STREAM_EVENT"
+                    and isinstance(out_payload, dict)
+                    and out_payload.get("await_continuation") is True
+                    and isinstance(continuation_context, dict)
+                ):
+                    cur_hop = int(continuation_context.get("hop_count", 0) or 0)
+                    max_hops = min(3, max(1, int(continuation_context.get("max_hops", 3) or 3)))
+                    op_name = str(out_payload.get("op") or "").strip().lower()
+                    target_sig = f"{op_name}::{json.dumps(out_payload.get('params') or {}, sort_keys=True, ensure_ascii=False)}"
+                    seen_ops = set(continuation_context.get("seen_ops") or set())
+                    if (
+                        cur_hop < max_hops
+                        and op_name not in {"start_lesson", "resume_lesson", "restart_lesson"}
+                        and target_sig not in seen_ops
+                    ):
+                        turn_id = str(continuation_context.get("turn_id") or f"turn_{uuid.uuid4().hex[:8]}")
+                        out_payload["continuation_turn_id"] = turn_id
+                        out_payload["hop_index"] = cur_hop + 1
+                        out_payload["max_hops"] = max_hops
+                        seen_ops.add(target_sig)
+                        _SESSION_CONTINUATION_STATE[session_id] = {
+                            "turn_id": turn_id,
+                            "action_id": str(out_payload.get("action_id") or ""),
+                            "hop_count": cur_hop + 1,
+                            "max_hops": max_hops,
+                            "seen_ops": seen_ops,
+                            "original_query": str(continuation_context.get("original_query") or ""),
+                            "user_id": resolved_uid,
+                            "target_file": str(continuation_context.get("target_file") or ""),
+                            "target_section": str(continuation_context.get("target_section") or ""),
+                            "course_id": str(continuation_context.get("course_id") or ""),
+                            "language": str(continuation_context.get("language") or ""),
+                            "cancelled": False,
+                        }
+                    else:
+                        out_payload["await_continuation"] = False
             elif value.kind == EventKind.FINAL and isinstance(value.payload, Mapping) and isinstance(value.payload.get("ui_actions"), list):
                 registered_list: List[Dict[str, Any]] = []
                 for raw_ua in value.payload["ui_actions"]:
@@ -583,6 +1126,8 @@ async def websocket_session_endpoint(
             await asyncio.wait({stream_to_wait})
         async with confirm_exec_lock:
             try:
+                if is_demo_active(websocket.headers) and entry_action.op in BLOCKED_UI_OPS:
+                    raise PermissionError(f"'{entry_action.op}' is disabled in the public demo")
                 exec_res = await run_in_threadpool(
                     execute_confirmed_ui_action,
                     entry_action,
@@ -666,28 +1211,107 @@ async def websocket_session_endpoint(
             if str(payload.get("user_id") or "").strip():
                 session_user_id = str(payload["user_id"]).strip()
 
-            # 1. Telemetry: Learner is idle -> dynamic context-aware Socratic nudge (+ >=90s Sleep-Time trigger)
+            # 1. Telemetry: Learner is idle -> 0-token 3-regime gate + Lobby/Course cold-start + >=90s Sleep-Time
             if msg_type == "PING_IDLE":
                 idle_seconds = int(payload.get("idleSeconds", 20) or 20)
                 idle_file = str(payload.get("target_file") or "").strip()
                 idle_sec = str(payload.get("target_section") or "").strip()
-                idle_user = str(payload.get("user_id") or "guest_01").strip()
-                if idle_file:
+                idle_cid = _resolve_ws_course_id(facade, payload)
+                idle_user = str(payload.get("user_id") or session_user_id or "guest_01").strip() or "guest_01"
+                idle_reason = str(payload.get("reason") or "").strip().lower()
+                idle_lang = normalize_lang(
+                    str(payload.get("language") or "").strip()
+                    or (facade.get_user_language(idle_user) if hasattr(facade, "get_user_language") else "vi")
+                )
+                if idle_file or idle_cid:
                     _SESSION_CONTEXTS[session_id] = {
                         "user_id": idle_user,
                         "target_file": idle_file,
                         "target_section": idle_sec,
+                        "course_id": idle_cid,
                     }
                 if idle_seconds >= 90 and idle_file and hasattr(facade, "trigger_sleep_consolidation"):
                     facade.trigger_sleep_consolidation(idle_user, idle_file, idle_sec, reason="idle_90s")
-                nudge = await run_in_threadpool(_build_proactive_nudge, facade, payload)
+
+                # Reconsider-Before-Execute: suppress proactive nudge if currently streaming or learner is in flow
+                if _is_session_streaming(session_id, active_stream_task) and idle_reason in {"lobby_cold_start", "course_cold_start", "wheel_spinning"}:
+                    continue
+
+                latest_tel = _SESSION_TELEMETRY.get(session_id) or {}
+                scope_key = f"course:{idle_cid or idle_file}" if (idle_cid or idle_file) else "lobby"
+                emitted_scopes = _SESSION_COLD_START_EMITTED.setdefault(session_id, set())
+
+                # Reset opposite scope so returning to lobby or entering another course gets 1 fresh welcome
+                if scope_key == "lobby":
+                    emitted_scopes.difference_update({s for s in emitted_scopes if s.startswith("course:")})
+                else:
+                    emitted_scopes.discard("lobby")
+
+                if idle_reason in {"lobby_cold_start", "course_cold_start", "wheel_spinning"}:
+                    gate = evaluate_proactive_gate(
+                        dwell_ms=float(idle_seconds) * 1000.0,
+                        interaction_count=int(payload.get("interaction_count", 0) or 0),
+                        draft_velocity_cpm=float(payload.get("draft_velocity_cpm", 0.0) or 0.0),
+                        draft_delta_60s=int(payload.get("draft_delta_60s", 0) or 0),
+                        tab_switches_60s=int(payload.get("tab_switches_60s", 0) or 0),
+                        submission_count=int((latest_tel.get("project_studio") or {}).get("submission_count", 0) or 0),
+                        unmet_criteria_count=int((latest_tel.get("project_studio") or {}).get("unmet_criteria_count", 0) or 0),
+                        is_drawing=bool((latest_tel.get("board") or {}).get("drawing_mode", False)),
+                        is_chat_composing=bool(payload.get("is_chat_composing", False)),
+                        lesson_active=bool((latest_tel.get("lesson") or {}).get("has_active_session", False) and str((latest_tel.get("lesson") or {}).get("status", "")).upper() == "ACTIVE"),
+                        cold_start_already_emitted=(scope_key in emitted_scopes),
+                    )
+                    if gate["decision"] == "SILENT":
+                        continue
+                    if gate["decision"] == "TRIGGER_COLD_START":
+                        emitted_scopes.add(scope_key)
+                        if scope_key == "lobby":
+                            nudge = await run_in_threadpool(_build_lobby_proactive_nudge, facade, idle_user, idle_lang)
+                        else:
+                            nudge = await run_in_threadpool(_build_course_cold_start_nudge, facade, payload, idle_lang, latest_tel)
+                    else:
+                        nudge = await run_in_threadpool(_build_proactive_nudge, facade, payload)
+                        nudge["regime"] = gate["regime"]
+                elif scope_key == "lobby":
+                    if scope_key in emitted_scopes:
+                        continue
+                    emitted_scopes.add(scope_key)
+                    nudge = await run_in_threadpool(_build_lobby_proactive_nudge, facade, idle_user, idle_lang)
+                else:
+                    nudge = await run_in_threadpool(_build_proactive_nudge, facade, payload)
+
+                raw_chips = nudge.get("action_chips") if isinstance(nudge.get("action_chips"), list) else []
+                norm_chips: List[Dict[str, Any]] = []
+                first_offer_actions: List[Dict[str, Any]] = []
+                for ch in raw_chips:
+                    if not isinstance(ch, dict):
+                        continue
+                    ch_actions: List[Dict[str, Any]] = []
+                    for ua in (ch.get("ui_actions") or []):
+                        norm_ua = _normalize_ws_ui_action(session_id, ua)
+                        if norm_ua is not None:
+                            ch_actions.append(norm_ua)
+                    if ch_actions and not first_offer_actions:
+                        first_offer_actions = list(ch_actions)
+                    norm_chips.append({**ch, "ui_actions": ch_actions})
+
+                if first_offer_actions:
+                    _SESSION_LAST_PROACTIVE_OFFER[session_id] = {
+                        "ui_actions": first_offer_actions,
+                        "scope": scope_key,
+                        "created_at": time.time(),
+                    }
+
                 await _send_json_locked(websocket, send_lock, {
                     "type": "PROACTIVE_NUDGE",
                     "session_id": session_id,
                     "payload": {
                         "message": nudge["message"],
                         "idleSeconds": idle_seconds,
-                        "suggestions": nudge["suggestions"],
+                        "suggestions": nudge.get("suggestions") or [],
+                        "action_chips": norm_chips,
+                        "regime": nudge.get("regime", "IDLE_NUDGE"),
+                        "scope": scope_key,
                     },
                 })
 
@@ -857,6 +1481,45 @@ async def websocket_session_endpoint(
 
                 try:
                     await stop_active_stream()
+                    _SESSION_CONTINUATION_STATE.pop(session_id, None)
+                    # Fast conversational consent for a recent proactive offer (e.g. "ok" / "dạy đi" / "mở đi")
+                    last_offer = _SESSION_LAST_PROACTIVE_OFFER.get(session_id)
+                    if (
+                        isinstance(last_offer, dict)
+                        and (time.time() - float(last_offer.get("created_at", 0.0) or 0.0)) <= 180.0
+                        and _is_affirmative_proactive_reply(query)
+                        and isinstance(last_offer.get("ui_actions"), list)
+                        and last_offer["ui_actions"]
+                    ):
+                        _SESSION_LAST_PROACTIVE_OFFER.pop(session_id, None)
+                        offer_lang = normalize_lang(
+                            str(payload.get("language") or "").strip()
+                            or (facade.get_user_language(session_user_id) if hasattr(facade, "get_user_language") else "vi")
+                        )
+                        offer_actions = list(last_offer["ui_actions"])
+                        for oa in offer_actions:
+                            await _send_json_locked(websocket, send_lock, {
+                                "type": "UI_ACTION",
+                                "session_id": session_id,
+                                "payload": oa,
+                            })
+                        ack_text = tr(
+                            offer_lang,
+                            "Tuyệt vời, Thầy mở ngay cho em nhé!",
+                            "Great, launching that for you right now!",
+                        )
+                        await _send_json_locked(websocket, send_lock, {
+                            "type": "CHAT_STREAM_EVENT",
+                            "session_id": session_id,
+                            "payload": {
+                                "kind": "final",
+                                "content": ack_text,
+                                "message": "",
+                                "agent_name": "professor",
+                                "payload": {"ui_actions": offer_actions},
+                            },
+                        })
+                        continue
                     merged_widget_state = dict(_SESSION_WIDGET_STATES.get(session_id, {}))
                     if isinstance(payload.get("widget_state"), dict):
                         merged_widget_state.update(payload["widget_state"])
@@ -918,6 +1581,17 @@ async def websocket_session_endpoint(
                             send_lock=send_lock,
                             event_type="CHAT_STREAM_EVENT",
                             session_user_id=str(req.user_id or session_user_id),
+                            continuation_context={
+                                "turn_id": f"turn_{uuid.uuid4().hex[:8]}",
+                                "hop_count": 0,
+                                "max_hops": 3,
+                                "seen_ops": set(),
+                                "original_query": query,
+                                "target_file": str(req.target_file),
+                                "target_section": str(req.target_section),
+                                "course_id": str(req.course_id),
+                                "language": str(req.language),
+                            },
                         )
                     )
                 except Exception as stream_err:
@@ -1279,6 +1953,7 @@ async def websocket_session_endpoint(
                                     "quiz",
                                     "simulation",
                                     "lesson",
+                                    "project_studio",
                                     "active_tab",
                                     "depth_mode",
                                     "discipline_category",
@@ -1502,7 +2177,24 @@ async def websocket_session_endpoint(
                 else:
                     await _execute_confirmed_task(entry.action, confirm.user_id, None)
 
-            # 7.10 UI Action Execution / Undo Audit Event
+            # 7.9.5 Instant Human Barge-In (abort active autonomous UI continuation loop)
+            elif msg_type == "HUMAN_BARGE_IN":
+                barge_reason = str(payload.get("reason") or "human_barge_in").strip()
+                had_loop = session_id in _SESSION_CONTINUATION_STATE
+                _SESSION_CONTINUATION_STATE.pop(session_id, None)
+                await stop_active_stream()
+                await _send_json_locked(websocket, send_lock, {
+                    "type": "BARGE_IN_ACK",
+                    "session_id": session_id,
+                    "payload": {
+                        "cancelled": True,
+                        "had_active_loop": had_loop,
+                        "reason": barge_reason,
+                        "timestamp": time.time(),
+                    },
+                })
+
+            # 7.10 UI Action Execution / Undo Audit Event + Bounded Closed-Loop Continuation (K_max = 3)
             elif msg_type == "UI_ACTION_RESULT":
                 try:
                     result = UIActionResultPayload.model_validate(payload)
@@ -1513,6 +2205,13 @@ async def websocket_session_endpoint(
                         "payload": {"error": f"Invalid UI_ACTION_RESULT: {str(res_err)}"},
                     })
                     continue
+
+                if isinstance(result.workspace_telemetry, dict) and result.workspace_telemetry:
+                    _merge_session_telemetry(
+                        session_id,
+                        {"workspace_telemetry": result.workspace_telemetry},
+                        resolved_course_id=str(result.workspace_telemetry.get("course_id") or ""),
+                    )
 
                 audit_entry = {**result.model_dump(), "timestamp": time.time()}
                 _record_ui_action_audit(session_id, audit_entry)
@@ -1529,6 +2228,105 @@ async def websocket_session_endpoint(
                     "session_id": session_id,
                     "payload": result.model_dump(),
                 })
+
+                cont_state = _SESSION_CONTINUATION_STATE.get(session_id)
+                if result.status != "applied" or result.barge_in:
+                    _SESSION_CONTINUATION_STATE.pop(session_id, None)
+                    continue
+
+                if (
+                    isinstance(cont_state, dict)
+                    and not cont_state.get("cancelled")
+                    and str(cont_state.get("action_id") or "") == str(result.action_id)
+                    and int(cont_state.get("hop_count", 0) or 0) <= int(cont_state.get("max_hops", 3) or 3)
+                    and not _is_session_streaming(session_id, active_stream_task)
+                ):
+                    cur_hop = int(cont_state.get("hop_count", 1) or 1)
+                    max_hops = min(3, max(1, int(cont_state.get("max_hops", 3) or 3)))
+                    _SESSION_CONTINUATION_STATE.pop(session_id, None)
+                    settled_tel = copy.deepcopy(_SESSION_TELEMETRY.get(session_id, {}))
+                    cont_cid = str(settled_tel.get("course_id") or cont_state.get("course_id") or "").strip()
+                    cont_uid = str(result.user_id or cont_state.get("user_id") or session_user_id or "guest_01").strip()
+                    cont_lang = str(cont_state.get("language") or "").strip()
+
+                    project_inspect_block = ""
+                    if settled_tel.get("active_tab") == "project" and cont_cid and hasattr(facade, "get_project_studio_workspace"):
+                        try:
+                            p_res = await run_in_threadpool(
+                                facade.get_project_studio_workspace,
+                                cont_uid,
+                                cont_cid,
+                                language=cont_lang,
+                            )
+                            p_ws = p_res.get("workspace") if isinstance(p_res, dict) else None
+                            if isinstance(p_ws, dict):
+                                pms = [m for m in (p_ws.get("milestones") or []) if isinstance(m, dict)]
+                                ams = next(
+                                    (m for m in pms if str(m.get("milestone_id") or "") == str(p_ws.get("active_milestone_id") or "")),
+                                    pms[0] if pms else None,
+                                )
+                                if isinstance(ams, dict):
+                                    delivs = [d for d in (ams.get("deliverables") or []) if isinstance(d, dict)]
+                                    d0 = delivs[0] if delivs else {}
+                                    draft_snip = str(d0.get("draft_content") or "")[:1500]
+                                    revs = [r for r in (ams.get("revisions") or []) if isinstance(r, dict)]
+                                    lrev = revs[-1] if revs else {}
+                                    unmet_list = [
+                                        str(c.get("criterion_text") or "")[:160]
+                                        for c in (lrev.get("criteria_results") or [])
+                                        if isinstance(c, dict) and str(c.get("status") or "") != "met"
+                                    ]
+                                    project_inspect_block = (
+                                        f"\n[LIVE PROJECT STUDIO STATE — READ ONLY]\n"
+                                        f"Project: {p_ws.get('title', '')} | Milestone: {ams.get('title', '')} ({ams.get('status', '')})\n"
+                                        f"Acceptance Criteria: {json.dumps(ams.get('acceptance_criteria') or [], ensure_ascii=False)}\n"
+                                        f"Learner Draft ({len(draft_snip)} chars): {draft_snip or '(empty)'}\n"
+                                        f"Latest Revision Passed: {lrev.get('passed') if lrev else 'not_submitted'} | Unmet: {json.dumps(unmet_list, ensure_ascii=False)}\n"
+                                    )
+                        except Exception:
+                            project_inspect_block = ""
+
+                    stop_clause = (
+                        "This is the FINAL hop (hop 3/3): do NOT emit any further await_continuation UI_ACTION. Conclude with a concise Socratic stopping point."
+                        if cur_hop >= max_hops
+                        else f"Hop {cur_hop}/{max_hops}: You may emit at most one non-repeating scaffolding UI_ACTION (e.g., pin_project_building_block or highlight_project_criterion) and conclude with 1 Socratic question."
+                    )
+                    cont_query = (
+                        f"[CLOSED_LOOP_CONTINUATION hop={cur_hop}/{max_hops} after UI_ACTION '{result.op}' applied]\n"
+                        f"Original learner request: {cont_state.get('original_query', '')}\n"
+                        f"Settled active_tab={settled_tel.get('active_tab', '')} course_id={cont_cid}"
+                        f"{project_inspect_block}\n"
+                        f"{stop_clause} NEVER write or modify learner draft_content."
+                    )
+                    cont_req = QuestionRequest(
+                        user_id=cont_uid,
+                        query=cont_query,
+                        mode="AUTO_QA",
+                        target_file=str(cont_state.get("target_file") or ""),
+                        target_section=str(cont_state.get("target_section") or ""),
+                        course_id=cont_cid,
+                        language=cont_lang,
+                        workspace_telemetry=settled_tel,
+                    )
+                    cancel_ev = _CancelToken()
+                    _ACTIVE_LESSON_CANCELS[session_id] = cancel_ev
+                    active_stream_task = asyncio.create_task(
+                        _stream_application_events(
+                            websocket,
+                            session_id,
+                            lambda req=cont_req, cancel_ev=cancel_ev: facade.stream_ask(req, cancel_event=cancel_ev),
+                            "Failed to stream closed-loop continuation",
+                            send_lock=send_lock,
+                            event_type="CHAT_STREAM_EVENT",
+                            session_user_id=cont_uid,
+                            continuation_context={
+                                **cont_state,
+                                "hop_count": cur_hop,
+                                "max_hops": max_hops,
+                                "course_id": cont_cid,
+                            },
+                        )
+                    )
 
             # 8. Default ACK
             else:
@@ -1563,6 +2361,9 @@ async def websocket_session_endpoint(
         telemetry_observer.reset_session(session_id)
         _PENDING_UI_ACTIONS.clear_session(session_id)
         _UI_ACTION_AUDIT.pop(session_id, None)
+        _SESSION_COLD_START_EMITTED.pop(session_id, None)
+        _SESSION_LAST_PROACTIVE_OFFER.pop(session_id, None)
+        _SESSION_CONTINUATION_STATE.pop(session_id, None)
         for tk in [k for k in _SIM_COACHING_TRACKER if k[0] == session_id]:
             _SIM_COACHING_TRACKER.pop(tk, None)
         manager.disconnect(session_id)
@@ -1582,6 +2383,9 @@ async def websocket_session_endpoint(
         telemetry_observer.reset_session(session_id)
         _PENDING_UI_ACTIONS.clear_session(session_id)
         _UI_ACTION_AUDIT.pop(session_id, None)
+        _SESSION_COLD_START_EMITTED.pop(session_id, None)
+        _SESSION_LAST_PROACTIVE_OFFER.pop(session_id, None)
+        _SESSION_CONTINUATION_STATE.pop(session_id, None)
         for tk in [k for k in _SIM_COACHING_TRACKER if k[0] == session_id]:
             _SIM_COACHING_TRACKER.pop(tk, None)
         manager.disconnect(session_id)

@@ -1002,17 +1002,86 @@ def test_t2_f9_02_single_chapter_course_produces_single_milestone(api_client: An
     assert sel["workspace"]["milestones"][0]["linked_chapter"] == "Chapter 1: Solo"
 
 
-def test_t2_f9_03_stage3_project_studio_routes_strictly_404(api_client: Any) -> None:
-    assert api_client.get("/api/project-studio/workspaces").status_code == 404
-    assert api_client.post("/api/project-studio/sync", json={}).status_code == 404
-    assert api_client.post("/api/project-studio/deliverables", json={}).status_code == 404
+def test_t2_f9_03_stage3_project_studio_routes_mounted_and_guarded(api_client: Any) -> None:
+    assert api_client.get("/api/project-studio/workspaces").status_code == 400
+    assert (
+        api_client.get(
+            "/api/project-studio/workspaces",
+            params={"course_id": "nonexistent_course_xyz", "user_id": "guest_01"},
+        ).status_code
+        == 404
+    )
+    assert api_client.post("/api/project-studio/sync", json={}).status_code == 422
+    assert api_client.post("/api/project-studio/sync", json={"course_id": "   "}).status_code == 400
+    assert api_client.post("/api/project-studio/sync", json={"course_id": "nonexistent_course_xyz"}).status_code == 404
+    assert (
+        api_client.post(
+            "/api/project-studio/sync",
+            json={"course_id": "nonexistent_course_xyz", "actor": "tutor"},
+        ).status_code
+        == 403
+    )
+    assert (
+        api_client.put(
+            "/api/project-studio/draft",
+            json={
+                "course_id": "nonexistent_course_xyz",
+                "milestone_id": "m1",
+                "deliverable_id": "d1",
+                "draft_content": "Tutor draft",
+                "actor": "tutor",
+            },
+        ).status_code
+        == 403
+    )
+    assert api_client.post("/api/project-studio/deliverables", json={}).status_code == 422
+    assert (
+        api_client.post(
+            "/api/project-studio/deliverables",
+            json={
+                "course_id": "nonexistent_course_xyz",
+                "milestone_id": "m1",
+                "deliverable_id": "d1",
+                "draft_content": "   ",
+            },
+        ).status_code
+        == 400
+    )
+    assert (
+        api_client.post(
+            "/api/project-studio/deliverables",
+            json={
+                "course_id": "nonexistent_course_xyz",
+                "milestone_id": "m1",
+                "deliverable_id": "d1",
+                "draft_content": "Tutor submission",
+                "actor": "tutor",
+            },
+        ).status_code
+        == 403
+    )
 
 
-def test_t2_f9_04_stage3_project_studio_component_names_absent() -> None:
+def test_t2_f9_04_stage3_project_studio_present_and_stage4_absent() -> None:
     studio_files = [
         p.name for p in (FRONTEND_DIR / "components").rglob("*.tsx") if "projectstudio" in p.name.lower()
     ]
-    assert studio_files == []
+    assert "ProjectStudioPanel.tsx" in studio_files
+    panel_text = (FRONTEND_DIR / "components" / "canvas" / "ProjectStudioPanel.tsx").read_text(encoding="utf-8")
+    for testid in (
+        "project-studio-panel",
+        "project-milestone-rail",
+        "project-deliverable-workspace",
+        "project-building-blocks-tray",
+        "project-rubric-review",
+        "project-export-md-btn",
+    ):
+        assert testid in panel_text
+
+    workbench_files = [
+        p.name for p in (FRONTEND_DIR / "components").rglob("*.tsx") if "codeworkbench" in p.name.lower()
+    ]
+    assert workbench_files == []
 
 
 def test_t2_f9_05_stage4_code_workbench_routes_strictly_404(api_client: Any) -> None:
@@ -1154,7 +1223,14 @@ def test_t2_f10_05_partial_chapter_completion_does_not_prematurely_complete_mile
 
 
 def test_t2_f11_01_unknown_course_ui_action_op_dropped_safely() -> None:
-    for forbidden in ("open_project_studio", "submit_deliverable", "run_symbolic_dry_run", "hack_course_mode"):
+    for forbidden in (
+        "open_project_studio",
+        "submit_deliverable",
+        "write_project_draft",
+        "complete_project_milestone",
+        "run_symbolic_dry_run",
+        "hack_course_mode",
+    ):
         assert normalize_ui_action({"op": forbidden, "params": {}}) is None
 
 

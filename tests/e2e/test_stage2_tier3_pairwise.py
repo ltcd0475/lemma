@@ -306,6 +306,14 @@ def test_t3_03_f4_f9_f11_course_inheritance_second_doc_milestones_and_ui_action_
         events = _collect_stream_events(ws)
         actions = _extract_ui_actions(events)
         assert [a["op"] for a in actions] == ["set_depth_mode", "set_course_discipline"]
+        def _recv_ack() -> Dict[str, Any]:
+            for _ in range(20):
+                msg = json.loads(ws.recv(timeout=5))
+                if msg.get("type") == "INGESTION_PROGRESS":
+                    continue
+                return msg
+            raise AssertionError("Timed out waiting for UI_ACTION_RESULT_ACK")
+
         for act in actions:
             ws.send(
                 json.dumps(
@@ -315,7 +323,7 @@ def test_t3_03_f4_f9_f11_course_inheritance_second_doc_milestones_and_ui_action_
                     }
                 )
             )
-            assert json.loads(ws.recv(timeout=5))["type"] == "UI_ACTION_RESULT_ACK"
+            assert _recv_ack()["type"] == "UI_ACTION_RESULT_ACK"
         for act in reversed(actions):
             ws.send(
                 json.dumps(
@@ -325,7 +333,7 @@ def test_t3_03_f4_f9_f11_course_inheritance_second_doc_milestones_and_ui_action_
                     }
                 )
             )
-            assert json.loads(ws.recv(timeout=5))["type"] == "UI_ACTION_RESULT_ACK"
+            assert _recv_ack()["type"] == "UI_ACTION_RESULT_ACK"
 
     proj_after = api_client.get(f"/api/courses/{cid}/project", params={"user_id": "guest_01"}).json()
     assert [m["linked_chapter"] for m in proj_after["workspace"]["milestones"]] == [
@@ -588,7 +596,7 @@ def test_t3_10_f2_f4_second_doc_background_extraction_merges_into_course_graph(
     assert len(syl["table_of_contents"]) >= 2
 
 
-def test_t3_11_f6_f9_discipline_override_preserves_chapter_links_and_stage3_404(
+def test_t3_11_f6_f9_discipline_override_preserves_chapter_links_and_studio_sync(
     api_client: Any,
 ) -> None:
     d1 = _make_markdown_doc(
@@ -614,7 +622,23 @@ def test_t3_11_f6_f9_discipline_override_preserves_chapter_links_and_stage3_404(
 
     proj = api_client.get(f"/api/courses/{cid}/project", params={"user_id": "guest_01"}).json()
     assert [lk["chapter_name"] for lk in proj["chapter_links"]] == ["Chapter 1: One", "Chapter 2: Two"]
-    assert api_client.get("/api/project-studio/workspaces").status_code == 404
+    assert api_client.get("/api/project-studio/workspaces").status_code == 400
+    assert (
+        api_client.get(
+            "/api/project-studio/workspaces",
+            params={"course_id": "unknown_pairwise_xyz", "user_id": "guest_01"},
+        ).status_code
+        == 404
+    )
+    studio_resp = api_client.get(
+        "/api/project-studio/workspaces",
+        params={"course_id": cid, "user_id": "guest_01"},
+    )
+    assert studio_resp.status_code == 200
+    ws_data = studio_resp.json()["workspace"]
+    assert ws_data["discipline"] == "social_sciences"
+    assert [lk["chapter_name"] for lk in ws_data["chapter_links"]] == ["Chapter 1: One", "Chapter 2: Two"]
+    assert api_client.get("/api/code-workbench/sessions").status_code == 404
 
 
 def test_t3_12_f3_f7_f11_express_to_deep_via_tutor_updates_telemetry_and_lesson_depth(

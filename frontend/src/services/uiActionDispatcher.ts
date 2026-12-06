@@ -30,14 +30,23 @@ import type {
   StudioTheme,
 } from "../types/index.ts";
 import type { OmniBoardTab } from "../types/telemetry.ts";
-import { DISCIPLINE_CATEGORIES } from "../types/futureStages.ts";
+import {
+  DISCIPLINE_CATEGORIES,
+  PROJECT_BUILDING_BLOCK_KINDS,
+} from "../types/futureStages.ts";
 import type {
   DisciplineCategory,
+  ProjectBuildingBlock,
+  ProjectBuildingBlockKind,
   ProjectSelectionMode,
 } from "../types/futureStages.ts";
+import { truncateTelemetryText } from "../utils/workspaceTelemetry.ts";
 
 const VALID_DISCIPLINE_SET: ReadonlySet<string> = new Set(
   Object.values(DISCIPLINE_CATEGORIES)
+);
+const VALID_BLOCK_KIND_SET: ReadonlySet<string> = new Set(
+  Object.values(PROJECT_BUILDING_BLOCK_KINDS)
 );
 
 export const TIER1_OP_SET: ReadonlySet<UIActionOp> = new Set<UIActionOp>(
@@ -157,6 +166,14 @@ export interface UIActionLiveState {
   stepper_auto_play: boolean;
   stepper_speed: 1 | 1.5;
   stepper_frozen: boolean;
+  active_project_milestone_id?: string;
+  highlighted_project_criterion?: {
+    milestone_id: string;
+    criterion_index?: number | null;
+    criterion_text?: string;
+    socratic_question: string;
+  } | null;
+  project_building_blocks?: ProjectBuildingBlock[];
 }
 
 export interface UIActionPolicyDecision {
@@ -228,8 +245,10 @@ export interface UIActionHandlers {
   closeReader: () => void;
   selectCourse: (
     courseId: string,
-    preferredDocId?: string
+    preferredDocId?: string,
+    openTab?: OmniBoardTab
   ) => Promise<void> | void;
+  setHubViewMode?: (view: "courses" | "projects") => void;
   selectDocument: (docName: string) => void;
   selectUnifiedSyllabus: (courseId?: string) => Promise<void> | void;
   selectSection: (section: string) => void;
@@ -353,6 +372,27 @@ export interface UIActionHandlers {
     keyId: string,
     opts: { backendAlreadyExecuted: boolean }
   ) => Promise<void> | void;
+  focusProjectMilestone?: (opts: {
+    milestoneId: string;
+    switchTab: boolean;
+  }) => Promise<void> | void;
+  pinProjectBuildingBlock?: (opts: {
+    milestoneId?: string;
+    kind: ProjectBuildingBlockKind;
+    title: string;
+    content: string;
+    latex?: string;
+    diagramSpec?: string;
+    sectionRef?: string;
+    pageNumber?: number;
+    sourceFile?: string;
+  }) => Promise<string | void> | string | void;
+  highlightProjectCriterion?: (opts: {
+    milestoneId: string;
+    criterionIndex?: number;
+    criterionText?: string;
+    socraticQuestion: string;
+  }) => Promise<void> | void;
   // Optional undo-specific restoration helpers
   restoreBoardState?: (board: BoardStateData, activeItemId?: string) => void;
   restoreQuizState?: (opts: {
@@ -373,6 +413,12 @@ export interface UIActionHandlers {
     sections: SectionDetail[];
   }) => void;
   restoreCourseSearchQuery?: (query: string) => void;
+  restoreProjectBuildingBlocks?: (blocks: ProjectBuildingBlock[]) => void;
+  restoreProjectStudioActionState?: (opts: {
+    activeMilestoneId: string;
+    highlightedCriterion: UIActionLiveState["highlighted_project_criterion"];
+    buildingBlocks: ProjectBuildingBlock[];
+  }) => void;
 }
 
 export function deepCloneValue<T>(value: T): T {
@@ -535,8 +581,28 @@ export function createDefaultUIActionLiveState(
     stepper_auto_play: partial.stepper_auto_play ?? false,
     stepper_speed: partial.stepper_speed ?? 1,
     stepper_frozen: partial.stepper_frozen ?? false,
+    active_project_milestone_id: partial.active_project_milestone_id ?? "",
+    highlighted_project_criterion: partial.highlighted_project_criterion
+      ? deepCloneValue(partial.highlighted_project_criterion)
+      : null,
+    project_building_blocks: partial.project_building_blocks
+      ? deepCloneValue(partial.project_building_blocks)
+      : [],
   };
 }
+
+const STAGE3_PROJECT_OPS = new Set<string>([
+  "focus_project_milestone",
+  "pin_project_building_block",
+  "highlight_project_criterion",
+]);
+
+const STAGE3_FORBIDDEN_PARAM_KEYS = new Set<string>([
+  "draft_content",
+  "force_complete",
+  "status",
+  "is_verified",
+]);
 
 export function normalizeClientUIAction(raw: unknown): UIActionPayload | null {
   if (!isPlainRecord(raw)) return null;
@@ -551,7 +617,15 @@ export function normalizeClientUIAction(raw: unknown): UIActionPayload | null {
     typeof raw.action_id === "string" && raw.action_id.trim()
       ? raw.action_id.trim()
       : `uia_client_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
-  const params = isPlainRecord(raw.params) ? { ...raw.params } : {};
+  const rawParams = isPlainRecord(raw.params) ? { ...raw.params } : {};
+  const params: Record<string, unknown> = {};
+  const stripStage3Forbidden = STAGE3_PROJECT_OPS.has(op);
+  for (const [k, v] of Object.entries(rawParams)) {
+    if (stripStage3Forbidden && STAGE3_FORBIDDEN_PARAM_KEYS.has(k.trim().toLowerCase())) {
+      continue;
+    }
+    params[k] = v;
+  }
   const rawTier = raw.autonomy_tier;
   const autonomyTier: UIAutonomyTier = isTier2
     ? UI_AUTONOMY_TIERS.CONFIRM_REQUIRED
@@ -583,6 +657,21 @@ export function normalizeClientUIAction(raw: unknown): UIActionPayload | null {
       ? raw.target_summary.trim()
       : null;
 
+  const continuationTurnId =
+    typeof raw.continuation_turn_id === "string" && raw.continuation_turn_id.trim()
+      ? raw.continuation_turn_id.trim()
+      : null;
+  const hopIndex =
+    typeof raw.hop_index === "number" && Number.isFinite(raw.hop_index)
+      ? Math.max(0, Math.min(3, Math.trunc(raw.hop_index)))
+      : undefined;
+  const maxHops =
+    typeof raw.max_hops === "number" && Number.isFinite(raw.max_hops)
+      ? Math.max(1, Math.min(3, Math.trunc(raw.max_hops)))
+      : undefined;
+  const awaitContinuation =
+    typeof raw.await_continuation === "boolean" ? raw.await_continuation : undefined;
+
   return {
     action_id: rawId,
     op,
@@ -594,6 +683,10 @@ export function normalizeClientUIAction(raw: unknown): UIActionPayload | null {
     reason,
     confirmation_prompt: confirmationPrompt,
     target_summary: targetSummary,
+    ...(continuationTurnId ? { continuation_turn_id: continuationTurnId } : {}),
+    ...(hopIndex !== undefined ? { hop_index: hopIndex } : {}),
+    ...(maxHops !== undefined ? { max_hops: maxHops } : {}),
+    ...(awaitContinuation !== undefined ? { await_continuation: awaitContinuation } : {}),
   };
 }
 
@@ -956,6 +1049,13 @@ export function captureUIUndoSnapshot(
       stepper_auto_play: liveState.stepper_auto_play,
       stepper_speed: liveState.stepper_speed,
       stepper_frozen: liveState.stepper_frozen,
+      active_project_milestone_id: liveState.active_project_milestone_id ?? "",
+      highlighted_project_criterion: deepCloneValue(
+        liveState.highlighted_project_criterion ?? null
+      ),
+      project_building_blocks: deepCloneValue(
+        liveState.project_building_blocks ?? []
+      ),
       reader_highlight_box: deepCloneValue(
         liveState.reader.highlight_box ?? null
       ),
@@ -1049,6 +1149,7 @@ export function createUIActionCommandRegistry(
         rawTab === "simulation" ||
         rawTab === "graph" ||
         rawTab === "quiz" ||
+        rawTab === "project" ||
         rawTab === "scratchpad"
           ? rawTab
           : "scratchpad";
@@ -1452,12 +1553,21 @@ export function createUIActionCommandRegistry(
       const courseId =
         readRawStringParam(action.params, ["course_id"]) ?? "";
       const docId = readRawStringParam(action.params, ["doc_id"]);
+      const rawOpenTab = readStringParam(action.params, ["open_tab"]);
+      const openTab: OmniBoardTab | undefined =
+        rawOpenTab === "project" ||
+        rawOpenTab === "scratchpad" ||
+        rawOpenTab === "graph" ||
+        rawOpenTab === "quiz" ||
+        rawOpenTab === "simulation"
+          ? rawOpenTab
+          : undefined;
       liveState.course_id = courseId;
       syncTopLevelStage2ForCourseSwitch(liveState, prevCourseId, courseId);
       liveState.course_view_mode = "course";
-      liveState.active_omni_tab = "scratchpad";
+      liveState.active_omni_tab = openTab ?? "scratchpad";
       if (docId) liveState.document_name = docId;
-      return handlers.selectCourse(courseId, docId);
+      return handlers.selectCourse(courseId, docId, openTab);
     },
 
     // 14. select_document
@@ -2276,6 +2386,146 @@ export function createUIActionCommandRegistry(
         backendAlreadyExecuted: Boolean(ctx.backendAlreadyExecuted),
       });
     },
+
+    // 62. focus_project_milestone
+    focus_project_milestone: (action, liveState) => {
+      const milestoneId = readStringParam(action.params, ["milestone_id", "id"]);
+      if (!milestoneId) {
+        throw new Error("focus_project_milestone requires milestone_id");
+      }
+      const switchTab = readBooleanParam(action.params, ["switch_tab"]) ?? true;
+      liveState.active_project_milestone_id = milestoneId;
+      if (switchTab) {
+        if (liveState.time_travel_snapshot) {
+          handlers.exitTimeTravel();
+          liveState.time_travel_snapshot = null;
+        }
+        handlers.setActiveOmniTab("project");
+        liveState.active_omni_tab = "project";
+      }
+      return handlers.focusProjectMilestone?.({ milestoneId, switchTab });
+    },
+
+    // 63. pin_project_building_block
+    pin_project_building_block: (action, liveState) => {
+      const rawKind = readStringParam(
+        action.params,
+        ["kind"],
+        "excerpt"
+      ).toLowerCase();
+      if (!VALID_BLOCK_KIND_SET.has(rawKind)) {
+        throw new Error(`Unsupported project building block kind: ${rawKind}`);
+      }
+      const kind = rawKind as ProjectBuildingBlockKind;
+      const milestoneId =
+        readStringParam(action.params, ["milestone_id"]) || undefined;
+      const title = readStringParam(action.params, ["title"]);
+      const content = readStringParam(action.params, ["content", "text"]);
+      const latex = readStringParam(action.params, ["latex"]);
+      const diagramSpec = readStringParam(action.params, ["diagram_spec"]);
+      const sectionRef = readStringParam(action.params, ["section_ref"]);
+      const sourceFile = readStringParam(action.params, ["source_file"]);
+      const pageNumber = readFiniteNumberParam(action.params, ["page_number"]);
+      if (!title && !content && !latex && !diagramSpec) {
+        throw new Error(
+          "pin_project_building_block requires non-empty title or content"
+        );
+      }
+      const existingBlocks = liveState.project_building_blocks ?? [];
+      const normalizedPage =
+        pageNumber !== undefined ? Math.max(0, Math.trunc(pageNumber)) : null;
+      const block: ProjectBuildingBlock = {
+        block_id: `blk_${Date.now()}_${existingBlocks.length + 1}`,
+        milestone_id: milestoneId ?? null,
+        kind,
+        title:
+          title ||
+          truncateTelemetryText(content, 60) ||
+          truncateTelemetryText(latex, 60) ||
+          truncateTelemetryText(diagramSpec, 60),
+        content,
+        latex,
+        diagram_spec: diagramSpec,
+        source_surface: "tutor",
+        section_ref: sectionRef,
+        page_number: normalizedPage,
+        source_file: sourceFile,
+        created_at_ms: Date.now(),
+      };
+      liveState.project_building_blocks = [...existingBlocks, block];
+      const res = handlers.pinProjectBuildingBlock?.({
+        milestoneId,
+        kind,
+        title: block.title,
+        content,
+        ...(latex ? { latex } : {}),
+        ...(diagramSpec ? { diagramSpec } : {}),
+        ...(sectionRef ? { sectionRef } : {}),
+        ...(normalizedPage !== null ? { pageNumber: normalizedPage } : {}),
+        ...(sourceFile ? { sourceFile } : {}),
+      });
+      if (res && typeof (res as Promise<unknown>).then === "function") {
+        return (res as Promise<unknown>).then(() => undefined);
+      }
+      return undefined;
+    },
+
+    // 64. highlight_project_criterion
+    highlight_project_criterion: (action, liveState) => {
+      const milestoneId = readStringParam(action.params, ["milestone_id"]);
+      const criterionIndex = readFiniteNumberParam(action.params, [
+        "criterion_index",
+      ]);
+      const criterionText =
+        readStringParam(action.params, ["criterion_text"]) || undefined;
+      const socraticQuestion = readStringParam(action.params, [
+        "socratic_question",
+        "question",
+      ]);
+      if (!milestoneId || !socraticQuestion) {
+        throw new Error(
+          "highlight_project_criterion requires milestone_id and socratic_question"
+        );
+      }
+      const switchTab = readBooleanParam(action.params, ["switch_tab"]) ?? true;
+      const normalizedIndex =
+        criterionIndex !== undefined
+          ? Math.max(0, Math.trunc(criterionIndex))
+          : undefined;
+      liveState.active_project_milestone_id = milestoneId;
+      liveState.highlighted_project_criterion = {
+        milestone_id: milestoneId,
+        criterion_index: normalizedIndex ?? null,
+        ...(criterionText ? { criterion_text: criterionText } : {}),
+        socratic_question: socraticQuestion,
+      };
+      if (switchTab) {
+        if (liveState.time_travel_snapshot) {
+          handlers.exitTimeTravel();
+          liveState.time_travel_snapshot = null;
+        }
+        handlers.setActiveOmniTab("project");
+        liveState.active_omni_tab = "project";
+      }
+      return handlers.highlightProjectCriterion?.({
+        milestoneId,
+        ...(normalizedIndex !== undefined
+          ? { criterionIndex: normalizedIndex }
+          : {}),
+        ...(criterionText ? { criterionText } : {}),
+        socraticQuestion,
+      });
+    },
+
+    // 54. switch_hub_view
+    switch_hub_view: (action) => {
+      const rawView = readStringParam(action.params, ["view", "mode"]);
+      const view: "courses" | "projects" =
+        rawView === "projects" || rawView === "project" || rawView === "portfolio"
+          ? "projects"
+          : "courses";
+      handlers.setHubViewMode?.(view);
+    },
   };
 }
 
@@ -3092,6 +3342,37 @@ export function restoreUIUndoSnapshot(
       liveState.stepper_speed = prevSpeed;
       handlers.stepperControl({ command: "set_speed", speed: prevSpeed });
     }
+  }
+
+  // 9b. Stage 3 Project Studio restoration
+  if (
+    snapshot.op === "focus_project_milestone" ||
+    snapshot.op === "pin_project_building_block" ||
+    snapshot.op === "highlight_project_criterion"
+  ) {
+    const prevMilestoneId =
+      typeof patch.active_project_milestone_id === "string"
+        ? patch.active_project_milestone_id
+        : "";
+    const prevHighlighted = isPlainRecord(patch.highlighted_project_criterion)
+      ? (deepCloneValue(
+          patch.highlighted_project_criterion
+        ) as UIActionLiveState["highlighted_project_criterion"])
+      : null;
+    const prevBlocks = Array.isArray(patch.project_building_blocks)
+      ? deepCloneValue(
+          patch.project_building_blocks as ProjectBuildingBlock[]
+        )
+      : [];
+    liveState.active_project_milestone_id = prevMilestoneId;
+    liveState.highlighted_project_criterion = prevHighlighted;
+    liveState.project_building_blocks = prevBlocks;
+    handlers.restoreProjectBuildingBlocks?.(prevBlocks);
+    handlers.restoreProjectStudioActionState?.({
+      activeMilestoneId: prevMilestoneId,
+      highlightedCriterion: prevHighlighted,
+      buildingBlocks: prevBlocks,
+    });
   }
 
   // 10. Restore Quiz SubMode & Active Omni Tab LAST so tab selection isn't overwritten by earlier steps

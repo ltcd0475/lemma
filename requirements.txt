@@ -1,5 +1,5 @@
 fastapi
-uvicorn
+uvicorn[standard]
 python-multipart
 pydantic
 pydantic-settings
@@ -20,3 +20,5 @@ langchain-anthropic
 pytest
 httpx
 sympy
+numpy
+Pillow

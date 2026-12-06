@@ -952,7 +952,22 @@ def test_f5_boundary_stage2_course_routes_registered_and_invalid_course_404(
     assert api_client.get("/api/courses/nonexistent_course_stage2_xyz/project").status_code == 404
     assert api_client.get("/api/stage2/status").status_code == 404
     assert api_client.post("/api/stage2/switch-mode", json={}).status_code == 404
-    assert api_client.get("/api/project-studio/workspaces").status_code == 404
+    assert api_client.get("/api/project-studio/workspaces").status_code == 400
+    assert (
+        api_client.get(
+            "/api/project-studio/workspaces",
+            params={"course_id": "nonexistent_course_stage2_xyz", "user_id": "guest_01"},
+        ).status_code
+        == 404
+    )
+    assert (
+        api_client.get(
+            "/api/project-studio/workspaces",
+            params={"course_id": course_id, "user_id": "guest_01"},
+        ).status_code
+        == 200
+    )
+    assert api_client.get("/api/code-workbench/sessions").status_code == 404
 
 
 # ==============================================================================
@@ -1001,9 +1016,40 @@ def test_f6_boundary_empty_milestones_workspace_roundtrip() -> None:
     assert restored.chapter_links == []
 
 
-def test_f6_boundary_no_project_studio_routes_registered(api_client: Any) -> None:
-    assert api_client.get("/api/project-studio/workspaces").status_code == 404
-    assert api_client.post("/api/project-studio/sync", json={}).status_code == 404
+def test_f6_boundary_project_studio_routes_validated_and_anti_ghostwriting(api_client: Any) -> None:
+    assert api_client.get("/api/project-studio/workspaces").status_code == 400
+    assert (
+        api_client.get(
+            "/api/project-studio/workspaces",
+            params={"course_id": "unknown_course_xyz", "user_id": "guest_01"},
+        ).status_code
+        == 404
+    )
+    assert api_client.post("/api/project-studio/sync", json={}).status_code == 422
+    assert api_client.post("/api/project-studio/sync", json={"course_id": "   "}).status_code == 400
+    assert api_client.post("/api/project-studio/sync", json={"course_id": "unknown_course_xyz"}).status_code == 404
+    assert (
+        api_client.post(
+            "/api/project-studio/sync",
+            json={"course_id": "unknown_course_xyz", "actor": "professor"},
+        ).status_code
+        == 403
+    )
+    assert api_client.post("/api/project-studio/deliverables", json={}).status_code == 422
+    assert (
+        api_client.post(
+            "/api/project-studio/deliverables",
+            json={
+                "course_id": "unknown_course_xyz",
+                "milestone_id": "m1",
+                "deliverable_id": "d1",
+                "draft_content": "Tutor attempt",
+                "actor": "tutor",
+            },
+        ).status_code
+        == 403
+    )
+    assert api_client.get("/api/code-workbench/sessions").status_code == 404
 
 
 # ==============================================================================

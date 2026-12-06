@@ -40,6 +40,8 @@ export interface UseUIActionBusParams {
   ) => () => void;
   sendUIActionConfirm?: (payload: UIActionConfirmPayload) => void;
   sendUIActionResult?: (payload: UIActionResultPayload) => void;
+  resolveTelemetrySnapshot?: () => Record<string, unknown> | null;
+  onHumanBargeIn?: (reason: string) => void;
   maxUndoStack?: number;
 }
 
@@ -68,6 +70,8 @@ export type UIActionBusParamsSnapshot = Pick<
   | "handlers"
   | "sendUIActionConfirm"
   | "sendUIActionResult"
+  | "resolveTelemetrySnapshot"
+  | "onHumanBargeIn"
   | "maxUndoStack"
 >;
 
@@ -244,15 +248,24 @@ export function createUIActionBusController(
   const emitResult = (
     action: UIActionPayload,
     status: UIActionResultPayload["status"],
-    error?: string
+    error?: string,
+    bargeIn: boolean = false
   ) => {
     const p = getParams();
+    const settledTelemetry =
+      status === UI_ACTION_STATUSES.APPLIED
+        ? p.resolveTelemetrySnapshot?.() ?? null
+        : null;
     p.sendUIActionResult?.({
       user_id: p.userId || "guest_01",
       action_id: action.action_id,
       op: action.op,
       status,
       ...(error ? { error } : {}),
+      ...(settledTelemetry ? { workspace_telemetry: settledTelemetry } : {}),
+      ...(action.continuation_turn_id ? { continuation_turn_id: action.continuation_turn_id } : {}),
+      ...(typeof action.hop_index === "number" && action.hop_index > 0 ? { hop_index: action.hop_index } : {}),
+      ...(bargeIn ? { barge_in: true } : {}),
     });
   };
 
@@ -469,7 +482,8 @@ export function createUIActionBusController(
           await restoreUIUndoSnapshot(entry.snapshot, p.handlers, liveState, epochGuard);
           setUndo(nextStack);
           markUncommittedDispatch();
-          emitResult(entry.action, UI_ACTION_STATUSES.UNDONE);
+          p.onHumanBargeIn?.("undo");
+          emitResult(entry.action, UI_ACTION_STATUSES.UNDONE, undefined, true);
         } catch (err: unknown) {
           liveState = rollbackState;
           const message =

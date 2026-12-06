@@ -2,6 +2,21 @@
 **Dự án:** `your-learning`  
 **Mục tiêu:** Xây dựng một Gia sư Toàn năng, Tương tác Chủ động (Proactive), Đa phương thức (Omni-modal), Giao tiếp bằng Giọng nói thời gian thực (Full-Duplex Voice) và Cá nhân hóa sâu sắc qua Đồ thị Tri thức Đa ngữ (Multilingual GraphRAG).
 
+> [!IMPORTANT]
+> **Tài liệu lịch sử.** Đây là bản thiết kế ban đầu (giai đoạn Omni-Tutor), không phải mô tả hệ thống hiện tại. Kiến trúc đang chạy được mô tả trong [README](../README.md), [HANDOVER.md](./HANDOVER.md) và [kien-truc-data-ingestion-chunking-graphrag.md](./kien-truc-data-ingestion-chunking-graphrag.md). Bảng dưới đối chiếu từng đề xuất với mã nguồn.
+
+| Đề xuất trong bản thiết kế | Trạng thái trong code |
+| :--- | :--- |
+| Nạp video bằng Faster-Whisper, theo dõi `currentTime`, `pause_video()`, overlay trợ giảng trên video | **Không triển khai.** Chỉ nạp `.pdf`, `.pptx`, `.ppt`, `.docx`, `.md`, `.txt`; WS còn một stub `VIDEO_SEEK` không có client gọi |
+| AOT bằng MarkItDown + DeepSeek, JIT bằng Qwen 3.5-9B local | **Thay thế.** PDF dùng Gemini structured extraction + `PageBoundsValidator` + PyMuPDF; MarkItDown chỉ là dự phòng offline. Mặc định `settings.py` là Ollama `qwen2.5:7b`; runtime chạy qua `KeyPoolManager` với 6 provider |
+| Schema `ConceptExtract` 3 trường, Anchor Entity Resolution | **Đã triển khai** (`database/entity_resolver.py`), bổ sung Sibling Contrast Guard và cạnh `VERSUS`; `Concept` có trường `display_label` riêng |
+| Cạnh `[:REQUIRES]`, nút `(Video|Slide|PDF)-[:MENTIONS]->(Concept)` | **Thay thế** bằng `PREREQUISITE_OF` và 6 cạnh sư phạm khác; hợp nhất nhiều tài liệu qua `source_slices` của `CourseSyllabusBuilder` |
+| Công cụ UI `show_slide`, `draw_on_slide`, `insert_dynamic_slide`, quiz kéo thả | **Thay thế** bằng Board DSL 17 ops, `[[VISUAL_ACTION]]` (`open_figure`, `spotlight`, `draw_arrow`, `compare_regions`, `clear`) và UI Action Bus 67 ops |
+| Full-Duplex Voice (Silero VAD, SenseVoice/Faster-Whisper, Edge-TTS/Kokoro) | **Không triển khai.** Giọng nói dùng Web Speech API của trình duyệt |
+| `PING_IDLE` sau `20s` tự bật mic | **Khác.** `PING_IDLE` ở `12s` (cold start), `15s` (đổi tab liên tục) và `90s` (sleep consolidation), chỉ gửi gợi ý dạng chữ kèm chip hành động, không bật mic |
+| `WIDGET_CHANGE` nói ngay khi kéo thanh trượt | **Khác.** Chờ ổn định `2s`, cooldown `45s`, phản hồi trên bảng |
+| Bot Telegram gửi quiz ôn tập theo lịch | **Không triển khai.** Ôn tập nằm trong app qua Graph-FSRS (`/api/fsrs/due`, `/api/fsrs/review`) |
+
 ---
 
 ## PHẦN 1: TỔNG QUAN KIẾN TRÚC HAI GIAI ĐOẠN

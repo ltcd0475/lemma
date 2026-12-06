@@ -12,9 +12,11 @@ from application.syllabus_merger import CourseSyllabusBuilder
 from runtime.protocols import (
     StreamingBeatExtractor,
     apply_board_actions,
+    build_project_studio_context,
     clean_think_tags,
     coerce_text_content,
     extract_professor_directives,
+    format_project_context_for_prompt,
     has_course_nav_intent,
     has_cross_course_intent,
     has_cross_doc_intent,
@@ -216,6 +218,7 @@ class SupportAgent:
         board_context: Optional[Dict[str, Any]] = None,
         focused_element_id: str = "",
         workspace_telemetry: Optional[Dict[str, Any]] = None,
+        project_context: Optional[Dict[str, Any]] = None,
     ) -> str:
         safe_macro = (macro_context[:3000] + "...[truncated]") if macro_context and len(macro_context) > 3000 else (macro_context or "EMPTY")
         safe_micro = (micro_context[:1000] + "...[truncated]") if micro_context and len(micro_context) > 1000 else (micro_context or "EMPTY")
@@ -226,6 +229,7 @@ class SupportAgent:
         safe_widget = json.dumps(widget_state, ensure_ascii=False) if widget_state else ""
         safe_board = summarize_board_state_for_prompt(board_context) if board_context else ""
         safe_telemetry = summarize_telemetry_for_prompt(workspace_telemetry)
+        safe_project = format_project_context_for_prompt(project_context)
         safe_figures = (
             json.dumps(
                 [
@@ -253,6 +257,8 @@ class SupportAgent:
             extra_sections += f"\n\n[LIVE SIMULATION WIDGET STATE]:\n{safe_widget}"
         if safe_telemetry:
             extra_sections += f"\n\n[LIVE WORKSPACE TELEMETRY]:\n{safe_telemetry}"
+        if safe_project:
+            extra_sections += f"\n\n{safe_project}"
 
         return f"""
         [SEMANTIC MEMORY (Qdrant)]:
@@ -303,6 +309,7 @@ class SupportAgent:
         workspace_telemetry: Optional[Dict[str, Any]] = None,
         discipline_profile: Optional[Dict[str, Any]] = None,
         course_id: str = "",
+        project_context: Optional[Dict[str, Any]] = None,
     ) -> Iterable[Dict[str, Any]]:
         """Stream Q&A prose token-by-token while extracting [[TOOL_CALL:{...}]], [[BOARD:{...}]], [[VISUAL:{...}]], and [[VERIFIED:{...}]]."""
         ui_lang = normalize_lang(language)
@@ -323,9 +330,30 @@ class SupportAgent:
             and (not wt_cid or not eff_cid or wt_cid == eff_cid)
             else None
         )
+        eff_proj_ctx = project_context if isinstance(project_context, dict) else None
+        if eff_proj_ctx and eff_cid:
+            pc_cid = str(eff_proj_ctx.get("course_id") or "").strip()
+            if pc_cid and pc_cid != eff_cid:
+                eff_proj_ctx = None
+        if eff_proj_ctx is None and isinstance(workspace_telemetry, dict):
+            eff_proj_ctx = build_project_studio_context(
+                None,
+                user_id=user_id,
+                course_id=eff_cid,
+                target_file=target_file,
+                target_section=target_section,
+                workspace_telemetry=workspace_telemetry,
+            )
         pedagogy_block = (
             format_discipline_pedagogy_block(eff_disc_prof, lang=eff_lang)
             if not is_course_trunk
+            else ""
+        )
+        project_pedagogy_rule = (
+            "\n- [PROJECT STUDIO PEDAGOGY & ANTI-GHOSTWRITING RULE]: Connect chapter theory directly to the active Project Studio milestone, "
+            "proactively teach missing/due concepts and :HAS_MISCONCEPTION gaps listed in [PROJECT STUDIO CONTEXT], "
+            "and NEVER write, edit, or overwrite the learner's deliverable draft_content or force status='completed' outside rubric evaluation."
+            if eff_proj_ctx
             else ""
         )
 
@@ -431,14 +459,20 @@ class SupportAgent:
             '[[VISUAL:{"action":"spotlight"|"draw_arrow","figure_id":"<figure_id>","box_2d":[ymin,xmin,ymax,xmax],"label":"..."}]].\n'
             "- ONLY if the learner clearly proves mastery of an unlearned concept from [GRAPH CONTEXT]/[MICRO CONTEXT], "
             'emit [[VERIFIED:{"concepts":["Exact Concept Name"]}]] at the very end.'
-            "\n- [UI ACTION BUS PROTOCOL]: To control Lemma's workspace UI (tabs, PDF/reader navigation & highlight, graph node focus, quiz/FSRS/simulation, depth/theme/language, or course discipline/project), "
+            "\n- [UI ACTION BUS PROTOCOL]: To control Lemma's workspace UI (tabs: scratchpad|simulation|graph|quiz|project, PDF/reader navigation & highlight, graph node focus, quiz/FSRS/simulation, depth/theme/language, course discipline/project, or Stage 3 Project Studio), "
             'emit inline [[UI_ACTION:{"op":"<op>","params":{...},"label":"<short label>","reason":"<why>"}]]. '
-            "Course-level Tier-1 auto-undo ops (execute immediately with 1-tap UIActionUndoBar rollback): "
+            "Course & Project Studio Tier-1 auto-undo ops (execute immediately with 1-tap UIActionUndoBar rollback): "
+            'switch_omni_tab ({"tab":"scratchpad"|"simulation"|"graph"|"quiz"|"project"}), select_section, open_reader, '
             'set_depth_mode ({"depth_mode":"deep"|"express","course_id"?:...}), '
             'set_course_discipline ({"category":"stem_theoretical"|"computer_science"|"engineering_applied"|"natural_sciences"|"medicine_biology"|"economics_finance"|"social_sciences"|"humanities_law"|"general"|null,"course_id"?:...}), '
-            'set_course_project ({"enabled":true|false,"selection_mode"?:"suggested"|"custom"|"none","suggestion_id"?:...,"custom_title"?:...,"custom_summary"?:...,"course_id"?:...} — NEVER emit enabled=true with selection_mode="none"). '
+            'set_course_project ({"enabled":true|false,"selection_mode"?:"suggested"|"custom"|"none","suggestion_id"?:...,"custom_title"?:...,"custom_summary"?:...,"course_id"?:...} — NEVER emit enabled=true with selection_mode="none"), '
+            'focus_project_milestone ({"milestone_id":"...","switch_tab"?:true}), '
+            'pin_project_building_block ({"milestone_id"?:...,"kind":"formula"|"diagram"|"excerpt"|"note"|"figure","title":"...","content":"...","latex"?:...,"section_ref"?:...,"page_number"?:...,"source_file"?:...}), '
+            'highlight_project_criterion ({"milestone_id":"...","criterion_index"?:0,"criterion_text"?:...,"socratic_question":"..."}). '
+            "[ANTI-GHOSTWRITING RULE]: NEVER write, edit, or overwrite the learner's deliverable draft_content and NEVER force or claim status='completed' outside 2-stage rubric evaluation. "
             "Safe navigation/view ops auto-execute with 1-tap Undo; destructive/overwrite ops ALWAYS require learner confirmation."
             + pedagogy_block
+            + project_pedagogy_rule
             + course_trunk_rule
             + exercise_rule
             + react_tool_rule
@@ -457,6 +491,7 @@ class SupportAgent:
             board_context=board_context,
             focused_element_id=focused_element_id,
             workspace_telemetry=workspace_telemetry,
+            project_context=eff_proj_ctx,
         )
 
         clean_img = str(annotated_image_b64 or "").strip()
@@ -763,6 +798,7 @@ class SupportAgent:
         discipline_profile: Optional[Dict[str, Any]] = None,
         course_id: str = "",
         target_file: str = "",
+        project_context: Optional[Dict[str, Any]] = None,
     ) -> dict:
         ui_lang = normalize_lang(language)
         eff_lang = resolve_qa_response_lang(query, ui_lang)
@@ -783,6 +819,20 @@ class SupportAgent:
             and (not wt_cid or not eff_cid or wt_cid == eff_cid)
             else None
         )
+        eff_proj_ctx = project_context if (isinstance(project_context, dict) and not is_global_hub) else None
+        if eff_proj_ctx and eff_cid:
+            pc_cid = str(eff_proj_ctx.get("course_id") or "").strip()
+            if pc_cid and pc_cid != eff_cid:
+                eff_proj_ctx = None
+        if eff_proj_ctx is None and not is_global_hub and isinstance(workspace_telemetry, dict):
+            eff_proj_ctx = build_project_studio_context(
+                None,
+                user_id="guest_01",
+                course_id=eff_cid,
+                target_file=target_file,
+                target_section="",
+                workspace_telemetry=workspace_telemetry,
+            )
 
         if is_global_hub:
             is_course_trunk = True
@@ -848,19 +898,26 @@ class SupportAgent:
             if (eff_disc_prof and not is_course_trunk)
             else ""
         )
+        project_pedagogy_instruction = (
+            "\n        [PROJECT STUDIO PEDAGOGY & ANTI-GHOSTWRITING RULE]: Connect chapter theory directly to the active Project Studio milestone, "
+            "proactively teach missing/due concepts and :HAS_MISCONCEPTION gaps listed in [PROJECT STUDIO CONTEXT], "
+            "and NEVER write, edit, or overwrite the learner's deliverable draft_content or force status='completed' outside rubric evaluation."
+            if eff_proj_ctx
+            else ""
+        )
         system_prompt = (
             "You are an Expert Academic Mentor sharing a split-screen classroom (LEFT chat + RIGHT Chalkboard).\n        "
             + lang_rule.replace("\n", "\n        ")
         ) + """
         You have access to [SEMANTIC MEMORY] (related past Q&A summaries) and [RECENT HISTORY] (latest chat context).
         If you need the exact full-text details of a past conversation to answer, return:
-        {"action": "fetch_raw", "turn_ids": ["turn_id_1", ...]}""" + escalate_instruction + course_trunk_instruction + exercise_instruction + pedagogy_instruction + """
+        {"action": "fetch_raw", "turn_ids": ["turn_id_1", ...]}""" + escalate_instruction + course_trunk_instruction + exercise_instruction + pedagogy_instruction + project_pedagogy_instruction + """
 
         Otherwise, answer the question using the available context (including any annotated figure image, chalkboard JSON state, or live simulation slider state).
         If the student confirms they already know a concept from outside or clearly demonstrates mastery of any concept from [GRAPH CONTEXT] or [MICRO CONTEXT], include "verified_concepts": ["Exact Concept Name"] in your JSON output.
         If [ACTIVE VISUAL FIGURES] or an annotated image is provided and pointing to regions helps explain, optionally include "visual_actions": [{"action": "spotlight"|"draw_arrow", "figure_id": "<figure_id>", "box_2d": [ymin,xmin,ymax,xmax], "from_box": [ymin,xmin,ymax,xmax], "to_box": [ymin,xmin,ymax,xmax], "label": "..."}] using 0..1000 coordinates.
         If [CURRENT BOARD STATE] is provided (or the student clicked/pinned a focused board element) and writing/inserting a clarifying derivation step, diagram, citation excerpt, interactive `fill_blank` exercise, or note directly on the right Chalkboard helps explain, include "board_actions": [{"op": "write_eq"|"transform_eq"|"plot_math"|"diagram_flow"|"pin_excerpt"|"pin_simulation"|"fill_blank"|"note"|"emphasize"|"strike_out"|"add_node"|"connect"|"trace_step"|"pin_figure", "id": "...", "insert_after": "<focused_element_id>", "latex": "...", "narration": "1-2 concise sentences explaining this line", "text": "...", "markdown": "...", "reason": "..."}].
-        [UI ACTION BUS PROTOCOL]: To drive Lemma UI controls (tabs, PDF/reader navigation, graph node selection, quiz/FSRS/simulation, depth/theme/language, or course discipline/project), optionally include "ui_actions": [{"op": "<op>", "params": {}, "label": "...", "reason": "..."}]. Course-level Tier-1 auto-undo ops (1-tap UIActionUndoBar rollback): set_depth_mode ({"depth_mode":"deep"|"express","course_id"?:...}), set_course_discipline ({"category":"stem_theoretical"|"computer_science"|"engineering_applied"|"natural_sciences"|"medicine_biology"|"economics_finance"|"social_sciences"|"humanities_law"|"general"|null,"course_id"?:...}), set_course_project ({"enabled":true|false,"selection_mode"?:"suggested"|"custom"|"none","suggestion_id"?:...,"custom_title"?:...,"custom_summary"?:...,"course_id"?:...} — NEVER enabled=true with selection_mode="none"). Safe navigation ops auto-execute with 1-tap Undo; destructive/overwrite ops ALWAYS require learner confirmation.
+        [UI ACTION BUS PROTOCOL]: To drive Lemma UI controls (tabs: scratchpad|simulation|graph|quiz|project, PDF/reader navigation, graph node selection, quiz/FSRS/simulation, depth/theme/language, course discipline/project, or Stage 3 Project Studio), optionally include "ui_actions": [{"op": "<op>", "params": {}, "label": "...", "reason": "..."}]. Course & Project Studio Tier-1 auto-undo ops (1-tap UIActionUndoBar rollback): switch_omni_tab ({"tab":"scratchpad"|"simulation"|"graph"|"quiz"|"project"}), select_section, open_reader, set_depth_mode ({"depth_mode":"deep"|"express","course_id"?:...}), set_course_discipline ({"category":"stem_theoretical"|"computer_science"|"engineering_applied"|"natural_sciences"|"medicine_biology"|"economics_finance"|"social_sciences"|"humanities_law"|"general"|null,"course_id"?:...}), set_course_project ({"enabled":true|false,"selection_mode"?:"suggested"|"custom"|"none","suggestion_id"?:...,"custom_title"?:...,"custom_summary"?:...,"course_id"?:...} — NEVER enabled=true with selection_mode="none"), focus_project_milestone ({"milestone_id":"...","switch_tab"?:true}), pin_project_building_block ({"milestone_id"?:...,"kind":"formula"|"diagram"|"excerpt"|"note"|"figure","title":"...","content":"...","latex"?:...}), highlight_project_criterion ({"milestone_id":"...","criterion_index"?:0,"criterion_text"?:...,"socratic_question":"..."}). [ANTI-GHOSTWRITING RULE]: NEVER write/edit deliverable draft_content or force status='completed'. Safe navigation ops auto-execute with 1-tap Undo; destructive/overwrite ops ALWAYS require learner confirmation.
         Output strictly valid JSON:
         {"action": "answer", "response": "Your detailed explanation...", "verified_concepts": [], "visual_actions": [], "board_actions": [], "ui_actions": []}
         """
@@ -879,6 +936,7 @@ class SupportAgent:
             board_context=board_context,
             focused_element_id=focused_element_id,
             workspace_telemetry=workspace_telemetry,
+            project_context=eff_proj_ctx,
         )
 
         messages = [("system", system_prompt), ("human", human_prompt)]
@@ -1638,6 +1696,17 @@ class RuntimeEngine:
             )
             if qa_disc_prof:
                 extra_qa_kwargs["discipline_profile"] = qa_disc_prof
+            if not is_global_hub:
+                qa_proj_ctx = build_project_studio_context(
+                    self.graph_db,
+                    user_id=user_id,
+                    course_id=eff_cid,
+                    target_file=target_file,
+                    target_section=target_section,
+                    workspace_telemetry=scoped_telemetry,
+                )
+                if qa_proj_ctx:
+                    extra_qa_kwargs["project_context"] = qa_proj_ctx
 
             allow_esc = action_mode == "AUTO_QA" and ctx.get("scope_tier") in {"section", "document"}
 
@@ -1659,6 +1728,7 @@ class RuntimeEngine:
                 extra_qa_kwargs.pop("course_id", None)
                 extra_qa_kwargs.pop("workspace_telemetry", None)
                 extra_qa_kwargs.pop("discipline_profile", None)
+                extra_qa_kwargs.pop("project_context", None)
                 route_res = self.support_agent.route_and_answer(
                     query=query,
                     semantic_memory=semantic_mem,
@@ -2453,6 +2523,30 @@ class RuntimeEngine:
             files_str = ", ".join(doc_labels[:4]) if doc_labels else tr(lang, "Chưa có file", "Empty workspace")
             if len(doc_labels) > 4:
                 files_str += f" (+{len(doc_labels) - 4})"
+            proj_suffix = ""
+            raw_pstates = c.get("project_states")
+            raw_ps = (
+                raw_pstates.get(user_id)
+                if isinstance(raw_pstates, dict) and isinstance(raw_pstates.get(user_id), dict)
+                else (c.get("project_state") if isinstance(c.get("project_state"), dict) else None)
+            )
+            if isinstance(raw_ps, dict) and isinstance(raw_ps.get("workspace"), dict):
+                pws = raw_ps["workspace"]
+                ptitle = str(pws.get("title") or "").strip()
+                pms = [m for m in (pws.get("milestones") or []) if isinstance(m, dict)]
+                p_done = sum(1 for m in pms if str(m.get("status") or "") == "completed")
+                p_pct = float(pws.get("completion_percent", 0.0) or 0.0)
+                p_state_lbl = (
+                    tr(lang, "Đang mở", "Active")
+                    if raw_ps.get("enabled")
+                    else (tr(lang, "Đóng băng", "Frozen") if raw_ps.get("frozen") else tr(lang, "Tắt", "Off"))
+                )
+                if ptitle:
+                    proj_suffix = tr(
+                        lang,
+                        f" | Project: \"{ptitle}\" ({p_state_lbl}, {p_done}/{len(pms)} mốc · {p_pct:.0f}%)",
+                        f" | Project: \"{ptitle}\" ({p_state_lbl}, {p_done}/{len(pms)} milestones · {p_pct:.0f}%)",
+                    )
             lines.append(
                 f"{idx}. **{title}** (ID: `{cid}`, {len(doc_ids)} file: {files_str}) — "
                 + tr(
@@ -2460,6 +2554,7 @@ class RuntimeEngine:
                     f"Tiến độ: {learned}/{total} khái niệm ({pct:.0f}%), Thẻ FSRS cần ôn: {due_cnt}",
                     f"Mastery: {learned}/{total} concepts ({pct:.0f}%), FSRS due: {due_cnt}",
                 )
+                + proj_suffix
             )
         return "\n".join(lines), courses
 
@@ -3123,6 +3218,17 @@ class RuntimeEngine:
             )
             if stream_disc_prof:
                 stream_kw["discipline_profile"] = stream_disc_prof
+            if not active_ctx.get("is_global_hub"):
+                stream_proj_ctx = build_project_studio_context(
+                    self.graph_db,
+                    user_id=user_id,
+                    course_id=eff_cid,
+                    target_file=target_file,
+                    target_section=target_section,
+                    workspace_telemetry=scoped_telemetry,
+                )
+                if stream_proj_ctx:
+                    stream_kw["project_context"] = stream_proj_ctx
             try:
                 stream_iter = self.support_agent.stream_answer(**stream_kw)
             except TypeError:
@@ -3130,6 +3236,7 @@ class RuntimeEngine:
                 stream_kw.pop("course_id", None)
                 stream_kw.pop("workspace_telemetry", None)
                 stream_kw.pop("discipline_profile", None)
+                stream_kw.pop("project_context", None)
                 stream_iter = self.support_agent.stream_answer(**stream_kw)
             for ev in stream_iter:
                 ev_type = ev.get("type")
@@ -3273,6 +3380,17 @@ class RuntimeEngine:
             )
             if route_disc_prof:
                 route_kw["discipline_profile"] = route_disc_prof
+            if not active_ctx.get("is_global_hub"):
+                route_proj_ctx = build_project_studio_context(
+                    self.graph_db,
+                    user_id=user_id,
+                    course_id=eff_cid,
+                    target_file=target_file,
+                    target_section=target_section,
+                    workspace_telemetry=scoped_telemetry,
+                )
+                if route_proj_ctx:
+                    route_kw["project_context"] = route_proj_ctx
             try:
                 res = self.support_agent.route_and_answer(**route_kw)
             except TypeError:
@@ -3282,6 +3400,7 @@ class RuntimeEngine:
                 route_kw.pop("course_id", None)
                 route_kw.pop("workspace_telemetry", None)
                 route_kw.pop("discipline_profile", None)
+                route_kw.pop("project_context", None)
                 res = self.support_agent.route_and_answer(**route_kw)
             final_answer = str(res.get("response") or "")
             verified_concepts = _parse_concept_list(res.get("verified_concepts"))
@@ -3415,7 +3534,67 @@ class RuntimeEngine:
                         print(f"[!] Prerequisite graph check failed for '{concept}': {exc}")
 
         learned_set = sorted(set(learned))
-        unlearned_set = sorted(set(unlearned) - set(learned_set))
+        raw_unlearned = sorted(set(unlearned) - set(learned_set))
+
+        # Filter out concepts taught inside the target section itself or first introduced in LATER sections
+        own_lower = {str(c or "").strip().lower() for c in unique_concepts if str(c or "").strip()}
+        concept_first_pos: Dict[str, int] = {}
+        target_pos: Optional[int] = None
+        clean_target_sec = str(target_section or "").strip()
+
+        if target_file and clean_target_sec:
+            cid = self._virtual_course_id(target_file)
+            if cid and self.graph_db is not None and hasattr(self.graph_db, "get_course_syllabus"):
+                try:
+                    syl = self.graph_db.get_course_syllabus(cid) or {}
+                    units = [u for u in (syl.get("units") or []) if isinstance(u, dict)]
+                    for u_idx, u in enumerate(units):
+                        u_title = str(u.get("title") or "").strip()
+                        slice_secs = {
+                            str(sl.get("section") or "").strip()
+                            for sl in (u.get("source_slices") or [])
+                            if isinstance(sl, dict)
+                        }
+                        if target_pos is None and (u_title == clean_target_sec or clean_target_sec in slice_secs):
+                            target_pos = u_idx
+                        for sl in (u.get("source_slices") or []):
+                            if not isinstance(sl, dict):
+                                continue
+                            for ent in (sl.get("main_entities") or []):
+                                ek = str(ent or "").strip().lower()
+                                if ek and ek not in concept_first_pos:
+                                    concept_first_pos[ek] = u_idx
+                except Exception:
+                    pass
+            elif self.vector_db is not None and hasattr(self.vector_db, "get_section_exact"):
+                try:
+                    all_recs = self.vector_db.get_section_exact(target_file, "") or []
+                    ordered_recs = sorted(
+                        [r for r in all_recs if isinstance(r, dict) and (r.get("metadata") or {}).get("type") != "curriculum_group"],
+                        key=lambda r: int(((r.get("metadata") or {}).get("seq_id", 0) or 0)),
+                    )
+                    for r_idx, rec in enumerate(ordered_recs):
+                        meta = rec.get("metadata") or {}
+                        r_sec = str(meta.get("section") or meta.get("Section") or "").strip()
+                        if target_pos is None and r_sec == clean_target_sec:
+                            target_pos = r_idx
+                        for ent in [*_parse_concept_list(meta.get("main_entities")), *_parse_concept_list(meta.get("anchor_nodes"))]:
+                            ek = str(ent or "").strip().lower()
+                            if ek and ek not in concept_first_pos:
+                                concept_first_pos[ek] = r_idx
+                except Exception:
+                    pass
+
+        unlearned_set = [
+            p for p in raw_unlearned
+            if str(p or "").strip().lower() not in own_lower
+            and not (
+                target_pos is not None
+                and str(p or "").strip().lower() in concept_first_pos
+                and concept_first_pos[str(p or "").strip().lower()] >= target_pos
+            )
+        ]
+
         return {
             "target_file": target_file,
             "target_section": target_section,

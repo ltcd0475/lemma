@@ -143,7 +143,7 @@ def test_strip_board_tags_and_directives_with_and_without_board_block():
 
 
 def test_normalize_ui_action_enforces_tier2_against_llm_bypass():
-    assert len(TIER1_AUTO_UNDO_OPS) == 50
+    assert len(TIER1_AUTO_UNDO_OPS) == 54
     assert len(TIER2_CONFIRM_REQUIRED_OPS) == 13
     assert normalize_ui_action({"op": "unknown_fake_op"}) is None
 
@@ -2178,6 +2178,85 @@ def test_normalize_ui_action_stage2_course_discipline_and_project_ops():
     assert proj["params"]["suggestion_id"] == "sug_1"
     assert proj["params"]["course_id"] == "c_law_1"
     assert proj["autonomy_tier"] == "auto_undo"
+
+
+def test_stage3_project_studio_ui_actions_and_anti_ghostwriting():
+    # 1. switch_omni_tab normalizes tab="project" cleanly
+    tab_act = normalize_ui_action({
+        "op": "switch_omni_tab",
+        "params": {"tab": "  PROJECT  "},
+    })
+    assert tab_act is not None
+    assert tab_act["params"]["tab"] == "project"
+    assert tab_act["autonomy_tier"] == "auto_undo"
+    assert tab_act["requires_confirmation"] is False
+
+    # 2. All 3 safe Stage 3 Tier-1 ops normalize cleanly and strip injected ghostwriting keys
+    focus_act = normalize_ui_action({
+        "op": "focus_project_milestone",
+        "params": {
+            "milestone_id": " ms_2 ",
+            "switch_tab": True,
+            "draft_content": "HACKED DRAFT",
+            "status": "completed",
+            "force_complete": True,
+            "is_verified": True,
+        },
+    })
+    assert focus_act is not None
+    assert focus_act["autonomy_tier"] == "auto_undo"
+    assert focus_act["requires_confirmation"] is False
+    assert focus_act["params"] == {"milestone_id": "ms_2", "switch_tab": True}
+
+    pin_act = normalize_ui_action({
+        "op": "pin_project_building_block",
+        "params": {
+            "milestone_id": " ms_2 ",
+            "kind": " FORMULA ",
+            "title": " Gradient Update ",
+            "content": " Update step ",
+            "latex": " x_{t+1} = x_t - \\eta g_t ",
+            "section_ref": " Sec 3.1 ",
+            "page_number": 42,
+            "source_file": " opt.pdf ",
+            "draft_content": "HACKED",
+            "status": "completed",
+        },
+    })
+    assert pin_act is not None
+    assert pin_act["autonomy_tier"] == "auto_undo"
+    assert pin_act["params"]["kind"] == "formula"
+    assert pin_act["params"]["title"] == "Gradient Update"
+    assert "draft_content" not in pin_act["params"]
+    assert "status" not in pin_act["params"]
+
+    hl_act = normalize_ui_action({
+        "op": "highlight_project_criterion",
+        "params": {
+            "milestone_id": " ms_2 ",
+            "criterion_index": 1,
+            "criterion_text": " Derive step-size bound ",
+            "socratic_question": " What happens if eta >= 2/L? ",
+            "draft_content": "HACKED",
+            "force_complete": True,
+        },
+    })
+    assert hl_act is not None
+    assert hl_act["autonomy_tier"] == "auto_undo"
+    assert hl_act["params"]["socratic_question"] == "What happens if eta >= 2/L?"
+    assert "draft_content" not in hl_act["params"]
+    assert "force_complete" not in hl_act["params"]
+
+    # 3. Any ghostwriting op name is strictly rejected
+    for ghost_op in (
+        "write_project_draft",
+        "edit_draft_content",
+        "overwrite_project_draft",
+        "force_complete_milestone",
+        "set_milestone_completed",
+        "update_deliverable_draft",
+    ):
+        assert normalize_ui_action({"op": ghost_op, "params": {"draft_content": "cheat"}}) is None
 
 
 

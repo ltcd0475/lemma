@@ -1,12 +1,12 @@
-# Tổng Hợp Giới Hạn Hệ Thống Base & Giải Pháp Của Your-Learning (A–Z)
+# Tổng Hợp Giới Hạn Hệ Thống Base & Giải Pháp Của Lemma (A–Z)
 
-Tài liệu đối chiếu ngắn gọn từ A đến Z các giới hạn cố hữu của một hệ thống **AI Tutor / Naive RAG / Chat-with-PDF thông thường (Base)** và cách **Your-Learning** giải quyết dứt điểm ở từng khâu.
+Tài liệu đối chiếu ngắn gọn từ A đến Z các giới hạn cố hữu của một hệ thống **AI Tutor / Naive RAG / Chat-with-PDF thông thường (Base)** và cách **Lemma** giải quyết ở từng khâu. Mọi đường dẫn bên dưới trỏ tới mã nguồn đang chạy.
 
 ---
 
 ## Bảng Tóm Tắt Nhanh (A → Z)
 
-| Khâu | Hệ thống Base bình thường | Giải pháp của Your-Learning |
+| Khâu | Hệ thống Base bình thường | Giải pháp của Lemma |
 | :--- | :--- | :--- |
 | **1. Bóc tách tài liệu** | Cắt chunk mù theo số token, vỡ công thức/bảng biểu/2 cột | Định tuyến đa phương thức theo loại tài liệu (`PAPER`/`BOOK`/`SLIDE`) + tái tạo KaTeX |
 | **2. Số trang & chung trang** | LLM tự bịa số trang hoặc nhân đôi text khi nhiều mục chung trang | `PageBoundsValidator` chặn biên toán học + tách ranh giới cùng trang |
@@ -16,11 +16,13 @@ Tài liệu đối chiếu ngắn gọn từ A đến Z các giới hạn cố h
 | **6. Học nhiều tài liệu** | Học rời từng file, lặp kiến thức trùng, đụng độ số trang | **Course Workspace** & **Giáo án Hợp nhất** (`source_slices` + khóa kép) |
 | **7. Điều phối Hội thoại** | 1 luồng chat phẳng gây loãng mạch giảng, phải bật/tắt phạm vi | Kiến trúc 4 tầng (`Sảnh → Mạch Chính → Section Pop → Nháp`) + Call-Stack `PUSH/POP` |
 | **8. Sư phạm & Giữ nhịp** | Đổ tường chữ 1 chiều, cắt ngang phép chứng minh | `TeachingBeat` ngữ nghĩa, 2 chế độ (`Chuyên sâu`/`Cấp tốc`), Socratic & ngắt giữa chừng |
-| **9. Bảng & Thực hành** | Chatbox thụ động, tách rời giáo trình/mô phỏng | Lớp học 5 chiều `[[BOARD]]`, Magic Lens, **Nháp của em** + chấm mực đỏ/xanh |
-| **10. Toán học chính xác** | Đoán token dễ sai đại số, đạo hàm, ma trận | Sandbox ReAct `[[TOOL_CALL]]` chạy `SymPy` + `NumPy` whitelist AST |
+| **9. Bảng & Thực hành** | Chatbox thụ động, tách rời giáo trình/mô phỏng | Lớp học 6 bề mặt `[[BOARD]]`, Magic Lens, **Nháp của em** + chấm mực đỏ/xanh, **Project Studio** |
+| **10. Toán học chính xác** | Đoán token dễ sai đại số, đạo hàm, ma trận | 4 công cụ ReAct `[[TOOL_CALL]]`, trong đó `verify_math` chạy `SymPy` + `NumPy` whitelist AST |
 | **11. Đa ngôn ngữ `VI \| EN`** | Khóa cứng 1 ngôn ngữ hoặc dịch nát mục lục gốc | Giữ nguyên mục lục gốc, sinh sẵn `3 VI + 3 EN` HyDE lúc nạp, đổi UI/Đồ thị `0ms` |
 | **12. Trí nhớ & Ôn tập** | Quên sạch qua hôm sau; Flashcard mù quan hệ tiên quyết | Unified Tri-Graph + `SleepTimeConsolidator` + **Graph-FSRS** lan truyền tiên quyết |
-| **13. Hạ tầng & Quota API** | Lệ thuộc Docker cứng; dính bão `429 RPM`/`503` khi chạy song song | Dual-Mode Local (`data/`) + **Global RPM Rate Limiter** + Smart Retry & hạ luồng |
+| **13. Hạ tầng & Quota API** | Lệ thuộc Docker cứng; dính bão `429 RPM`/`503` khi chạy song song | Dual-Mode Local (`data/`) + **KeyPool đa nhà cung cấp** (6 provider, xoay key, cách ly key lỗi) + RPM cửa sổ trượt theo từng key |
+| **14. Chủ động & Điều khiển UI** | Hoặc im lặng chờ lệnh, hoặc gọi LLM theo timer gây phiền và tốn token | Cổng 0-token 3 chế độ + **UI Action Bus** 67 ops 2 tầng, Undo 1 chạm, vòng kín tối đa 3 bước, `HUMAN_BARGE_IN` |
+| **15. Viết hộ bài** | Chatbot viết luôn bài luận/chứng minh khi được nhờ | Anti-Ghostwriting tại biên schema + rubric hai trích dẫn kiểm bằng `EvidenceGuard` + `SymPy` |
 
 ---
 
@@ -72,11 +74,11 @@ Tài liệu đối chiếu ngắn gọn từ A đến Z các giới hạn cố h
 
 9. **Chatbox tách rời khỏi Giáo trình, Bảng nháp và Mô phỏng**
    - *Giới hạn Base:* Học sinh chỉ gõ vào 1 khung chat; muốn vẽ nháp, bấm mô phỏng hay khoanh vùng hỏi PDF đều rời rạc.
-   - *Giải pháp:* Lớp học tương tác 5 chiều: Bảng phấn sống `[[BOARD]]` đồng bộ từng `step_no`, ghim ảnh/mô phỏng ngay lên bảng (`pin_figure`, `pin_simulation`), **Magic Lens** khoanh PDF/bôi chữ hỏi thẳng, **Bảng Nháp cá nhân (`Nháp của em`)** hỗ trợ gõ KaTeX + vẽ tay để AI chấm mực đỏ/xanh, và Ambient Co-Pilot tự quan sát `10s`/`35s` (có thể tắt/bật).
+   - *Giải pháp:* Lớp học tương tác 6 bề mặt: Bảng phấn sống `[[BOARD]]` (17 board ops) đồng bộ từng `step_no`, ghim ảnh/mô phỏng ngay lên bảng (`pin_figure`, `pin_simulation`), **Magic Lens** khoanh PDF/bôi chữ hỏi thẳng, **Bảng Nháp cá nhân (`Nháp của em`)** hỗ trợ gõ KaTeX + vẽ tay để AI chấm mực đỏ/xanh, Ambient Co-Pilot tự quan sát `10s` (`SCRATCHPAD_WATCH`) / `35s` (`CHECKPOINT_STRUGGLE`) có thể tắt/bật, và **Project Studio** ([ProjectStudioPanel.tsx](../frontend/src/components/canvas/ProjectStudioPanel.tsx), [project_studio_service.py](../application/project_studio_service.py)) nơi người học tự viết sản phẩm theo cột mốc gắn chương và ghim khối nội dung từ bảng/giáo trình (`Pin to Project`).
 
 10. **Ảo giác tính toán đại số, đạo hàm & xác suất**
     - *Giới hạn Base:* LLM dự đoán token số học thuần nên dễ sai dấu, tính nhầm định thức hay đạo hàm phức tạp.
-    - *Giải pháp:* [react_tools.py](../runtime/react_tools.py) cung cấp sandbox ReAct streaming `[[TOOL_CALL]]` (tối đa 3 bước kiểm chứng) chạy `SymPy` và `NumPy` qua whitelist AST an toàn để tính chính xác biểu tượng trước khi kết luận.
+    - *Giải pháp:* [react_tools.py](../runtime/react_tools.py) cung cấp `ReActToolExecutor` streaming `[[TOOL_CALL]]` (tối đa 3 bước mỗi lượt) với 4 công cụ: `verify_math` (SymPy/NumPy qua whitelist AST: tối đa `120` nút, `600` ký tự, timeout `2.0s`; so tương đương bằng `simplify(a - b) == 0` hoặc `evalf` sai số `1e-4`), `diagnose_gap` (chẩn đoán lỗ hổng tiên quyết trên đồ thị + FSRS), `lookup_section` (tra nguyên văn mục khác, tối đa `1800` ký tự) và `inspect_project_studio` (chỉ đọc bản nháp và tiêu chí Project Studio).
 
 11. **Khóa cứng một ngôn ngữ hoặc làm hỏng tên mục lục gốc**
     - *Giới hạn Base:* Hoặc chỉ nói 1 thứ tiếng, hoặc dịch máy đè luôn tiêu đề chương/mục gốc làm mất thuật ngữ chuyên ngành.
@@ -94,4 +96,13 @@ Tài liệu đối chiếu ngắn gọn từ A đến Z các giới hạn cố h
     - *Giới hạn Base:* Thiếu Docker là không chạy được DB; khi nạp PDF nhiều trang bằng nhiều luồng song song, các request nổ đồng thời vượt giới hạn Free Tier (`15 RPM`) hoặc gặp đỉnh tải `503 UNAVAILABLE` khiến ingest gãy ngang hoặc lặp retry mù gây "đánh đúp" quota.
     - *Giải pháp:*
       - Chạy song song **Dual-Mode Local Persistence** (`data/qdrant_local` + `data/graph_local.json`) tự đồng bộ 2 chiều khi có Docker.
-      - Triển khai **Global Sliding-Window RPM Rate Limiter + Smart Retry** tại [rate_limiter.py](../orchestrator/rate_limiter.py), bọc thống nhất cả 3 cửa ra SDK ([llm_factory.py](../orchestrator/llm_factory.py), [llm_service.py](../orchestrator/llm_service.py), [gemini_extractor.py](../database/gemini_extractor.py)): giữ `0ms` cho 3 lượt chat burst đầu phiên, giãn nhịp đều trong cửa sổ `60s`, chia sẻ thời gian chờ `cooldown` theo đúng `retryDelay` của server khi dính `429`, backoff mũ khi gặp `503`, thoát nhanh nếu lỗi `401`/`PerDay`, và tự hạ `ThreadPoolExecutor` trong [ingestion_service.py](../application/ingestion_service.py) xuống `1` luồng khi RPM thấp.
+      - **`KeyPoolManager` + `RotatingLLMProxy`** tại [key_pool.py](../orchestrator/key_pool.py) quản lý 6 nhà cung cấp (`gemini`, `openai`, `claude`, `deepseek`, `groq`, `ollama`), chọn key theo cờ chạm trần cửa sổ, số request đang bay, tải `60s` gần nhất rồi round-robin; key `401/403` bị đánh dấu `invalid`, hết quota ngày bị cách ly `1h`, `429` nhảy key khác ngay nếu còn key sẵn sàng, lỗi `502/503/504`/timeout cooldown key tối thiểu `15s`. Stream chỉ đổi key trước token đầu tiên. Ảnh/PDF tự chuyển sang nhà cung cấp có thị giác theo thứ tự `gemini -> openai -> claude`.
+      - **Sliding-Window RPM Rate Limiter + Smart Retry** tại [rate_limiter.py](../orchestrator/rate_limiter.py) gắn theo từng key slot, bọc các cửa ra SDK ([llm_factory.py](../orchestrator/llm_factory.py), [llm_service.py](../orchestrator/llm_service.py), [gemini_extractor.py](../database/gemini_extractor.py)): giữ `0ms` cho 3 lượt chat burst đầu phiên, giãn nhịp đều trong cửa sổ `60s`, chia sẻ thời gian chờ `cooldown` theo đúng `retryDelay` của server khi dính `429`, backoff mũ khi gặp `503`, thoát nhanh nếu lỗi `401`/`PerDay`, và tự hạ `ThreadPoolExecutor` trong [ingestion_service.py](../application/ingestion_service.py) xuống `1` luồng khi RPM thấp.
+
+14. **Hoặc thụ động, hoặc làm phiền**
+    - *Giới hạn Base:* Gia sư chỉ trả lời khi được hỏi, hoặc gọi LLM theo timer và chen vào đúng lúc người học đang tập trung.
+    - *Giải pháp:* `evaluate_proactive_gate` tại [telemetry_observer.py](../runtime/telemetry_observer.py) phân loại telemetry trên CPU, không tốn token: `FLOW_PROTECTED` (gõ `> 15 cpm`, đang vẽ, đang soạn chat hoặc đang trong bài), `COLD_START_STALL` (`12s` chưa tương tác, một lần mỗi lượt vào) và `WHEEL_SPINNING` (`>= 5` lần đổi tab trong `60s` mà bản nháp không dài thêm, nộp lại `>= 2` lần vẫn còn tiêu chí chưa đạt, hoặc đổi đáp án quiz `>= 2` lần). Agent điều khiển giao diện qua [ui_action_bus.py](../runtime/ui_action_bus.py): 67 ops định kiểu (54 Tier-1 tự chạy kèm Undo, 13 Tier-2 phải xác nhận, 4 ops tự nâng bậc khi sắp ghi đè tiến trình), vòng kín `Observe -> UI_ACTION -> UI_ACTION_RESULT -> Continue` tối đa 3 bước, và `HUMAN_BARGE_IN` khi người học gõ chat, gõ bản nháp, tự đổi tab, bấm Undo hoặc Stop.
+
+15. **Viết hộ bài luận, chứng minh hay đồ án**
+    - *Giới hạn Base:* Được nhờ là chatbot viết luôn toàn bộ sản phẩm, người học không còn quyền tác giả.
+    - *Giải pháp:* 12 ops viết hộ (`write_project_draft`, `submit_deliverable`, `complete_project_milestone`, ...) bị loại ngay tại bus, các tham số `draft_content`, `force_complete`, `status`, `passed`, `evidence_guard_passed` bị gỡ khỏi ops Project Studio, và [project_studio.py](../api/routes/project_studio.py) trả `403` cho tác nhân tutor. Agent chỉ có quyền đọc qua `inspect_project_studio`. Nhận xét rubric chỉ được tính khi có cả trích dẫn bài làm và trích dẫn giáo trình khớp nguyên văn (`EvidenceGuard`), kèm kiểm tra `SymPy` và gợi ý Socratic 3 mức chống lộ đáp án.

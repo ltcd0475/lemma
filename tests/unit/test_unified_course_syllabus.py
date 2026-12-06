@@ -920,4 +920,113 @@ def test_sync_milestones_never_locks_previously_available_milestone(monkeypatch,
     assert synced.workspace.active_milestone_id == ms_ch2_id
 
 
+def test_same_doc_chapter_order_immune_to_backward_prereq_edges_and_practice_head_merge(monkeypatch, tmp_path):
+    facade, dag, vector, _, _ = _make_harness(monkeypatch, tmp_path)
+    course = dag.create_course("Transformer — Attention Is All You Need", course_id="course_tf_order")
+    cid = course["course_id"]
+
+    pdf_doc = "doc_ce7e072d__Attention_Is_All_You_Need.pdf"
+    md_doc = "doc_b3cdaa27__Transformer_Attention_Exercises.md"
+    dag.attach_document_to_course(course_id=cid, doc_id=pdf_doc, display_name="Attention Is All You Need (Paper PDF)")
+    dag.attach_document_to_course(course_id=cid, doc_id=md_doc, display_name="Attention Practice Worksheet (MD)")
+
+    # Mirror the exact grouped PDF TOC structure where 4 Why Self-Attention & 7 Conclusion share fallback doc title
+    dag.save_table_of_contents(
+        pdf_doc,
+        {
+            "Attention Is All You Need": [
+                "Preamble & Overview",
+                "1 Introduction",
+                "4 Why Self-Attention",
+                "7 Conclusion",
+            ],
+            "3 Model Architecture": [
+                "3.1 Encoder and Decoder Stacks",
+                "3.2 Attention",
+            ],
+            "5 Training": [
+                "5.1 Training Data and Batching",
+            ],
+            "6 Results": [
+                "6.1 Machine Translation",
+            ],
+        },
+    )
+    dag.save_table_of_contents(
+        md_doc,
+        {
+            "Practice Worksheet: Scaled Dot-Product & Multi-Head Attention": [
+                "3.2 Attention — Variance Proof & Dimensionality Drill",
+            ],
+        },
+    )
+
+    records = [
+        ("Preamble & Overview", "Attention Is All You Need", 0, ["Transformer Architecture"]),
+        ("1 Introduction", "Attention Is All You Need", 1, ["Recurrent Neural Network", "Attention Mechanism"]),
+        ("3.1 Encoder and Decoder Stacks", "3 Model Architecture", 2, ["Encoder Stack", "Decoder Stack"]),
+        ("3.2 Attention", "3 Model Architecture", 3, ["Scaled Dot-Product Attention", "Multi-Head Attention"]),
+        ("4 Why Self-Attention", "Attention Is All You Need", 4, ["Self-Attention"]),
+        ("5.1 Training Data and Batching", "5 Training", 5, ["Adam Optimizer", "Training Data"]),
+        ("6.1 Machine Translation", "6 Results", 6, ["BLEU Score"]),
+        ("7 Conclusion", "Attention Is All You Need", 7, ["Transformer Architecture"]),
+    ]
+    for sec, chap, seq, ents in records:
+        vector.upsert_section(
+            f"Content for {sec}",
+            {"source": pdf_doc, "section": sec, "Chapter": chap, "seq_id": seq, "main_entities": ents},
+            _pid(f"tf_{seq}"),
+        )
+
+    vector.upsert_section(
+        "Bài 1: Prove variance of dot product in Scaled Dot-Product Attention.\nBài 2: Compute Multi-Head dimensions.",
+        {
+            "source": md_doc,
+            "section": "3.2 Attention — Variance Proof & Dimensionality Drill",
+            "Chapter": "Practice Worksheet: Scaled Dot-Product & Multi-Head Attention",
+            "seq_id": 0,
+            "main_entities": ["Scaled Dot-Product Attention", "Multi-Head Attention"],
+        },
+        _pid("tf_prac"),
+    )
+
+    # Inject noisy backward PREREQUISITE_OF edges from Ch.5/Ch.6 -> Ch.1/Ch.3
+    dag._memory_concepts["c_opt"] = {"id": "c_opt", "canonical_name": "Adam Optimizer", "display_label": "Adam Optimizer"}
+    dag._memory_concepts["c_attn"] = {"id": "c_attn", "canonical_name": "Attention Mechanism", "display_label": "Attention Mechanism"}
+    dag._memory_concepts["c_bleu"] = {"id": "c_bleu", "canonical_name": "BLEU Score", "display_label": "BLEU Score"}
+    dag._memory_concepts["c_enc"] = {"id": "c_enc", "canonical_name": "Encoder Stack", "display_label": "Encoder Stack"}
+    dag._memory_edges.extend([
+        {"source": "c_opt", "target": "c_attn", "relation": "PREREQUISITE_OF"},
+        {"source": "c_bleu", "target": "c_enc", "relation": "PREREQUISITE_OF"},
+    ])
+
+    view = facade.get_course_syllabus_view(cid, user_id="u_tf")
+    assert view is not None
+
+    # 1. Practice drill merges cleanly into "Attention" -> 8 units total (no orphan 1-section worksheet chapter)
+    assert len(view["units"]) == 8
+    attn_unit = next(u for u in view["units"] if u["title"] == "Attention")
+    assert {sl["role"] for sl in attn_unit["source_slices"]} == {"deep_theory", "practice"}
+
+    # 2. Chapter order is strictly chronological (never 5 Training / 6 Results ahead of Intro / 3 Model Architecture)
+    toc_chapters = list(view["table_of_contents"].keys())
+    assert toc_chapters == [
+        "Attention Is All You Need",
+        "3 Model Architecture",
+        "4 Why Self-Attention",
+        "5 Training",
+        "6 Results",
+        "7 Conclusion",
+    ]
+    assert view["table_of_contents"]["Attention Is All You Need"] == [
+        "Preamble & Overview",
+        "Introduction",
+    ]
+    assert view["table_of_contents"]["3 Model Architecture"] == [
+        "Encoder and Decoder Stacks",
+        "Attention",
+    ]
+
+
+
 

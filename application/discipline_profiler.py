@@ -15,6 +15,56 @@ from core.i18n import normalize_lang
 
 DISCIPLINE_CATEGORIES: Tuple[str, ...] = get_args(DisciplineCategory)
 
+NO_PROJECT_REASON_CODES: Tuple[str, str, str] = (
+    "reference_document",
+    "reference_toc",
+    "short_document",
+)
+
+_NO_PROJECT_REASON_MESSAGES: Dict[str, Dict[str, str]] = {
+    "reference_document": {
+        "vi": "Tài liệu dạng bảng tra cứu / thuật ngữ / cheat-sheet — khuyến nghị học nhanh Không cần Project.",
+        "en": "Reference / glossary / cheat-sheet material — quick study without a Project is recommended.",
+    },
+    "reference_toc": {
+        "vi": "Cấu trúc tài liệu thiên về mục lục tra cứu / phụ lục — khuyến nghị Không cần Project.",
+        "en": "Document structure is mostly reference indices / appendices — No Project is recommended.",
+    },
+    "short_document": {
+        "vi": "Tài liệu ngắn gọn (< 450 từ hoặc ≤ 3 trang) — khuyến nghị học trực tiếp Không cần Project.",
+        "en": "Concise material (< 450 words or ≤ 3 pages) — direct study without a Project is recommended.",
+    },
+}
+
+
+def infer_no_project_reason_code(reason: str) -> str:
+    """Infer canonical NO_PROJECT_REASON_CODES value from legacy localized strings."""
+    clean = str(reason or "").strip().lower()
+    if not clean:
+        return ""
+    if any(tok in clean for tok in ("bảng tra cứu", "thuật ngữ", "cheat-sheet", "glossary", "reference / glossary")):
+        return "reference_document"
+    if any(tok in clean for tok in ("mục lục tra cứu", "phụ lục", "reference indices", "appendices")):
+        return "reference_toc"
+    if any(tok in clean for tok in ("tài liệu ngắn gọn", "450", "≤ 3 trang", "concise material")):
+        return "short_document"
+    return ""
+
+
+def localize_no_project_reason(
+    reason_code: str,
+    language: str = "vi",
+    fallback_reason: str = "",
+) -> str:
+    """Return accurate VI/EN recommendation message for a no-project reason code."""
+    clean_code = str(reason_code or "").strip()
+    if not clean_code and fallback_reason:
+        clean_code = infer_no_project_reason_code(fallback_reason)
+    if clean_code in _NO_PROJECT_REASON_MESSAGES:
+        lang = normalize_lang(language)
+        return _NO_PROJECT_REASON_MESSAGES[clean_code][lang]
+    return str(fallback_reason or "").strip()
+
 STEM_GROUP = frozenset({
     "stem_theoretical",
     "computer_science",
@@ -353,6 +403,67 @@ class DisciplineProfiler:
 
         return round(math_score, 3), round(code_score, 3), round(diagram_score, 3)
 
+    def classify_reference_or_short_doc(
+        self,
+        text: str = "",
+        toc: Optional[Dict[str, List[str]]] = None,
+        *,
+        title: str = "",
+        page_count: int = 0,
+        section_count: int = 0,
+        syllabus: Optional[Dict[str, Any]] = None,
+        total_words: int = 0,
+        total_pages: int = 0,
+        language: str = "vi",
+    ) -> Tuple[bool, str, str]:
+        """Classify short notes or reference documents returning ``(is_ref, reason_code, localized_reason)``."""
+        eff_toc: Optional[Dict[str, List[str]]] = toc
+        if eff_toc is None and isinstance(syllabus, dict):
+            raw_toc = syllabus.get("table_of_contents")
+            if isinstance(raw_toc, dict):
+                eff_toc = raw_toc
+            elif isinstance(syllabus.get("units"), list):
+                built_toc: Dict[str, List[str]] = {}
+                for unit in syllabus["units"]:
+                    if not isinstance(unit, dict):
+                        continue
+                    chap = str(unit.get("chapter") or "").strip()
+                    sec = str(unit.get("title") or "").strip()
+                    if chap:
+                        bucket = built_toc.setdefault(chap, [])
+                        if sec and sec not in bucket:
+                            bucket.append(sec)
+                eff_toc = built_toc or None
+
+        clean_text = str(text or "").strip()
+        words = re.findall(r"\S+", clean_text)
+        word_count = int(total_words) if int(total_words or 0) > 0 else len(words)
+        eff_pages = int(page_count or total_pages or 0)
+        headings = self._flatten_toc_headings(eff_toc)
+        sec_cnt = int(section_count or 0)
+        if sec_cnt <= 0:
+            if isinstance(eff_toc, dict):
+                sec_cnt = sum(len(v) if isinstance(v, list) else 0 for v in eff_toc.values()) or len(eff_toc)
+            elif isinstance(syllabus, dict) and isinstance(syllabus.get("units"), list):
+                sec_cnt = len(syllabus["units"])
+
+        # Check explicit reference / glossary / cheat-sheet / FAQ patterns
+        head_sample = f"{title}\n{clean_text[:350]}"
+        if _REFERENCE_PATTERNS.search(head_sample):
+            code = "reference_document"
+            return True, code, localize_no_project_reason(code, language)
+        if headings:
+            ref_headings = sum(1 for h in headings if _REFERENCE_PATTERNS.search(h))
+            if ref_headings > 0 and (ref_headings / len(headings)) >= 0.4:
+                code = "reference_toc"
+                return True, code, localize_no_project_reason(code, language)
+
+        if (word_count < 450 and sec_cnt <= 2) or (0 < eff_pages <= 3 and word_count < 700):
+            code = "short_document"
+            return True, code, localize_no_project_reason(code, language)
+
+        return False, "", ""
+
     def is_reference_or_short_doc(
         self,
         text: str,
@@ -361,38 +472,18 @@ class DisciplineProfiler:
         title: str = "",
         page_count: int = 0,
         section_count: int = 0,
+        language: str = "vi",
     ) -> Tuple[bool, str]:
         """Identify short notes or pure reference/glossary/cheatsheet documents that don't need a Project."""
-        clean_text = str(text or "").strip()
-        words = re.findall(r"\S+", clean_text)
-        word_count = len(words)
-        headings = self._flatten_toc_headings(toc)
-        sec_cnt = int(section_count or 0)
-        if sec_cnt <= 0 and isinstance(toc, dict):
-            sec_cnt = sum(len(v) if isinstance(v, list) else 0 for v in toc.values()) or len(toc)
-
-        # Check explicit reference / glossary / cheat-sheet / FAQ patterns
-        head_sample = f"{title}\n{clean_text[:350]}"
-        if _REFERENCE_PATTERNS.search(head_sample):
-            return (
-                True,
-                "Tài liệu dạng bảng tra cứu / thuật ngữ / cheat-sheet — khuyến nghị học nhanh Không cần Project.",
-            )
-        if headings:
-            ref_headings = sum(1 for h in headings if _REFERENCE_PATTERNS.search(h))
-            if ref_headings > 0 and (ref_headings / len(headings)) >= 0.4:
-                return (
-                    True,
-                    "Cấu trúc tài liệu thiên về mục lục tra cứu / phụ lục — khuyến nghị Không cần Project.",
-                )
-
-        if (word_count < 450 and sec_cnt <= 2) or (0 < int(page_count or 0) <= 3 and word_count < 700):
-            return (
-                True,
-                "Tài liệu ngắn gọn (< 450 từ hoặc ≤ 3 trang) — khuyến nghị học trực tiếp Không cần Project.",
-            )
-
-        return False, ""
+        is_ref, _code, localized_reason = self.classify_reference_or_short_doc(
+            text,
+            toc,
+            title=title,
+            page_count=page_count,
+            section_count=section_count,
+            language=language,
+        )
+        return is_ref, localized_reason
 
     def _try_llm_refine(
         self,

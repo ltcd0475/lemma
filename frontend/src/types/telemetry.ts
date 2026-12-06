@@ -1,7 +1,7 @@
 import type { DisciplineCategory } from "./futureStages.ts";
 import type { UIActionPayload } from "./uiActions.ts";
 
-export type OmniBoardTab = "scratchpad" | "simulation" | "graph" | "quiz";
+export type OmniBoardTab = "scratchpad" | "simulation" | "graph" | "quiz" | "project";
 export type OmniTab = OmniBoardTab;
 export type CourseViewMode = "section" | "course";
 export type QuizSubMode = "quiz" | "fsrs";
@@ -65,6 +65,17 @@ export interface LessonTelemetry {
   paused_concept: string;
 }
 
+export interface ProjectStudioTelemetry {
+  active_milestone_id?: string | null;
+  active_milestone_status?: string | null;
+  active_deliverable_id?: string | null;
+  draft_char_count: number;
+  submission_count: number;
+  pinned_blocks_count: number;
+  unmet_criteria_count: number;
+  linked_chapter: string;
+}
+
 export interface WorkspaceTelemetrySnapshot {
   captured_at_ms: number;
   user_id: string;
@@ -90,6 +101,7 @@ export interface WorkspaceTelemetrySnapshot {
   quiz: QuizTelemetry;
   simulation: SimulationTelemetry;
   lesson: LessonTelemetry;
+  project_studio?: ProjectStudioTelemetry | null;
 }
 
 export type LiveWorkspaceTelemetry = WorkspaceTelemetrySnapshot;

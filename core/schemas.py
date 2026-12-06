@@ -556,6 +556,19 @@ class LessonTelemetry(BaseModel):
     paused_concept: str = ""
 
 
+class ProjectStudioTelemetry(BaseModel):
+    """Live state of the Stage 3 Project Studio pane."""
+
+    active_milestone_id: Optional[str] = None
+    active_milestone_status: Optional[str] = None
+    active_deliverable_id: Optional[str] = None
+    draft_char_count: int = Field(default=0, ge=0)
+    submission_count: int = Field(default=0, ge=0)
+    pinned_blocks_count: int = Field(default=0, ge=0)
+    unmet_criteria_count: int = Field(default=0, ge=0)
+    linked_chapter: str = ""
+
+
 class WorkspaceTelemetrySnapshot(BaseModel):
     """Full live UI workspace snapshot attached to every tutor turn."""
 
@@ -569,7 +582,7 @@ class WorkspaceTelemetrySnapshot(BaseModel):
     subsection_idx: int = Field(default=0, ge=0)
     course_view_mode: Literal["section", "course"] = "section"
     depth_mode: DepthMode = "deep"
-    active_tab: Literal["scratchpad", "simulation", "graph", "quiz"] = "scratchpad"
+    active_tab: Literal["scratchpad", "simulation", "graph", "quiz", "project"] = "scratchpad"
     quiz_sub_mode: Literal["quiz", "fsrs"] = "quiz"
     stage_lock: Literal["auto", "dialogue", "split", "board"] = "auto"
     is_tutor_collapsed: bool = False
@@ -583,6 +596,7 @@ class WorkspaceTelemetrySnapshot(BaseModel):
     quiz: QuizTelemetry = Field(default_factory=QuizTelemetry)
     simulation: SimulationTelemetry = Field(default_factory=SimulationTelemetry)
     lesson: LessonTelemetry = Field(default_factory=LessonTelemetry)
+    project_studio: Optional[ProjectStudioTelemetry] = None
 
 
 LiveWorkspaceTelemetry = WorkspaceTelemetrySnapshot
@@ -599,7 +613,7 @@ UIAutonomyTier = Literal["auto_undo", "confirm_required"]
 UIActionStatus = Literal["applied", "undone", "confirmed", "cancelled", "failed"]
 
 UIActionOp = Literal[
-    # Tier 1 — safe / reversible (auto_undo) — 50 ops
+    # Tier 1 — safe / reversible (auto_undo) — 53 ops
     "switch_omni_tab",
     "switch_quiz_submode",
     "set_depth_mode",
@@ -650,6 +664,10 @@ UIActionOp = Literal[
     "create_user_profile",
     "enter_time_travel",
     "exit_time_travel",
+    "focus_project_milestone",
+    "pin_project_building_block",
+    "highlight_project_criterion",
+    "switch_hub_view",
     # Tier 2 — destructive / overwrite (confirm_required) — 13 ops
     "delete_course",
     "delete_document",
@@ -717,6 +735,10 @@ TIER1_AUTO_UNDO_OPS: frozenset[str] = frozenset({
     "create_user_profile",
     "enter_time_travel",
     "exit_time_travel",
+    "focus_project_milestone",
+    "pin_project_building_block",
+    "highlight_project_criterion",
+    "switch_hub_view",
 })
 
 TIER2_CONFIRM_REQUIRED_OPS: frozenset[str] = frozenset({
@@ -758,6 +780,10 @@ class UIAction(BaseModel):
     reason: str = ""
     confirmation_prompt: Optional[str] = None
     target_summary: Optional[str] = None
+    continuation_turn_id: Optional[str] = None
+    hop_index: int = Field(default=0, ge=0, le=3)
+    max_hops: int = Field(default=3, ge=1, le=3)
+    await_continuation: bool = False
 
     @model_validator(mode="after")
     def _enforce_tier_policy(self) -> "UIAction":
@@ -802,6 +828,10 @@ class UIActionResultPayload(BaseModel):
     op: UIActionOp
     status: UIActionStatus
     error: Optional[str] = None
+    workspace_telemetry: Optional[Dict[str, Any]] = None
+    continuation_turn_id: Optional[str] = None
+    hop_index: int = Field(default=0, ge=0)
+    barge_in: bool = False
 
 
 class TelemetrySignal(BaseModel):

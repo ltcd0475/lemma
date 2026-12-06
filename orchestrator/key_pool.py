@@ -409,7 +409,8 @@ def build_raw_langchain_model(
             model=model_name,
             temperature=temperature,
             max_output_tokens=max_tokens,
-            max_retries=1,
+            max_retries=0,
+            timeout=25,
             **extra_g,
         )
 
@@ -1027,12 +1028,21 @@ class KeyPoolManager:
                     if attempt >= max_attempts - 1:
                         raise
                 else:
-                    if attempt >= max_attempts - 1:
-                        raise
                     wait_s = min(20.0, 1.5 * (2 ** min(attempt, 3))) + jitter
                     with self._lock:
-                        slot.total_errors += 1
-                        slot.last_error = str(exc)[:220]
+                        slot.mark_cooldown(max(15.0, wait_s), str(exc))
+                        tried_failed_keys.add(slot.key_id)
+                        other_ready = self._select_slot_locked(prov, tried_failed_keys)
+                    if other_ready is not None:
+                        logger.info(
+                            "[KeyPool] %s hit transient error on %s; failing over immediately to %s",
+                            op_name,
+                            slot.masked_key,
+                            other_ready.masked_key,
+                        )
+                        continue
+                    if attempt >= max_attempts - 1:
+                        raise
                     slot.limiter.sleep(wait_s)
             finally:
                 with self._lock:

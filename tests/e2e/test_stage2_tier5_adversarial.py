@@ -421,10 +421,30 @@ def test_tier5_s2_gap08b_medicine_biology_and_all_disciplines_tier_parity_and_ws
     assert "STEM / CODE / QUANTITATIVE" in prompts
 
 
-def test_tier5_s2_stage3_and_stage4_boundaries_remain_404(api_client: Any) -> None:
-    """Stage 3 & 4 negative boundaries remain strictly 404 after Tier 5 hardening."""
-    assert api_client.get("/api/project-studio/workspaces").status_code == 404
-    assert api_client.post("/api/project-studio/sync", json={"course_id": "c1"}).status_code == 404
+def test_tier5_s2_stage3_mounted_validation_and_stage4_404_preserved(api_client: Any) -> None:
+    """Stage 3 routes enforce validation & Anti-Ghostwriting while Stage 4 remains strictly 404."""
+    assert api_client.get("/api/project-studio/workspaces").status_code == 400
+    assert (
+        api_client.get(
+            "/api/project-studio/workspaces",
+            params={"course_id": "nonexistent_c1", "user_id": "guest_01"},
+        ).status_code
+        == 404
+    )
+    assert api_client.post("/api/project-studio/sync", json={"course_id": "nonexistent_c1"}).status_code == 404
+    assert (
+        api_client.put(
+            "/api/project-studio/draft",
+            json={
+                "course_id": "nonexistent_c1",
+                "milestone_id": "ms_1",
+                "deliverable_id": "del_1",
+                "draft_content": "Tutor ghostwrite probe",
+                "actor": "tutor",
+            },
+        ).status_code
+        == 403
+    )
     assert api_client.get("/api/code-workbench/sessions").status_code == 404
     assert api_client.post("/api/code-workbench/dry-run", json={"code": "x=1"}).status_code == 404
 

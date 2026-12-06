@@ -26,6 +26,7 @@ import type {
 import { FormattedContent } from "../common/FormattedContent";
 import { useI18n } from "../../i18n";
 import { truncateTelemetryText } from "../../utils/workspaceTelemetry";
+import type { PinToProjectBlockInput } from "../../utils/stage2CourseState";
 
 export type ReaderMode = "pdf" | "markdown" | "figures";
 
@@ -91,6 +92,8 @@ interface StudentReferenceReaderProps {
     mainEntities: string[];
     anchorNodes: string[];
   }) => void;
+  canPinToProject?: boolean;
+  onPinToProjectBlock?: (block: PinToProjectBlockInput) => void;
 }
 
 export const StudentReferenceReader: React.FC<StudentReferenceReaderProps> = ({
@@ -109,6 +112,8 @@ export const StudentReferenceReader: React.FC<StudentReferenceReaderProps> = ({
   onMagicAction,
   onReaderTelemetryChange,
   onReaderDwellUpdate,
+  canPinToProject = false,
+  onPinToProjectBlock,
 }) => {
   const { tx } = useI18n();
   const reqSeq = jumpRequest?.seq ?? 0;
@@ -1051,6 +1056,36 @@ export const StudentReferenceReader: React.FC<StudentReferenceReaderProps> = ({
                         </button>
                       </>
                     )}
+                    {canPinToProject && onPinToProjectBlock && (
+                      <button
+                        type="button"
+                        data-testid="reader-crop-pin-project-btn"
+                        onClick={() => {
+                          if (!currentPage || !dragBox) return;
+                          onPinToProjectBlock({
+                            kind: "figure",
+                            title: tx(
+                              `Vùng PDF Trang ${currentPage.pageNumber}`,
+                              `PDF Crop Page ${currentPage.pageNumber}`
+                            ),
+                            content:
+                              cropQuestion.trim() ||
+                              tx(
+                                `Vùng trích từ trang ${currentPage.pageNumber} (${currentPage.section || effectiveSection})`,
+                                `Cropped figure from page ${currentPage.pageNumber} (${currentPage.section || effectiveSection})`
+                              ),
+                            source_surface: "reader",
+                            section_ref: currentPage.section || effectiveSection,
+                            page_number: currentPage.pageNumber,
+                            source_file: currentPage.sourceFile || documentName,
+                          });
+                        }}
+                        className="inline-flex items-center gap-1 px-2 py-1 rounded-lg bg-[#F0FDF4] hover:bg-[#15803D] border border-[#BBF7D0] text-[#15803D] hover:text-white font-semibold transition-colors"
+                      >
+                        <Pin className="w-3 h-3" strokeWidth={1.75} />
+                        <span>{tx("Ghim vào Project", "Pin to Project")}</span>
+                      </button>
+                    )}
                     <button
                       type="button"
                       onClick={() => setShowCustomAsk((v) => !v)}
@@ -1188,14 +1223,37 @@ export const StudentReferenceReader: React.FC<StudentReferenceReaderProps> = ({
                       {fig.page_number ? ` · ${tx(`Trang ${fig.page_number}`, `Page ${fig.page_number}`)}` : ""}
                     </div>
                   </div>
-                  <button
-                    type="button"
-                    onClick={() => onPinFigureToBoard(fig, section)}
-                    className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-[#EFF6FF] hover:bg-[#1D4ED8] border border-[#BFDBFE] text-[11px] font-semibold text-[#1D4ED8] hover:text-white shrink-0 transition-colors"
-                  >
-                    <Pin className="w-3 h-3" strokeWidth={1.75} />
-                    <span>{tx("Ghim lên Bảng", "Pin to Board")}</span>
-                  </button>
+                  <div className="flex items-center gap-1.5 shrink-0">
+                    {canPinToProject && onPinToProjectBlock && (
+                      <button
+                        type="button"
+                        data-testid={`reader-figure-pin-project-${fig.figure_id}`}
+                        onClick={() =>
+                          onPinToProjectBlock({
+                            kind: "figure",
+                            title: fig.title,
+                            content: fig.caption || fig.title,
+                            source_surface: "reader",
+                            section_ref: section,
+                            page_number: fig.page_number ?? null,
+                            source_file: fig.source_file || documentName,
+                          })
+                        }
+                        className="inline-flex items-center gap-1 px-2 py-1 rounded-lg bg-[#F0FDF4] hover:bg-[#15803D] border border-[#BBF7D0] text-[11px] font-semibold text-[#15803D] hover:text-white transition-colors"
+                      >
+                        <Pin className="w-3 h-3" strokeWidth={1.75} />
+                        <span>{tx("Ghim Project", "Pin to Project")}</span>
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      onClick={() => onPinFigureToBoard(fig, section)}
+                      className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-[#EFF6FF] hover:bg-[#1D4ED8] border border-[#BFDBFE] text-[11px] font-semibold text-[#1D4ED8] hover:text-white shrink-0 transition-colors"
+                    >
+                      <Pin className="w-3 h-3" strokeWidth={1.75} />
+                      <span>{tx("Ghim lên Bảng", "Pin to Board")}</span>
+                    </button>
+                  </div>
                 </div>
                 {fig.image_url && (
                   <img
@@ -1229,39 +1287,72 @@ export const StudentReferenceReader: React.FC<StudentReferenceReaderProps> = ({
                       <X className="w-3.5 h-3.5" strokeWidth={1.75} />
                     </button>
                   </div>
-                  {onMagicAction && (
+                  {(onMagicAction || (canPinToProject && onPinToProjectBlock)) && (
                     <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
-                      <button
-                        type="button"
-                        onClick={() => handleExcerptMagic("steps")}
-                        className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-[#EFF6FF] hover:bg-[#1D4ED8] text-[#1D4ED8] hover:text-white font-semibold transition-colors"
-                      >
-                        <Sparkles className="w-3 h-3" strokeWidth={1.75} />
-                        <span>{tx("Tách bước", "Break Down")}</span>
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => handleExcerptMagic("simulate")}
-                        className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-[#EFF6FF] hover:bg-[#1D4ED8] text-[#1D4ED8] hover:text-white font-semibold transition-colors"
-                      >
-                        <FlaskConical className="w-3 h-3" strokeWidth={1.75} />
-                        <span>{tx("Mô phỏng", "Simulate")}</span>
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => handleExcerptMagic("example")}
-                        className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-[#EFF6FF] hover:bg-[#1D4ED8] text-[#1D4ED8] hover:text-white font-semibold transition-colors"
-                      >
-                        <Lightbulb className="w-3 h-3" strokeWidth={1.75} />
-                        <span>{tx("Ví dụ nhỏ", "Example")}</span>
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => setShowCustomAsk((v) => !v)}
-                        className="ml-auto px-2 py-1 rounded-lg bg-[#F8FAFC] text-[#4B5565] hover:text-[#0B0D12] font-medium"
-                      >
-                        {tx("Hỏi riêng", "Ask")}
-                      </button>
+                      {onMagicAction && (
+                        <>
+                          <button
+                            type="button"
+                            onClick={() => handleExcerptMagic("steps")}
+                            className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-[#EFF6FF] hover:bg-[#1D4ED8] text-[#1D4ED8] hover:text-white font-semibold transition-colors"
+                          >
+                            <Sparkles className="w-3 h-3" strokeWidth={1.75} />
+                            <span>{tx("Tách bước", "Break Down")}</span>
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => handleExcerptMagic("simulate")}
+                            className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-[#EFF6FF] hover:bg-[#1D4ED8] text-[#1D4ED8] hover:text-white font-semibold transition-colors"
+                          >
+                            <FlaskConical className="w-3 h-3" strokeWidth={1.75} />
+                            <span>{tx("Mô phỏng", "Simulate")}</span>
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => handleExcerptMagic("example")}
+                            className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-[#EFF6FF] hover:bg-[#1D4ED8] text-[#1D4ED8] hover:text-white font-semibold transition-colors"
+                          >
+                            <Lightbulb className="w-3 h-3" strokeWidth={1.75} />
+                            <span>{tx("Ví dụ nhỏ", "Example")}</span>
+                          </button>
+                        </>
+                      )}
+                      {canPinToProject && onPinToProjectBlock && (
+                        <button
+                          type="button"
+                          data-testid="reader-excerpt-pin-project-btn"
+                          onClick={() => {
+                            if (!selectedText.trim() || !currentSecDetail) return;
+                            onPinToProjectBlock({
+                              kind: "excerpt",
+                              title: truncateTelemetryText(selectedText.trim(), 60),
+                              content: selectedText.trim(),
+                              source_surface: "reader",
+                              section_ref: currentSecDetail.section,
+                              page_number: currentSecDetail.page_images?.[0]?.page_number ?? null,
+                              source_file:
+                                currentSecDetail.primary_doc_id ||
+                                currentPage?.sourceFile ||
+                                documentName,
+                            });
+                            setSelectedText("");
+                            window.getSelection()?.removeAllRanges();
+                          }}
+                          className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-[#F0FDF4] hover:bg-[#15803D] border border-[#BBF7D0] text-[#15803D] hover:text-white font-semibold transition-colors"
+                        >
+                          <Pin className="w-3 h-3" strokeWidth={1.75} />
+                          <span>{tx("Ghim Project", "Pin to Project")}</span>
+                        </button>
+                      )}
+                      {onMagicAction && (
+                        <button
+                          type="button"
+                          onClick={() => setShowCustomAsk((v) => !v)}
+                          className="ml-auto px-2 py-1 rounded-lg bg-[#F8FAFC] text-[#4B5565] hover:text-[#0B0D12] font-medium"
+                        >
+                          {tx("Hỏi riêng", "Ask")}
+                        </button>
+                      )}
                     </div>
                   )}
                   {(showCustomAsk || !onMagicAction) && (

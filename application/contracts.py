@@ -16,6 +16,7 @@ class IngestDocumentRequest:
     ingestion_config: dict[str, Any] | None = None
     depth_choice: str | None = None
     discipline_override: str | None = None
+    language: str = ""
 
 
 @dataclass(frozen=True)

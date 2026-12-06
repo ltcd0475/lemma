@@ -6,6 +6,7 @@ from typing import Any, Dict, List, Optional, get_args
 from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel, Field
 
+from api.demo_guard import is_demo_active, upload_quota
 from api.dependencies import get_learning_app
 from api.routes.ws import manager as ws_manager
 from application.contracts import (
@@ -15,6 +16,7 @@ from application.contracts import (
 )
 from application.exceptions import OperationFailedError, ResourceNotFoundError, ValidationError
 from application.facade import LearningApplication
+from config.settings import settings
 from core.extension_contracts import DisciplineCategory, ProjectSelectionMode
 from core.schemas import DepthMode
 
@@ -57,11 +59,13 @@ class SimulationRequestPayload(BaseModel):
 class CourseCreatePayload(BaseModel):
     title: str = Field(..., description="Course Workspace title (duplicates allowed)")
     description: str = Field(default="", description="Optional course syllabus/notes")
+    language: Optional[str] = Field(default="")
 
 
 class CourseUpdatePayload(BaseModel):
     title: Optional[str] = Field(default=None, description="Updated course title")
     description: Optional[str] = Field(default=None, description="Updated description")
+    language: Optional[str] = Field(default="")
 
 
 class CourseModeSwitchPayload(BaseModel):
@@ -69,16 +73,19 @@ class CourseModeSwitchPayload(BaseModel):
     to_mode: DepthMode
     document_name: str = Field(default="")
     section_name: str = Field(default="")
+    language: Optional[str] = Field(default="")
 
 
 class CourseDisciplinePayload(BaseModel):
     user_id: str = Field(default="guest_01")
     category: Optional[DisciplineCategory]
+    language: Optional[str] = Field(default="")
 
 
 class ProjectSuggestionsPayload(BaseModel):
     user_id: str = Field(default="guest_01")
     refresh: bool = Field(default=False)
+    language: Optional[str] = Field(default="")
 
 
 class ProjectSelectPayload(BaseModel):
@@ -87,21 +94,37 @@ class ProjectSelectPayload(BaseModel):
     suggestion_id: Optional[str] = Field(default=None)
     custom_title: Optional[str] = Field(default=None)
     custom_summary: Optional[str] = Field(default=None)
+    language: Optional[str] = Field(default="")
 
 
 class ProjectTogglePayload(BaseModel):
     user_id: str = Field(default="guest_01")
     enabled: bool
+    language: Optional[str] = Field(default="")
+
+
+def _call_with_language(fn: Any, *args: Any, language: str = "", **kwargs: Any) -> Any:
+    try:
+        return fn(*args, language=language, **kwargs)
+    except TypeError as exc:
+        if "language" in str(exc):
+            return fn(*args, **kwargs)
+        raise
 
 
 @router.get("/courses")
 def list_courses(
     user_id: str = "guest_01",
+    language: str = "",
     facade: LearningApplication = Depends(get_learning_app),
 ) -> Dict[str, Any]:
     """List all Course Workspaces (multi-file study workspaces) with aggregated progress & FSRS due badges."""
     try:
-        courses = facade.list_courses(user_id=user_id.strip() or "guest_01")
+        courses = _call_with_language(
+            facade.list_courses,
+            user_id=user_id.strip() or "guest_01",
+            language=str(language or "").strip(),
+        )
         return {"courses": courses}
     except Exception as exc:
         raise HTTPException(status_code=500, detail=f"Failed to list courses: {str(exc)}")
@@ -111,12 +134,19 @@ def list_courses(
 def create_course(
     payload: CourseCreatePayload,
     user_id: str = "guest_01",
+    language: str = "",
     facade: LearningApplication = Depends(get_learning_app),
 ) -> Dict[str, Any]:
     """Create a new (even empty) Course Workspace with an immutable course_id."""
     try:
+        lang = str(payload.language or language or "").strip()
         created = facade.create_course(title=payload.title, description=payload.description)
-        details = facade.get_course_details(created["course_id"], user_id=user_id.strip() or "guest_01") or created
+        details = _call_with_language(
+            facade.get_course_details,
+            created["course_id"],
+            user_id=user_id.strip() or "guest_01",
+            language=lang,
+        ) or created
         return {"status": "success", "course": details}
     except (ValueError, ValidationError) as val_err:
         raise HTTPException(status_code=400, detail=str(val_err))
@@ -128,11 +158,17 @@ def create_course(
 def get_course_details(
     course_id: str,
     user_id: str = "guest_01",
+    language: str = "",
     facade: LearningApplication = Depends(get_learning_app),
 ) -> Dict[str, Any]:
     """Return one Course Workspace, its constituent files, progress, and parked pops."""
     try:
-        course = facade.get_course_details(course_id=course_id, user_id=user_id.strip() or "guest_01")
+        course = _call_with_language(
+            facade.get_course_details,
+            course_id=course_id,
+            user_id=user_id.strip() or "guest_01",
+            language=str(language or "").strip(),
+        )
         if course is None:
             raise HTTPException(status_code=404, detail="Course not found.")
         return {"course": course}
@@ -147,14 +183,21 @@ def update_course(
     course_id: str,
     payload: CourseUpdatePayload,
     user_id: str = "guest_01",
+    language: str = "",
     facade: LearningApplication = Depends(get_learning_app),
 ) -> Dict[str, Any]:
     """Rename a Course Workspace or update its description without touching document IDs."""
     try:
+        lang = str(payload.language or language or "").strip()
         updated = facade.update_course(course_id=course_id, title=payload.title, description=payload.description)
         if updated is None:
             raise HTTPException(status_code=404, detail="Course not found.")
-        details = facade.get_course_details(course_id=course_id, user_id=user_id.strip() or "guest_01") or updated
+        details = _call_with_language(
+            facade.get_course_details,
+            course_id=course_id,
+            user_id=user_id.strip() or "guest_01",
+            language=lang,
+        ) or updated
         return {"status": "success", "course": details}
     except HTTPException:
         raise
@@ -211,14 +254,17 @@ def get_course_syllabus(
     course_id: str,
     user_id: str = "guest_01",
     polish: bool = False,
+    language: str = "",
     facade: LearningApplication = Depends(get_learning_app),
 ) -> Dict[str, Any]:
     """Return merged Unified Course Syllabus view (sections, TOC, progress, call-stack) for a course."""
     try:
-        view = facade.get_course_syllabus_view(
+        view = _call_with_language(
+            facade.get_course_syllabus_view,
             course_id=course_id,
             user_id=user_id.strip() or "guest_01",
             polish_with_llm=polish,
+            language=str(language or "").strip(),
         )
         if view is None:
             raise HTTPException(status_code=404, detail="Course not found.")
@@ -235,13 +281,15 @@ def get_course_syllabus(
 def get_course_mode(
     course_id: str,
     user_id: str = "guest_01",
+    language: str = "",
     facade: LearningApplication = Depends(get_learning_app),
 ) -> Dict[str, Any]:
     """Return course-level depth mode, discipline profile, background extraction state, and project state."""
     try:
         clean_uid = user_id.strip() or "guest_01"
-        mode_state = facade.get_course_mode_state(course_id=course_id, user_id=clean_uid)
-        project_state = facade.get_course_project_state(course_id=course_id, user_id=clean_uid)
+        lang = str(language or "").strip()
+        mode_state = _call_with_language(facade.get_course_mode_state, course_id=course_id, user_id=clean_uid, language=lang)
+        project_state = _call_with_language(facade.get_course_project_state, course_id=course_id, user_id=clean_uid, language=lang)
         return {"mode_state": mode_state, "project_state": project_state}
     except ResourceNotFoundError as not_found:
         raise HTTPException(status_code=404, detail=str(not_found))
@@ -255,16 +303,20 @@ def get_course_mode(
 def switch_course_mode(
     course_id: str,
     payload: CourseModeSwitchPayload,
+    language: str = "",
     facade: LearningApplication = Depends(get_learning_app),
 ) -> Dict[str, Any]:
     """Switch a course between Express and Deep in 0s without losing progress, board sheets, or FSRS."""
     try:
-        return facade.switch_course_depth_mode(
+        lang = str(payload.language or language or "").strip()
+        return _call_with_language(
+            facade.switch_course_depth_mode,
             course_id=course_id,
             user_id=payload.user_id.strip() or "guest_01",
             to_mode=payload.to_mode,
             document_name=payload.document_name,
             section_name=payload.section_name,
+            language=lang,
         )
     except ResourceNotFoundError as not_found:
         raise HTTPException(status_code=404, detail=str(not_found))
@@ -278,14 +330,18 @@ def switch_course_mode(
 def update_course_discipline(
     course_id: str,
     payload: CourseDisciplinePayload,
+    language: str = "",
     facade: LearningApplication = Depends(get_learning_app),
 ) -> Dict[str, Any]:
     """Apply or clear 1-tap manual discipline override at the course level."""
     try:
-        return facade.set_course_discipline(
+        lang = str(payload.language or language or "").strip()
+        return _call_with_language(
+            facade.set_course_discipline,
             course_id=course_id,
             category=payload.category,
             user_id=payload.user_id.strip() or "guest_01",
+            language=lang,
         )
     except ResourceNotFoundError as not_found:
         raise HTTPException(status_code=404, detail=str(not_found))
@@ -299,13 +355,16 @@ def update_course_discipline(
 def get_course_project(
     course_id: str,
     user_id: str = "guest_01",
+    language: str = "",
     facade: LearningApplication = Depends(get_learning_app),
 ) -> Dict[str, Any]:
     """Return course-level Project suggestions, chapter-aligned Milestones, and freeze state."""
     try:
-        return facade.get_course_project_state(
+        return _call_with_language(
+            facade.get_course_project_state,
             course_id=course_id,
             user_id=user_id.strip() or "guest_01",
+            language=str(language or "").strip(),
         )
     except ResourceNotFoundError as not_found:
         raise HTTPException(status_code=404, detail=str(not_found))
@@ -319,16 +378,20 @@ def get_course_project(
 def generate_course_project_suggestions(
     course_id: str,
     payload: Optional[ProjectSuggestionsPayload] = None,
+    language: str = "",
     facade: LearningApplication = Depends(get_learning_app),
 ) -> Dict[str, Any]:
     """Generate 3 discipline-tailored Project suggestions for a course."""
     try:
         uid = (payload.user_id if payload else "guest_01").strip() or "guest_01"
         refresh = bool(payload.refresh) if payload else False
-        return facade.generate_project_suggestions(
+        lang = str((payload.language if payload else "") or language or "").strip()
+        return _call_with_language(
+            facade.generate_project_suggestions,
             course_id=course_id,
             user_id=uid,
             refresh=refresh,
+            language=lang,
         )
     except ResourceNotFoundError as not_found:
         raise HTTPException(status_code=404, detail=str(not_found))
@@ -342,17 +405,21 @@ def generate_course_project_suggestions(
 def select_course_project(
     course_id: str,
     payload: ProjectSelectPayload,
+    language: str = "",
     facade: LearningApplication = Depends(get_learning_app),
 ) -> Dict[str, Any]:
     """Select a suggested project, custom topic, or No Project, and auto-tick completed chapters."""
     try:
-        return facade.select_course_project(
+        lang = str(payload.language or language or "").strip()
+        return _call_with_language(
+            facade.select_course_project,
             course_id=course_id,
             user_id=payload.user_id.strip() or "guest_01",
             selection_mode=payload.selection_mode,
             suggestion_id=payload.suggestion_id or "",
             custom_title=payload.custom_title or "",
             custom_summary=payload.custom_summary or "",
+            language=lang,
         )
     except ResourceNotFoundError as not_found:
         raise HTTPException(status_code=404, detail=str(not_found))
@@ -366,14 +433,18 @@ def select_course_project(
 def toggle_course_project(
     course_id: str,
     payload: ProjectTogglePayload,
+    language: str = "",
     facade: LearningApplication = Depends(get_learning_app),
 ) -> Dict[str, Any]:
     """Enable (unfreeze + auto-tick) or disable (lossless freeze) a course project."""
     try:
-        return facade.toggle_course_project(
+        lang = str(payload.language or language or "").strip()
+        return _call_with_language(
+            facade.toggle_course_project,
             course_id=course_id,
             user_id=payload.user_id.strip() or "guest_01",
             enabled=payload.enabled,
+            language=lang,
         )
     except ResourceNotFoundError as not_found:
         raise HTTPException(status_code=404, detail=str(not_found))
@@ -483,21 +554,23 @@ def _resolve_course_stage2_payload(
     facade: LearningApplication,
     course_id: str,
     user_id: str,
+    language: str = "",
 ) -> tuple[Optional[Dict[str, Any]], Optional[Dict[str, Any]]]:
     if not course_id:
         return None, None
+    clean_lang = str(language or "").strip()
     mode_state: Optional[Dict[str, Any]] = None
     project_state: Optional[Dict[str, Any]] = None
     try:
         if hasattr(facade, "get_course_mode_state"):
-            ms = facade.get_course_mode_state(course_id, user_id=user_id)
+            ms = _call_with_language(facade.get_course_mode_state, course_id, user_id=user_id, language=clean_lang)
             if isinstance(ms, dict):
                 mode_state = ms
     except Exception:
         mode_state = None
     try:
         if hasattr(facade, "get_course_project_state"):
-            ps = facade.get_course_project_state(course_id, user_id=user_id)
+            ps = _call_with_language(facade.get_course_project_state, course_id, user_id=user_id, language=clean_lang)
             if isinstance(ps, dict):
                 project_state = ps
     except Exception:
@@ -519,6 +592,7 @@ async def ingest_document(
     target_course_id = str(request.query_params.get("course_id") or "").strip()
     target_course_title = str(request.query_params.get("course_title") or "").strip()
     target_display_name = str(request.query_params.get("display_name") or "").strip()
+    target_language = str(request.query_params.get("language") or "").strip()
     raw_depth_choice: Any = request.query_params.get("depth_choice")
     raw_discipline_override: Any = request.query_params.get("discipline_override")
     raw_ingestion_config: Any = request.query_params.get("ingestion_config")
@@ -536,6 +610,8 @@ async def ingest_document(
             target_course_title = str(form.get("course_title") or "").strip()
         if form.get("display_name"):
             target_display_name = str(form.get("display_name") or "").strip()
+        if not target_language and form.get("language"):
+            target_language = str(form.get("language") or "").strip()
         if raw_depth_choice is None and form.get("depth_choice") is not None:
             raw_depth_choice = form.get("depth_choice")
         if raw_discipline_override is None and form.get("discipline_override") is not None:
@@ -572,6 +648,8 @@ async def ingest_document(
                 target_course_title = str(body.get("course_title") or "").strip()
             if body.get("display_name"):
                 target_display_name = str(body.get("display_name") or "").strip()
+            if not target_language and body.get("language"):
+                target_language = str(body.get("language") or "").strip()
             if raw_depth_choice is None and "depth_choice" in body:
                 raw_depth_choice = body.get("depth_choice")
             if raw_discipline_override is None and "discipline_override" in body:
@@ -597,6 +675,13 @@ async def ingest_document(
 
     if len(target_content.encode("utf-8")) > MAX_INGEST_FILE_SIZE:
         raise HTTPException(status_code=413, detail="Document exceeds maximum allowed size of 50MB.")
+
+    if is_demo_active(request.headers):
+        upload_quota.check_and_count(
+            target_user_id,
+            target_name,
+            raw_file_bytes if raw_file_bytes is not None else target_content.encode("utf-8"),
+        )
 
     parsed_ingestion_config: Optional[Dict[str, Any]] = None
     if raw_ingestion_config is not None and raw_ingestion_config != "":
@@ -666,7 +751,8 @@ async def ingest_document(
         }
         if hasattr(facade, "prepare_ingest_request"):
             try:
-                prep_res = facade.prepare_ingest_request(
+                prep_res = _call_with_language(
+                    facade.prepare_ingest_request,
                     raw_name=target_name,
                     content=target_content,
                     file_bytes=raw_file_bytes,
@@ -677,6 +763,7 @@ async def ingest_document(
                     depth_choice=norm_depth_choice,
                     discipline_override=norm_discipline_override,
                     ingestion_config=parsed_ingestion_config,
+                    language=target_language,
                 )
             except TypeError:
                 prep_res = facade.prepare_ingest_request(
@@ -702,6 +789,7 @@ async def ingest_document(
                 ingestion_config=parsed_ingestion_config,
                 depth_choice=norm_depth_choice,
                 discipline_override=norm_discipline_override,
+                language=target_language,
             )
 
         resolved_cid = str(_course_meta.get("course_id") or getattr(ingest_req, "course_id", "") or "").strip()
@@ -714,8 +802,13 @@ async def ingest_document(
                     ingestion_svc.progress_callback = ws_manager.broadcast_from_thread
                 except Exception:
                     pass
-            job_info = facade.ingest_fast_start(ingest_req)
-            course_mode, project_state = _resolve_course_stage2_payload(facade, resolved_cid, target_user_id)
+            job_info = _call_with_language(facade.ingest_fast_start, ingest_req, language=target_language)
+            course_mode, project_state = _resolve_course_stage2_payload(
+                facade,
+                resolved_cid,
+                target_user_id,
+                language=target_language,
+            )
             resp: Dict[str, Any] = {
                 "status": "processing",
                 "file_name": ingest_req.file_name,
@@ -732,12 +825,17 @@ async def ingest_document(
                 resp["project_state"] = project_state
             return resp
 
-        events = list(facade.ingest(ingest_req))
+        events = list(_call_with_language(facade.ingest, ingest_req, language=target_language))
         errors = [e.message for e in events if e.kind.value == "error"]
         if errors:
             raise HTTPException(status_code=500, detail=f"Ingestion error: {'; '.join(errors)}")
 
-        course_mode, project_state = _resolve_course_stage2_payload(facade, resolved_cid, target_user_id)
+        course_mode, project_state = _resolve_course_stage2_payload(
+            facade,
+            resolved_cid,
+            target_user_id,
+            language=target_language,
+        )
         resp_sync: Dict[str, Any] = {
             "status": "success",
             "file_name": ingest_req.file_name,

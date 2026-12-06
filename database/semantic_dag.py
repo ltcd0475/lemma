@@ -513,6 +513,94 @@ class Neo4jManager(IGraphStore):
                             ts=t.get("timestamp"),
                         )
 
+                # 6. Sync Courses & Stage 3 CourseProjectState (bi-directional)
+                for r in session.run(
+                    "MATCH (c:Course) RETURN c.id AS id, c.course_json AS course_json, "
+                    "c.mode_state_json AS mode_json, c.updated_at AS updated_at"
+                ):
+                    cid = str(r.get("id") or "").strip()
+                    raw_cj = r.get("course_json")
+                    if not cid or not raw_cj:
+                        continue
+                    try:
+                        parsed_c = json.loads(str(raw_cj))
+                    except Exception:
+                        continue
+                    if not isinstance(parsed_c, dict):
+                        continue
+                    local_c = self._courses_store().get(cid)
+                    if local_c is None or int(parsed_c.get("updated_at") or 0) > int(local_c.get("updated_at") or 0):
+                        self._courses_store()[cid] = parsed_c
+                        stats["pulled"] += 1
+
+                for r in session.run(
+                    "MATCH (u:User)-[:HAS_PROJECT_STATE]->(ps:CourseProjectState) "
+                    "RETURN u.id AS uid, ps.course_id AS cid, ps.state_json AS state_json, ps.updated_at_ms AS updated_at_ms"
+                ):
+                    uid = str(r.get("uid") or "").strip()
+                    cid = str(r.get("cid") or "").strip()
+                    raw_sj = r.get("state_json")
+                    if not uid or not cid or not raw_sj:
+                        continue
+                    try:
+                        parsed_ps = json.loads(str(raw_sj))
+                    except Exception:
+                        continue
+                    if not isinstance(parsed_ps, dict):
+                        continue
+                    course_obj = self._courses_store().get(cid)
+                    if isinstance(course_obj, dict):
+                        p_states = course_obj.setdefault("project_states", {})
+                        if isinstance(p_states, dict):
+                            local_ps = p_states.get(uid)
+                            if not isinstance(local_ps, dict) or int(parsed_ps.get("updated_at_ms") or 0) > int(local_ps.get("updated_at_ms") or 0):
+                                p_states[uid] = parsed_ps
+                                if uid == "guest_01":
+                                    course_obj["project_state"] = json.loads(json.dumps(parsed_ps))
+                                stats["pulled"] += 1
+
+                for cid, course_obj in list(self._courses_store().items()):
+                    if not isinstance(course_obj, dict):
+                        continue
+                    session.run(
+                        """
+                        MERGE (c:Course {id: $cid})
+                        SET c.title = $title,
+                            c.description = $description,
+                            c.course_json = $course_json,
+                            c.mode_state_json = $mode_json,
+                            c.updated_at = $updated_at
+                        """,
+                        cid=cid,
+                        title=str(course_obj.get("title") or ""),
+                        description=str(course_obj.get("description") or ""),
+                        course_json=json.dumps(course_obj, ensure_ascii=False),
+                        mode_json=json.dumps(course_obj.get("mode_state") or {}, ensure_ascii=False),
+                        updated_at=int(course_obj.get("updated_at") or 0),
+                    )
+                    stats["pushed"] += 1
+                    p_states = course_obj.get("project_states")
+                    if isinstance(p_states, dict):
+                        for uid, ps_obj in p_states.items():
+                            if not isinstance(ps_obj, dict):
+                                continue
+                            session.run(
+                                """
+                                MERGE (u:User {id: $uid})
+                                MERGE (ps:CourseProjectState {key: $key})
+                                MERGE (u)-[:HAS_PROJECT_STATE]->(ps)
+                                SET ps.course_id = $cid,
+                                    ps.user_id = $uid,
+                                    ps.state_json = $state_json,
+                                    ps.updated_at_ms = $updated_at_ms
+                                """,
+                                uid=str(uid),
+                                key=f"{cid}::{uid}",
+                                cid=cid,
+                                state_json=json.dumps(ps_obj, ensure_ascii=False),
+                                updated_at_ms=int(ps_obj.get("updated_at_ms") or 0),
+                            )
+
             self._save_local_snapshot()
         except Exception as exc:
             print(f"[Neo4j] [!] sync_with_remote warning: {exc}")
@@ -596,6 +684,103 @@ class Neo4jManager(IGraphStore):
         stem = os.path.splitext(base)[0]
         return stem.strip() or base or "Tài liệu"
 
+    def _mirror_course_to_neo4j(self, course: Dict[str, Any]) -> None:
+        if not self._is_available() or not isinstance(course, dict):
+            return
+        cid = str(course.get("course_id") or "").strip()
+        if not cid:
+            return
+        try:
+            with self.driver.session() as session:
+                session.run(
+                    """
+                    MERGE (c:Course {id: $cid})
+                    SET c.title = $title,
+                        c.description = $description,
+                        c.course_json = $course_json,
+                        c.mode_state_json = $mode_json,
+                        c.updated_at = $updated_at
+                    """,
+                    cid=cid,
+                    title=str(course.get("title") or ""),
+                    description=str(course.get("description") or ""),
+                    course_json=json.dumps(course, ensure_ascii=False),
+                    mode_json=json.dumps(course.get("mode_state") or {}, ensure_ascii=False),
+                    updated_at=int(course.get("updated_at") or 0),
+                )
+        except Exception as exc:
+            print(f"[Neo4j] [!] _mirror_course_to_neo4j Error: {exc}")
+
+    def _mirror_project_state_to_neo4j(self, course_id: str, user_id: str, project_state: Dict[str, Any]) -> None:
+        if not self._is_available() or not isinstance(project_state, dict):
+            return
+        cid = str(course_id or "").strip()
+        uid = str(user_id or "guest_01").strip() or "guest_01"
+        if not cid:
+            return
+        try:
+            with self.driver.session() as session:
+                session.run(
+                    """
+                    MERGE (u:User {id: $uid})
+                    MERGE (ps:CourseProjectState {key: $key})
+                    MERGE (u)-[:HAS_PROJECT_STATE]->(ps)
+                    SET ps.course_id = $cid,
+                        ps.user_id = $uid,
+                        ps.state_json = $state_json,
+                        ps.updated_at_ms = $updated_at_ms
+                    """,
+                    uid=uid,
+                    key=f"{cid}::{uid}",
+                    cid=cid,
+                    state_json=json.dumps(project_state, ensure_ascii=False),
+                    updated_at_ms=int(project_state.get("updated_at_ms") or 0),
+                )
+        except Exception as exc:
+            print(f"[Neo4j] [!] _mirror_project_state_to_neo4j Error: {exc}")
+
+    def _pull_course_from_neo4j(self, course_id: str) -> Optional[Dict[str, Any]]:
+        if not self._is_available():
+            return None
+        cid = str(course_id or "").strip()
+        if not cid:
+            return None
+        try:
+            with self.driver.session() as session:
+                row = session.run(
+                    "MATCH (c:Course {id: $cid}) RETURN c.course_json AS course_json",
+                    cid=cid,
+                ).single()
+                if row and row.get("course_json"):
+                    parsed = json.loads(str(row["course_json"]))
+                    if isinstance(parsed, dict):
+                        self._courses_store()[cid] = parsed
+                        return dict(parsed)
+        except Exception as exc:
+            print(f"[Neo4j] [!] _pull_course_from_neo4j Error: {exc}")
+        return None
+
+    def _pull_project_state_from_neo4j(self, course_id: str, user_id: str) -> Optional[Dict[str, Any]]:
+        if not self._is_available():
+            return None
+        cid = str(course_id or "").strip()
+        uid = str(user_id or "guest_01").strip() or "guest_01"
+        if not cid:
+            return None
+        try:
+            with self.driver.session() as session:
+                row = session.run(
+                    "MATCH (ps:CourseProjectState {key: $key}) RETURN ps.state_json AS state_json",
+                    key=f"{cid}::{uid}",
+                ).single()
+                if row and row.get("state_json"):
+                    parsed = json.loads(str(row["state_json"]))
+                    if isinstance(parsed, dict):
+                        return parsed
+        except Exception as exc:
+            print(f"[Neo4j] [!] _pull_project_state_from_neo4j Error: {exc}")
+        return None
+
     def create_course(self, title: str, description: str = "", course_id: str = "") -> Dict[str, Any]:
         clean_title = str(title or "").strip() or "Môn học mới"
         cid = str(course_id or "").strip() or f"course_{uuid.uuid4().hex[:8]}"
@@ -610,6 +795,7 @@ class Neo4jManager(IGraphStore):
                     existing["description"] = description
                 existing["updated_at"] = now_ms
                 self._save_local_snapshot()
+                self._mirror_course_to_neo4j(existing)
                 return dict(existing)
             entry: Dict[str, Any] = {
                 "course_id": cid,
@@ -621,6 +807,7 @@ class Neo4jManager(IGraphStore):
             }
             courses[cid] = entry
             self._save_local_snapshot()
+            self._mirror_course_to_neo4j(entry)
             return dict(entry)
 
     def update_course(
@@ -633,7 +820,10 @@ class Neo4jManager(IGraphStore):
         with self._get_snapshot_lock():
             courses = self._courses_store()
             if not cid or cid not in courses:
-                return None
+                if cid and cid not in courses:
+                    self._pull_course_from_neo4j(cid)
+                if not cid or cid not in courses:
+                    return None
             course = courses[cid]
             if title is not None and title.strip():
                 course["title"] = title.strip()
@@ -641,14 +831,32 @@ class Neo4jManager(IGraphStore):
                 course["description"] = description.strip()
             course["updated_at"] = int(time.time() * 1000)
             self._save_local_snapshot()
+            self._mirror_course_to_neo4j(course)
             return dict(course)
 
     def get_course(self, course_id: str) -> Optional[Dict[str, Any]]:
         cid = str(course_id or "").strip()
         c = self._courses_store().get(cid)
+        if not isinstance(c, dict) and cid:
+            c = self._pull_course_from_neo4j(cid)
         return dict(c) if isinstance(c, dict) else None
 
     def list_courses(self) -> List[Dict[str, Any]]:
+        if self._is_available():
+            try:
+                with self.driver.session() as session:
+                    for row in session.run("MATCH (c:Course) RETURN c.id AS id, c.course_json AS course_json"):
+                        cid = str(row.get("id") or "").strip()
+                        raw_cj = row.get("course_json")
+                        if cid and raw_cj and cid not in self._courses_store():
+                            try:
+                                parsed = json.loads(str(raw_cj))
+                                if isinstance(parsed, dict):
+                                    self._courses_store()[cid] = parsed
+                            except Exception:
+                                pass
+            except Exception as exc:
+                print(f"[Neo4j] [!] list_courses Error: {exc}")
         items = [dict(c) for c in self._courses_store().values() if isinstance(c, dict)]
         items.sort(key=lambda c: int(c.get("updated_at") or c.get("created_at") or 0), reverse=True)
         return items
@@ -733,6 +941,7 @@ class Neo4jManager(IGraphStore):
             course["documents"] = docs
             course["updated_at"] = now_ms
             self._save_local_snapshot()
+            self._mirror_course_to_neo4j(course)
             return dict(course)
 
     def get_course_mode_state(self, course_id: str) -> Optional[Dict[str, Any]]:
@@ -742,8 +951,24 @@ class Neo4jManager(IGraphStore):
         with self._get_snapshot_lock():
             course = self._courses_store().get(cid)
             if not isinstance(course, dict):
+                course = self._pull_course_from_neo4j(cid)
+            if not isinstance(course, dict):
                 return None
             ms = course.get("mode_state")
+            if not isinstance(ms, dict) and self._is_available():
+                try:
+                    with self.driver.session() as session:
+                        row = session.run(
+                            "MATCH (c:Course {id: $cid}) RETURN c.mode_state_json AS mode_json",
+                            cid=cid,
+                        ).single()
+                        if row and row.get("mode_json"):
+                            parsed = json.loads(str(row["mode_json"]))
+                            if isinstance(parsed, dict) and parsed:
+                                course["mode_state"] = parsed
+                                ms = parsed
+                except Exception:
+                    pass
             return json.loads(json.dumps(ms)) if isinstance(ms, dict) else None
 
     def save_course_mode_state(self, course_id: str, mode_state: Dict[str, Any]) -> Optional[Dict[str, Any]]:
@@ -754,6 +979,8 @@ class Neo4jManager(IGraphStore):
             courses = self._courses_store()
             course = courses.get(cid)
             if not isinstance(course, dict):
+                course = self._pull_course_from_neo4j(cid)
+            if not isinstance(course, dict):
                 return None
             now_ms = int(time.time() * 1000)
             stored = json.loads(json.dumps(mode_state))
@@ -762,6 +989,7 @@ class Neo4jManager(IGraphStore):
             course["mode_state"] = stored
             course["updated_at"] = now_ms
             self._save_local_snapshot()
+            self._mirror_course_to_neo4j(course)
             return json.loads(json.dumps(stored))
 
     def get_course_auto_discipline_profile(self, course_id: str) -> Optional[Dict[str, Any]]:
@@ -791,6 +1019,7 @@ class Neo4jManager(IGraphStore):
             course["auto_discipline_profile"] = stored
             course["updated_at"] = now_ms
             self._save_local_snapshot()
+            self._mirror_course_to_neo4j(course)
             return json.loads(json.dumps(stored))
 
     @staticmethod
@@ -812,16 +1041,26 @@ class Neo4jManager(IGraphStore):
         with self._get_snapshot_lock():
             course = self._courses_store().get(cid)
             if not isinstance(course, dict):
+                course = self._pull_course_from_neo4j(cid)
+            if not isinstance(course, dict):
                 return None
             p_states = course.get("project_states")
             if isinstance(p_states, dict):
                 if isinstance(p_states.get(uid), dict):
                     return json.loads(json.dumps(p_states[uid]))
+                remote_ps = self._pull_project_state_from_neo4j(cid, uid)
+                if isinstance(remote_ps, dict):
+                    p_states[uid] = remote_ps
+                    return json.loads(json.dumps(remote_ps))
                 if not p_states:
                     legacy_ps = course.get("project_state")
                     if self._legacy_project_state_belongs_to_user(legacy_ps, uid):
                         return json.loads(json.dumps(legacy_ps))
                 return None
+            remote_ps = self._pull_project_state_from_neo4j(cid, uid)
+            if isinstance(remote_ps, dict):
+                course["project_states"] = {uid: remote_ps}
+                return json.loads(json.dumps(remote_ps))
             ps = course.get("project_state")
             if self._legacy_project_state_belongs_to_user(ps, uid):
                 return json.loads(json.dumps(ps))
@@ -841,6 +1080,8 @@ class Neo4jManager(IGraphStore):
             courses = self._courses_store()
             course = courses.get(cid)
             if not isinstance(course, dict):
+                course = self._pull_course_from_neo4j(cid)
+            if not isinstance(course, dict):
                 return None
             now_ms = int(time.time() * 1000)
             stored = json.loads(json.dumps(project_state))
@@ -857,6 +1098,8 @@ class Neo4jManager(IGraphStore):
                 course["project_state"] = json.loads(json.dumps(stored))
             course["updated_at"] = now_ms
             self._save_local_snapshot()
+            self._mirror_project_state_to_neo4j(cid, uid, stored)
+            self._mirror_course_to_neo4j(course)
             return json.loads(json.dumps(stored))
 
     def record_course_project_suggestions(
@@ -892,6 +1135,7 @@ class Neo4jManager(IGraphStore):
                 changed = True
             if changed:
                 self._save_local_snapshot()
+                self._mirror_course_to_neo4j(course)
 
     def get_course_project_suggestions_archive(
         self,
@@ -983,6 +1227,7 @@ class Neo4jManager(IGraphStore):
             course["syllabus"] = stored
             course["updated_at"] = stored["updated_at"]
             self._save_local_snapshot()
+            self._mirror_course_to_neo4j(course)
             return json.loads(json.dumps(stored))
 
     def delete_course(self, course_id: str) -> List[str]:
@@ -1006,6 +1251,19 @@ class Neo4jManager(IGraphStore):
                     if str(t.get("file") or "").strip() != course_turn_marker
                 ]
             self._save_local_snapshot()
+            if self._is_available():
+                try:
+                    with self.driver.session() as session:
+                        session.run(
+                            "MATCH (c:Course {id: $cid}) DETACH DELETE c",
+                            cid=cid,
+                        )
+                        session.run(
+                            "MATCH (ps:CourseProjectState {course_id: $cid}) DETACH DELETE ps",
+                            cid=cid,
+                        )
+                except Exception as exc:
+                    print(f"[Neo4j] [!] delete_course Error: {exc}")
             return doc_ids
 
     def format_source_label(self, doc_id: str) -> str:
@@ -1808,6 +2066,148 @@ class Neo4jManager(IGraphStore):
 
         due_rows.sort(key=lambda item: item[0])
         return [row[1] for row in due_rows[:safe_limit]]
+
+    def get_user_learned_concepts(self, user_id: str = "guest_01") -> List[str]:
+        """Return sorted learned concept IDs from local snapshot and live Neo4j ``HAS_LEARNED`` edges."""
+        clean_uid = str(user_id or "guest_01").strip() or "guest_01"
+        learned = set(self._learned_store().get(clean_uid, set()))
+        if self._is_available():
+            try:
+                with self.driver.session() as session:
+                    rec = session.run(
+                        "MATCH (u:User {id: $user_id})-[:HAS_LEARNED]->(c:Concept) "
+                        "RETURN collect(DISTINCT c.id) AS ids",
+                        user_id=clean_uid,
+                    ).single()
+                    if rec:
+                        for raw_id in (rec.get("ids") or []):
+                            cid = str(raw_id or "").strip()
+                            if cid:
+                                learned.add(cid)
+            except Exception as exc:
+                print(f"[Neo4j] [!] get_user_learned_concepts Error: {exc}")
+        return sorted(learned)
+
+    def get_concept_readiness(
+        self,
+        user_id: str,
+        concept_ids: List[str],
+        now_ms: Optional[int] = None,
+        language: str = "vi",
+    ) -> List[Dict[str, Any]]:
+        """Return SemanticDAG + FSRS readiness status for each concept ID in both local and Neo4j modes."""
+        clean_uid = str(user_id or "guest_01").strip() or "guest_01"
+        lang = normalize_lang(language)
+        ordered_ids = list(
+            dict.fromkeys(str(cid or "").strip() for cid in (concept_ids or []) if str(cid or "").strip())
+        )
+        if not ordered_ids:
+            return []
+
+        ts = int(time.time() * 1000) if now_ms is None else int(now_ms)
+        concepts_store = self._concepts_store()
+        learned_set = set(self._learned_store().get(clean_uid, set()))
+        fsrs_store = self._fsrs_store()
+        misc_map: Dict[str, str] = {
+            cid: detail
+            for (uid, cid), detail in self._misconceptions_store().items()
+            if uid == clean_uid
+        }
+        remote_meta: Dict[str, Dict[str, Any]] = {}
+        remote_fsrs: Dict[str, Dict[str, Any]] = {}
+
+        if self._is_available():
+            try:
+                with self.driver.session() as session:
+                    rows = session.run(
+                        """
+                        UNWIND $concept_ids AS cid
+                        OPTIONAL MATCH (c:Concept {id: cid})
+                        OPTIONAL MATCH (u:User {id: $user_id})-[h:HAS_LEARNED]->(c)
+                        OPTIONAL MATCH (u)-[m:HAS_MISCONCEPTION]->(c)
+                        RETURN cid AS concept_id,
+                               coalesce(c.canonical_name, cid) AS canonical_name,
+                               coalesce(c.display_label, '') AS display_label,
+                               coalesce(c.aliases, []) AS aliases,
+                               h IS NOT NULL AS is_learned,
+                               h.fsrs_json AS h_fsrs,
+                               m IS NOT NULL AS has_misc,
+                               coalesce(m.detail, '') AS misc_detail,
+                               m.fsrs_json AS m_fsrs
+                        """,
+                        user_id=clean_uid,
+                        concept_ids=ordered_ids,
+                    )
+                    for row in rows:
+                        cid = str(row.get("concept_id") or "").strip()
+                        if not cid:
+                            continue
+                        remote_meta[cid] = {
+                            "canonical_name": str(row.get("canonical_name") or cid),
+                            "display_label": str(row.get("display_label") or ""),
+                            "aliases": list(row.get("aliases") or []),
+                        }
+                        if row.get("is_learned"):
+                            learned_set.add(cid)
+                        if row.get("has_misc"):
+                            misc_map.setdefault(cid, str(row.get("misc_detail") or ""))
+                        raw_fsrs = row.get("m_fsrs") or row.get("h_fsrs")
+                        if raw_fsrs and (clean_uid, cid) not in fsrs_store:
+                            try:
+                                parsed_card = json.loads(str(raw_fsrs))
+                                if isinstance(parsed_card, dict):
+                                    remote_fsrs[cid] = parsed_card
+                            except Exception:
+                                pass
+            except Exception as exc:
+                print(f"[Neo4j] [!] get_concept_readiness Error: {exc}")
+
+        results: List[Dict[str, Any]] = []
+        for cid in ordered_ids:
+            local_meta = concepts_store.get(cid) if isinstance(concepts_store.get(cid), dict) else {}
+            r_meta = remote_meta.get(cid, {})
+            canon = str(local_meta.get("canonical_name") or r_meta.get("canonical_name") or cid)
+            explicit_lbl = str(local_meta.get("display_label") or r_meta.get("display_label") or "")
+            aliases = list(dict.fromkeys([*(local_meta.get("aliases") or []), *(r_meta.get("aliases") or [])]))
+            if lang == "en":
+                label = canon if canon else self._pick_display_label(canon, explicit_lbl, aliases)
+            else:
+                label = self._pick_display_label(canon, explicit_lbl, aliases)
+
+            has_misc = cid in misc_map
+            misc_detail = str(misc_map.get(cid) or "")
+            card = fsrs_store.get((clean_uid, cid)) or remote_fsrs.get(cid)
+            is_learned = cid in learned_set
+
+            if has_misc:
+                status = "has_misconception"
+            elif card is not None:
+                next_ms = int(card.get("next_review_ms", ts) or ts)
+                r_float = compute_retrievability(
+                    float(card.get("stability", 3.173) or 3.173),
+                    int(card.get("last_review_ms", ts) or ts),
+                    now_ms=ts,
+                )
+                if next_ms <= ts or r_float < 0.90:
+                    status = "due"
+                else:
+                    status = "learned"
+            elif is_learned:
+                status = "learned"
+            else:
+                status = "unlearned"
+
+            results.append(
+                {
+                    "concept_id": cid,
+                    "label": label,
+                    "canonical_name": canon,
+                    "display_label": explicit_lbl,
+                    "status": status,
+                    "misconception_detail": misc_detail,
+                }
+            )
+        return results
 
     def save_lesson_session(
         self,

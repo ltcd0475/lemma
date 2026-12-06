@@ -21,6 +21,7 @@ from core.extension_contracts import (
     DisciplineCategory,
 )
 from core.schemas import (
+    ProjectStudioTelemetry,
     TIER1_AUTO_UNDO_OPS,
     TIER2_CONFIRM_REQUIRED_OPS,
     UIActionOp,
@@ -1556,17 +1557,17 @@ def test_t1_f9_04_syllabus_endpoint_reflects_chapter_project_alignment(api_clien
     ]
 
 
-def test_t1_f9_05_milestone_structure_excludes_stage3_grading_artifacts(api_client: Any) -> None:
+def test_t1_f9_05_milestone_structure_and_stage3_studio_routes_mounted(api_client: Any) -> None:
     content = _make_markdown_doc(
         "Stage 2 vs Stage 3 Scope",
-        [("Chapter 1: Scope", [("Section 1.1: Outline", "Stage 2 milestone outline only.")])],
+        [("Chapter 1: Scope", [("Section 1.1: Outline", "Stage 2 milestone outline and Stage 3 Studio mount.")])],
     )
     body = _ingest_doc(
         api_client,
         file_name=f"f9_scope_{uuid.uuid4().hex[:6]}.md",
         content=content,
         depth_choice="deep",
-        course_title="Stage 2 Scope Course",
+        course_title="Stage 2 & 3 Scope Course",
     )
     cid = body["course_id"]
     sel = api_client.post(
@@ -1574,9 +1575,54 @@ def test_t1_f9_05_milestone_structure_excludes_stage3_grading_artifacts(api_clie
         json={"user_id": "guest_01", "selection_mode": "custom", "custom_title": "Outline Only"},
     ).json()
     for ms in sel["workspace"]["milestones"]:
-        assert ms["status"] in {"locked", "available", "completed"}
-    assert api_client.get("/api/project-studio/workspaces").status_code == 404
-    assert api_client.post("/api/project-studio/deliverables", json={}).status_code == 404
+        assert ms["status"] in {"locked", "available", "in_progress", "submitted", "completed"}
+
+    assert api_client.get("/api/project-studio/workspaces").status_code == 400
+    assert (
+        api_client.get(
+            "/api/project-studio/workspaces",
+            params={"course_id": "unknown_s3_scope_xyz", "user_id": "guest_01"},
+        ).status_code
+        == 404
+    )
+    ws_resp = api_client.get(
+        "/api/project-studio/workspaces",
+        params={"course_id": cid, "user_id": "guest_01"},
+    )
+    assert ws_resp.status_code == 200
+    assert ws_resp.json()["workspace"]["project_id"] == sel["workspace"]["project_id"]
+
+    assert api_client.post("/api/project-studio/deliverables", json={}).status_code == 422
+    ms_id = sel["workspace"]["milestones"][0]["milestone_id"]
+    deliv_id = sel["workspace"]["milestones"][0]["deliverables"][0]["deliverable_id"]
+    assert (
+        api_client.post(
+            "/api/project-studio/deliverables",
+            json={
+                "user_id": "guest_01",
+                "course_id": cid,
+                "milestone_id": ms_id,
+                "deliverable_id": deliv_id,
+                "draft_content": "   ",
+            },
+        ).status_code
+        == 400
+    )
+    assert (
+        api_client.post(
+            "/api/project-studio/deliverables",
+            json={
+                "user_id": "guest_01",
+                "course_id": cid,
+                "milestone_id": ms_id,
+                "deliverable_id": deliv_id,
+                "draft_content": "Tutor ghostwritten draft",
+                "actor": "tutor",
+            },
+        ).status_code
+        == 403
+    )
+    assert api_client.get("/api/code-workbench/sessions").status_code == 404
 
 
 # ==============================================================================
@@ -1782,23 +1828,50 @@ def test_t1_f10_05_project_toggle_never_modifies_fsrs_mastery_or_chat(
 
 def test_t1_f11_01_ui_action_ops_and_telemetry_schema_parity() -> None:
     all_ops = set(get_args(UIActionOp))
-    assert len(TIER1_AUTO_UNDO_OPS) == 50
+    assert len(TIER1_AUTO_UNDO_OPS) == 53
     assert len(TIER2_CONFIRM_REQUIRED_OPS) == 13
-    assert len(all_ops) == 63
-    assert {"set_depth_mode", "set_course_discipline", "set_course_project"}.issubset(all_ops)
-    assert {"set_depth_mode", "set_course_discipline", "set_course_project"}.issubset(TIER1_AUTO_UNDO_OPS)
+    assert len(all_ops) == 66
+    assert {
+        "set_depth_mode",
+        "set_course_discipline",
+        "set_course_project",
+        "focus_project_milestone",
+        "pin_project_building_block",
+        "highlight_project_criterion",
+    }.issubset(all_ops)
+    assert {
+        "set_depth_mode",
+        "set_course_discipline",
+        "set_course_project",
+        "focus_project_milestone",
+        "pin_project_building_block",
+        "highlight_project_criterion",
+    }.issubset(TIER1_AUTO_UNDO_OPS)
 
     snap = WorkspaceTelemetrySnapshot(
+        active_tab="project",
         discipline_category="humanities_law",
         project_enabled=True,
         project_frozen=False,
         project_title="Constitutional Brief",
+        project_studio=ProjectStudioTelemetry(
+            active_milestone_id="ms_1",
+            active_milestone_status="available",
+            active_deliverable_id="del_1",
+            draft_char_count=42,
+            submission_count=1,
+            pinned_blocks_count=2,
+            unmet_criteria_count=1,
+            linked_chapter="Chapter 1",
+        ),
     )
     dumped = snap.model_dump()
+    assert dumped["active_tab"] == "project"
     assert dumped["discipline_category"] == "humanities_law"
     assert dumped["project_enabled"] is True
     assert dumped["project_frozen"] is False
     assert dumped["project_title"] == "Constitutional Brief"
+    assert dumped["project_studio"]["active_milestone_id"] == "ms_1"
 
     ui_ts = (FRONTEND_DIR / "types" / "uiActions.ts").read_text(encoding="utf-8")
     tel_ts = (FRONTEND_DIR / "types" / "telemetry.ts").read_text(encoding="utf-8")
@@ -1806,9 +1879,23 @@ def test_t1_f11_01_ui_action_ops_and_telemetry_schema_parity() -> None:
     for text in (ui_ts, tel_ts, fut_ts):
         assert not re.search(r"\benum\b", text)
 
-    for op in ("set_depth_mode", "set_course_discipline", "set_course_project"):
+    for op in (
+        "set_depth_mode",
+        "set_course_discipline",
+        "set_course_project",
+        "focus_project_milestone",
+        "pin_project_building_block",
+        "highlight_project_criterion",
+    ):
         assert op in ui_ts
-    for field in ("discipline_category", "project_enabled", "project_frozen", "project_title"):
+    for field in (
+        "discipline_category",
+        "project_enabled",
+        "project_frozen",
+        "project_title",
+        "ProjectStudioTelemetry",
+        "project_studio",
+    ):
         assert field in tel_ts
     for sym in (
         "ProjectSelectionMode",
@@ -1817,6 +1904,10 @@ def test_t1_f11_01_ui_action_ops_and_telemetry_schema_parity() -> None:
         "ProjectSuggestion",
         "CourseModeState",
         "CourseProjectState",
+        "ProjectBuildingBlock",
+        "ProjectSubmissionRevision",
+        "CriterionReviewResult",
+        "MilestoneConceptBadge",
     ):
         assert sym in fut_ts
 

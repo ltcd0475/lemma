@@ -8,6 +8,7 @@ import time
 from typing import Dict, Any, List, Optional
 from qdrant_client import QdrantClient, models
 from qdrant_client.models import PointStruct, VectorParams, Distance
+os.environ.setdefault("HF_HUB_DISABLE_XET", "1")
 from fastembed import TextEmbedding
 from core.interfaces import IVectorStore, ILLMService
 
@@ -16,11 +17,25 @@ class LocalFastEmbedder:
     """Lightweight native FastEmbed wrapper replacing deprecated langchain-community."""
 
     DEFAULT_MODEL = "sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2"
+    _MODEL_CACHE: Dict[tuple, Any] = {}
+    _MODEL_LOCK = threading.Lock()
 
     def __init__(self, model_name: str = DEFAULT_MODEL, batch_size: int = 256):
         self.model_name = model_name
         self.batch_size = batch_size
-        self.model = TextEmbedding(model_name=model_name)
+        raw_threads = os.getenv("FASTEMBED_THREADS", "").strip()
+        threads = int(raw_threads) if raw_threads.isdigit() and int(raw_threads) > 0 else None
+        cache_key = (TextEmbedding, model_name, threads)
+        with self._MODEL_LOCK:
+            cached = self._MODEL_CACHE.get(cache_key)
+            if cached is None:
+                cached = (
+                    TextEmbedding(model_name=model_name, threads=threads)
+                    if threads is not None
+                    else TextEmbedding(model_name=model_name)
+                )
+                self._MODEL_CACHE[cache_key] = cached
+            self.model = cached
 
     def embed_documents(self, texts: List[str]) -> List[List[float]]:
         if not texts:
@@ -302,6 +317,8 @@ class QdrantVectorStore(IVectorStore):
                     print(f"[Qdrant] Could not clear FastEmbed cache {cache_path}: {exc}")
 
     def _reinitialize_embed_model(self) -> None:
+        with LocalFastEmbedder._MODEL_LOCK:
+            LocalFastEmbedder._MODEL_CACHE.clear()
         self.embed_model = LocalFastEmbedder()
 
     def _embed_query_safe(self, text: str) -> List[float]:

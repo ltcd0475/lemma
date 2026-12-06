@@ -22,6 +22,7 @@ import {
   MapPin,
   Pause,
   PenTool,
+  Pin,
   Play,
   Plus,
   Quote,
@@ -50,7 +51,11 @@ import type {
   VisualActionPayload,
   VisualFigure,
 } from "../../types";
-import { resolveBoardDisciplineStyle } from "../../utils/stage2CourseState";
+import {
+  resolveBoardDisciplineStyle,
+  type PinToProjectBlockInput,
+} from "../../utils/stage2CourseState";
+import { truncateTelemetryText } from "../../utils/workspaceTelemetry";
 import type { GuidedStepperState } from "../../hooks/useGuidedStepper";
 import { FormattedContent } from "../common/FormattedContent";
 import { KatexMath } from "../common/KatexMath";
@@ -129,6 +134,7 @@ interface ChalkboardScratchpadProps {
     clearedBySheet?: Record<string, number>;
   } | null;
   simParamSyncRequest?: SimulationParamSyncRequest | null;
+  onPinToProjectBlock?: (block: PinToProjectBlockInput) => void;
 }
 
 function clamp1000(val: number): number {
@@ -164,6 +170,7 @@ interface PinnedFigureCardProps {
   onFocusStepInComposer?: (item: BoardActionItem) => void;
   onAskFigureInk?: (annotatedImageB64: string, figureId: string) => void;
   onJumpToSource?: (opts: { section?: string; pageNumber?: number; sourceFile?: string }) => void;
+  onPinToProject?: () => void;
 }
 
 const PinnedFigureCard: React.FC<PinnedFigureCardProps> = ({
@@ -178,6 +185,7 @@ const PinnedFigureCard: React.FC<PinnedFigureCardProps> = ({
   onFocusStepInComposer,
   onAskFigureInk,
   onJumpToSource,
+  onPinToProject,
 }) => {
   const { tx } = useI18n();
   const uid = useId().replace(/:/g, "_");
@@ -350,6 +358,17 @@ const PinnedFigureCard: React.FC<PinnedFigureCardProps> = ({
             >
               <PenTool className="w-3 h-3" strokeWidth={1.75} />
               <span>{figDrawMode ? tx("Tắt bút", "Pen Off") : tx("Khoanh hình", "Draw Ink")}</span>
+            </button>
+          )}
+          {onPinToProject && (
+            <button
+              type="button"
+              onClick={onPinToProject}
+              className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-[var(--surface-subtle)] hover:bg-[var(--accent-soft)] border border-[var(--border-hairline)] text-[11px] font-medium text-[var(--ink-muted)] hover:text-[var(--accent-ink)]"
+              title={tx("Ghim vào Khay Nguyên liệu Project", "Pin to Project Building Blocks")}
+            >
+              <Pin className="w-3 h-3" strokeWidth={1.75} />
+              <span>{tx("Ghim Project", "Pin Project")}</span>
             </button>
           )}
           <button
@@ -742,10 +761,104 @@ export const ChalkboardScratchpad: React.FC<ChalkboardScratchpadProps> = ({
   boardSyncSeq = 0,
   inkCommand = null,
   simParamSyncRequest = null,
+  onPinToProjectBlock,
 }) => {
   const { lang, tx, resolveConceptLabel } = useI18n();
   const boardDisciplineStyle = resolveBoardDisciplineStyle(disciplineCategory);
   const isArgumentBoard = boardDisciplineStyle === "argument_case";
+  const pinBoardItemToProject = onPinToProjectBlock
+    ? (item: BoardActionItem) => {
+        if (item.op === "write_eq" || item.op === "transform_eq") {
+          onPinToProjectBlock({
+            kind: "formula",
+            title:
+              item.note ||
+              item.reason ||
+              item.title ||
+              truncateTelemetryText(item.latex || "", 60) ||
+              tx("Công thức Bảng nháp", "Board Formula"),
+            content: item.narration || item.note || item.reason || "",
+            latex: item.latex || "",
+            source_surface: "scratchpad",
+            section_ref: item.section_ref || currentSectionDetail?.section || "",
+            page_number: item.page_number ?? null,
+            source_file: item.source_file || currentSectionDetail?.primary_doc_id || "",
+          });
+          return;
+        }
+        if (item.op === "pin_excerpt") {
+          const text = (item.markdown || item.text || "").trim();
+          onPinToProjectBlock({
+            kind: "excerpt",
+            title: item.title || truncateTelemetryText(text, 60) || tx("Trích dẫn trên bảng", "Board Excerpt"),
+            content: text,
+            source_surface: "scratchpad",
+            section_ref: item.section_ref || currentSectionDetail?.section || "",
+            page_number: item.page_number ?? null,
+            source_file: item.source_file || currentSectionDetail?.primary_doc_id || "",
+          });
+          return;
+        }
+        if (item.op === "pin_figure") {
+          onPinToProjectBlock({
+            kind: "figure",
+            title: item.title || item.figure_id || tx("Hình minh họa", "Figure"),
+            content: item.caption || item.narration || item.title || "",
+            source_surface: "scratchpad",
+            section_ref: item.section_ref || currentSectionDetail?.section || "",
+            page_number: item.page_number ?? null,
+            source_file: item.source_file || currentSectionDetail?.primary_doc_id || "",
+          });
+          return;
+        }
+        if (item.op === "trace_table") {
+          const headers = item.headers || [];
+          const rows = item.rows || [];
+          const tableMd = [
+            headers.length ? `| ${headers.join(" | ")} |` : "",
+            headers.length ? `| ${headers.map(() => "---").join(" | ")} |` : "",
+            ...rows.map((r) => `| ${r.join(" | ")} |`),
+          ]
+            .filter(Boolean)
+            .join("\n");
+          onPinToProjectBlock({
+            kind: "note",
+            title: item.title || tx("Bảng chạy tay", "Trace Table"),
+            content: tableMd || item.narration || "",
+            source_surface: "scratchpad",
+            section_ref: currentSectionDetail?.section || "",
+            source_file: currentSectionDetail?.primary_doc_id || "",
+          });
+          return;
+        }
+        if (
+          item.op === "plot_math" ||
+          item.op === "vector_space" ||
+          item.op === "diagram_flow" ||
+          item.op === "matrix_op"
+        ) {
+          onPinToProjectBlock({
+            kind: "diagram",
+            title: item.title || item.op,
+            content: item.narration || item.title || item.op,
+            diagram_spec: JSON.stringify(item),
+            source_surface: "scratchpad",
+            section_ref: currentSectionDetail?.section || "",
+            source_file: currentSectionDetail?.primary_doc_id || "",
+          });
+          return;
+        }
+        const noteBody = (item.text || item.label || item.narration || "").trim();
+        onPinToProjectBlock({
+          kind: "note",
+          title: item.title || truncateTelemetryText(noteBody, 60) || tx("Ghi chú trên bảng", "Board Note"),
+          content: noteBody,
+          source_surface: "scratchpad",
+          section_ref: currentSectionDetail?.section || "",
+          source_file: currentSectionDetail?.primary_doc_id || "",
+        });
+      }
+    : undefined;
   void onQuickAskOnBoard;
   void onQuickInputFocusChange;
   const [sheetSelection, setSheetSelection] = useState<{
@@ -1862,6 +1975,7 @@ export const ChalkboardScratchpad: React.FC<ChalkboardScratchpadProps> = ({
                     isStreaming={isStreaming}
                     onSelect={toggleCardSelection}
                     onAskStep={() => (onFocusStepInComposer ? onFocusStepInComposer(item) : onAskBoardElement(item))}
+                    onPinToProject={pinBoardItemToProject}
                   />
                 );
               }
@@ -1874,6 +1988,7 @@ export const ChalkboardScratchpad: React.FC<ChalkboardScratchpadProps> = ({
                     isStreaming={isStreaming}
                     onSelect={toggleCardSelection}
                     onAskStep={() => (onFocusStepInComposer ? onFocusStepInComposer(item) : onAskBoardElement(item))}
+                    onPinToProject={pinBoardItemToProject}
                   />
                 );
               }
@@ -1887,6 +2002,7 @@ export const ChalkboardScratchpad: React.FC<ChalkboardScratchpadProps> = ({
                     disciplineStyle={boardDisciplineStyle}
                     onSelect={toggleCardSelection}
                     onAskStep={() => (onFocusStepInComposer ? onFocusStepInComposer(item) : onAskBoardElement(item))}
+                    onPinToProject={pinBoardItemToProject}
                   />
                 );
               }
@@ -1899,6 +2015,7 @@ export const ChalkboardScratchpad: React.FC<ChalkboardScratchpadProps> = ({
                     isStreaming={isStreaming}
                     onSelect={toggleCardSelection}
                     onAskStep={() => (onFocusStepInComposer ? onFocusStepInComposer(item) : onAskBoardElement(item))}
+                    onPinToProject={pinBoardItemToProject}
                   />
                 );
               }
@@ -1993,6 +2110,7 @@ export const ChalkboardScratchpad: React.FC<ChalkboardScratchpadProps> = ({
                     onFocusStepInComposer={onFocusStepInComposer}
                     onAskFigureInk={onAskFigureInk}
                     onJumpToSource={onJumpToSource}
+                    onPinToProject={pinBoardItemToProject ? () => pinBoardItemToProject(item) : undefined}
                   />
                 );
               }
@@ -2060,6 +2178,20 @@ export const ChalkboardScratchpad: React.FC<ChalkboardScratchpadProps> = ({
                           >
                             <span>{locText || tx("Mở sách gốc", "Open Source")}</span>
                             <ExternalLink className="w-2.5 h-2.5" strokeWidth={1.75} />
+                          </button>
+                        )}
+                        {pinBoardItemToProject && (
+                          <button
+                            type="button"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              pinBoardItemToProject(item);
+                            }}
+                            className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-medium text-[var(--ink-secondary)] hover:text-[var(--accent-ink)] hover:bg-[var(--accent-soft)] transition-colors"
+                            title={tx("Ghim vào Khay Nguyên liệu Project", "Pin to Project Building Blocks")}
+                          >
+                            <Pin className="w-3 h-3" strokeWidth={1.75} />
+                            <span>{tx("Ghim Project", "Pin Project")}</span>
                           </button>
                         )}
                         <button
@@ -2201,6 +2333,20 @@ export const ChalkboardScratchpad: React.FC<ChalkboardScratchpadProps> = ({
                               <Volume2 className="w-3.5 h-3.5" strokeWidth={1.75} />
                             </button>
                           )}
+                          {pinBoardItemToProject && (
+                            <button
+                              type="button"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                pinBoardItemToProject(item);
+                              }}
+                              className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-medium text-[var(--ink-secondary)] hover:text-[var(--accent-ink)] hover:bg-[var(--accent-soft)] transition-colors"
+                              title={tx("Ghim vào Khay Nguyên liệu Project", "Pin to Project Building Blocks")}
+                            >
+                              <Pin className="w-3 h-3" strokeWidth={1.75} />
+                              <span>{tx("Ghim Project", "Pin Project")}</span>
+                            </button>
+                          )}
                           <button
                             type="button"
                             onClick={askCardInComposer}
@@ -2319,6 +2465,20 @@ export const ChalkboardScratchpad: React.FC<ChalkboardScratchpadProps> = ({
                             <Target className="w-3 h-3 shrink-0" strokeWidth={1.75} />
                             <span>{item.pointer_label}</span>
                           </span>
+                        )}
+                        {pinBoardItemToProject && (
+                          <button
+                            type="button"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              pinBoardItemToProject(item);
+                            }}
+                            className="opacity-0 group-hover:opacity-100 inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-medium text-[var(--ink-secondary)] hover:text-[var(--accent-ink)] hover:bg-[var(--accent-soft)] transition-all"
+                            title={tx("Ghim vào Khay Nguyên liệu Project", "Pin to Project Building Blocks")}
+                          >
+                            <Pin className="w-3 h-3" strokeWidth={1.75} />
+                            <span>{tx("Ghim Project", "Pin Project")}</span>
+                          </button>
                         )}
                         <button
                           type="button"
@@ -2570,6 +2730,20 @@ export const ChalkboardScratchpad: React.FC<ChalkboardScratchpadProps> = ({
                         {item.title && <span>{item.title}</span>}
                       </div>
                       <div className="opacity-0 group-hover:opacity-100 focus-within:opacity-100 transition-opacity flex items-center gap-1">
+                        {pinBoardItemToProject && (
+                          <button
+                            type="button"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              pinBoardItemToProject(item);
+                            }}
+                            className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-medium text-[var(--ink-secondary)] hover:text-[var(--accent-ink)] hover:bg-[var(--accent-soft)] transition-colors"
+                            title={tx("Ghim vào Khay Nguyên liệu Project", "Pin to Project Building Blocks")}
+                          >
+                            <Pin className="w-3 h-3" strokeWidth={1.75} />
+                            <span>{tx("Ghim Project", "Pin Project")}</span>
+                          </button>
+                        )}
                         <button
                           type="button"
                           onClick={askCardInComposer}

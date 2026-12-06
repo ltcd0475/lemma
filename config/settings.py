@@ -51,6 +51,9 @@ class Settings(BaseSettings):
     stream_agent_outputs: bool = Field(default=True)
     local_data_dir: str = Field(default="data")
 
+    # Public web demo: blocks destructive routes, caps uploads, serves the built frontend
+    demo_mode: bool = Field(default=False)
+
     model_config = SettingsConfigDict(env_file=".env", env_file_encoding="utf-8", extra="ignore")
 
 settings = Settings()

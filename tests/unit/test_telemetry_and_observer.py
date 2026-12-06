@@ -22,6 +22,7 @@ from core.schemas import (
     GraphTelemetry,
     ImplicitObservationPayload,
     LessonTelemetry,
+    ProjectStudioTelemetry,
     QuizTelemetry,
     ReaderTelemetry,
     SimulationTelemetry,
@@ -1514,4 +1515,53 @@ def test_stage2_telemetry_summarizer_and_coerce_snapshot():
     assert "discipline=" not in ws_active_summary
     assert "project=on" in ws_active_summary
     assert "project_title=" not in ws_active_summary
+
+
+def test_stage3_project_studio_telemetry_and_coerce_snapshot():
+    from runtime.telemetry_observer import _coerce_snapshot
+
+    snap = WorkspaceTelemetrySnapshot(
+        course_id="c_proj",
+        active_tab="project",
+        project_enabled=True,
+        project_studio=ProjectStudioTelemetry(
+            active_milestone_id="ms_1",
+            active_milestone_status="in_progress",
+            active_deliverable_id="del_1",
+            draft_char_count=256,
+            submission_count=2,
+            pinned_blocks_count=4,
+            unmet_criteria_count=1,
+            linked_chapter="Chapter 3",
+        ),
+    )
+    assert snap.active_tab == "project"
+    assert snap.project_studio is not None
+    assert snap.project_studio.pinned_blocks_count == 4
+
+    # _coerce_snapshot preserves project_studio when sibling fields fail validation
+    dirty = {
+        "course_id": "c_proj",
+        "active_tab": "project",
+        "reader": {"page_number": -10, "is_open": True},
+        "project_studio": {
+            "active_milestone_id": "ms_2",
+            "active_milestone_status": "submitted",
+            "draft_char_count": -5,
+            "submission_count": 3,
+            "pinned_blocks_count": 2,
+            "unmet_criteria_count": 1,
+            "linked_chapter": "Chapter 4",
+        },
+    }
+    coerced = _coerce_snapshot(dirty)
+    assert coerced is not None
+    assert coerced.active_tab == "project"
+    assert coerced.reader.is_open is True
+    assert coerced.project_studio is not None
+    assert coerced.project_studio.active_milestone_id == "ms_2"
+    assert coerced.project_studio.draft_char_count == 0
+    assert coerced.project_studio.submission_count == 3
+    assert coerced.project_studio.pinned_blocks_count == 2
+    assert coerced.project_studio.linked_chapter == "Chapter 4"
 

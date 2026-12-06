@@ -130,7 +130,7 @@ def evaluate_misconception_evidence(
     *,
     misconception: str,
     evidence_quote: str,
-    source_kind: Literal["chat", "scratchpad", "quiz", "blank", "hotspot"],
+    source_kind: Literal["chat", "scratchpad", "quiz", "blank", "hotspot", "project"],
     candidate_sources: Sequence[str],
 ) -> Dict[str, Any]:
     """Classify a candidate misconception as ``verified_evidence`` or ``tentative``."""

@@ -136,6 +136,7 @@ export interface CourseModeState {
   deep_ready: boolean;
   recommend_no_project: boolean;
   recommend_no_project_reason: string;
+  recommend_no_project_reason_code?: string;
   updated_at_ms: number;
 }
 
@@ -146,6 +147,7 @@ export interface CourseProjectState {
   selection_mode: ProjectSelectionMode;
   recommend_no_project: boolean;
   recommend_no_project_reason: string;
+  recommend_no_project_reason_code?: string;
   suggestions: ProjectSuggestion[];
   workspace?: ProjectStudioWorkspace | null;
   chapter_links: ChapterProjectLink[];
@@ -167,6 +169,115 @@ export const PROJECT_MILESTONE_STATUSES = {
 export type ProjectMilestoneStatus =
   (typeof PROJECT_MILESTONE_STATUSES)[keyof typeof PROJECT_MILESTONE_STATUSES];
 
+export const CONCEPT_READINESS_STATUSES = {
+  LEARNED: "learned",
+  UNLEARNED: "unlearned",
+  DUE: "due",
+  HAS_MISCONCEPTION: "has_misconception",
+} as const;
+
+export type ConceptReadinessStatus =
+  (typeof CONCEPT_READINESS_STATUSES)[keyof typeof CONCEPT_READINESS_STATUSES];
+
+export const CRITERION_VERDICT_STATUSES = {
+  MET: "met",
+  PARTIAL: "partial",
+  UNMET: "unmet",
+} as const;
+
+export type CriterionVerdictStatus =
+  (typeof CRITERION_VERDICT_STATUSES)[keyof typeof CRITERION_VERDICT_STATUSES];
+
+export const PROJECT_BUILDING_BLOCK_KINDS = {
+  FORMULA: "formula",
+  DIAGRAM: "diagram",
+  EXCERPT: "excerpt",
+  NOTE: "note",
+  FIGURE: "figure",
+} as const;
+
+export type ProjectBuildingBlockKind =
+  (typeof PROJECT_BUILDING_BLOCK_KINDS)[keyof typeof PROJECT_BUILDING_BLOCK_KINDS];
+
+export const BUILDING_BLOCK_SOURCE_SURFACES = {
+  TUTOR: "tutor",
+  SCRATCHPAD: "scratchpad",
+  READER: "reader",
+  PROJECT: "project",
+} as const;
+
+export type BuildingBlockSourceSurface =
+  (typeof BUILDING_BLOCK_SOURCE_SURFACES)[keyof typeof BUILDING_BLOCK_SOURCE_SURFACES];
+
+export const MILESTONE_TEMPLATE_KINDS = {
+  STEM_SYMBOLIC: "stem_symbolic",
+  ARGUMENT_CASE: "argument_case",
+  BALANCED: "balanced",
+} as const;
+
+export type MilestoneTemplateKind =
+  (typeof MILESTONE_TEMPLATE_KINDS)[keyof typeof MILESTONE_TEMPLATE_KINDS];
+
+export interface MilestoneConceptBadge {
+  concept_id: string;
+  label: string;
+  status: ConceptReadinessStatus;
+  misconception_detail: string;
+}
+
+export interface DeliverableCitation {
+  citation_id: string;
+  source_file: string;
+  section_name: string;
+  page_number?: number | null;
+  quote: string;
+}
+
+export interface ProjectBuildingBlock {
+  block_id: string;
+  milestone_id?: string | null;
+  kind: ProjectBuildingBlockKind;
+  title: string;
+  content: string;
+  latex: string;
+  diagram_spec: string;
+  source_surface: BuildingBlockSourceSurface;
+  section_ref: string;
+  page_number?: number | null;
+  source_file: string;
+  created_at_ms: number;
+}
+
+export interface CriterionReviewResult {
+  criterion_index: number;
+  criterion_text: string;
+  status: CriterionVerdictStatus;
+  student_evidence_quote: string;
+  source_evidence_quote: string;
+  source_section: string;
+  source_page?: number | null;
+  evidence_guard_passed: boolean;
+  sympy_verified?: boolean | null;
+  feedback: string;
+}
+
+export interface ProjectSubmissionRevision {
+  revision_id: string;
+  version: number;
+  submitted_at_ms: number;
+  deliverable_id: string;
+  draft_snapshot: string;
+  citations_snapshot: DeliverableCitation[];
+  passed: boolean;
+  criteria_results: CriterionReviewResult[];
+  socratic_hint: string;
+  hint_level: number;
+  anti_spoiler_filtered: boolean;
+  misconception_concepts: string[];
+  recommended_chapter: string;
+  recommended_section: string;
+}
+
 export interface ProjectDeliverable {
   deliverable_id: string;
   title: string;
@@ -184,6 +295,9 @@ export interface ProjectDeliverable {
   submitted_uri?: string | null;
   is_verified: boolean;
   feedback: string;
+  draft_content?: string;
+  citations?: DeliverableCitation[];
+  updated_at_ms?: number;
 }
 
 export interface ProjectMilestone {
@@ -198,6 +312,9 @@ export interface ProjectMilestone {
   deliverables: ProjectDeliverable[];
   acceptance_criteria: string[];
   estimated_minutes?: number | null;
+  concept_badges?: MilestoneConceptBadge[];
+  revisions?: ProjectSubmissionRevision[];
+  template_kind?: MilestoneTemplateKind;
 }
 
 export interface ChapterProjectLink {
@@ -226,6 +343,11 @@ export interface ProjectStudioWorkspace {
   completion_percent: number;
   created_at_ms: number;
   updated_at_ms: number;
+  building_blocks?: ProjectBuildingBlock[];
+  source_suggestion_id?: string | null;
+  custom_title_authored?: boolean;
+  custom_summary_authored?: boolean;
+  language?: "vi" | "en";
 }
 
 // ---------------------------------------------------------------------------

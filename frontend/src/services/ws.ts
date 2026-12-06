@@ -28,8 +28,20 @@ class WebSocketClient {
   private pendingQueue: Array<{ type: string; payload: Record<string, unknown> }> = [];
 
   constructor(sessionId: string) {
-    const rawBase = (import.meta.env?.VITE_API_BASE_URL || "http://localhost:8000").replace(/\/+$/, "");
-    const wsBase = rawBase.replace(/^http:/, "ws:").replace(/^https:/, "wss:");
+    const configuredBase = import.meta.env?.VITE_API_BASE_URL;
+    const isNonLocalWebHost =
+      typeof window !== "undefined" &&
+      !["localhost", "127.0.0.1", "[::1]", ""].includes(window.location.hostname);
+    const rawBase = (
+      configuredBase
+        ? configuredBase
+        : isNonLocalWebHost
+          ? ""
+          : "http://localhost:8000"
+    ).replace(/\/+$/, "");
+    // An empty base (VITE_API_BASE_URL="/" or non-local web host) uses the page's own origin.
+    const httpBase = rawBase || window.location.origin;
+    const wsBase = httpBase.replace(/^http:/, "ws:").replace(/^https:/, "wss:");
     this.url = `${wsBase}/api/ws/session/${sessionId}`;
   }
 
@@ -192,12 +204,27 @@ class WebSocketClient {
       course_id?: string;
       user_id?: string;
       language?: AppLanguage;
+      reason?: string;
+      interaction_count?: number;
+      draft_velocity_cpm?: number;
+      draft_delta_60s?: number;
+      tab_switches_60s?: number;
+      is_chat_composing?: boolean;
+      course_view_mode?: "course" | "section";
     } = {}
   ): void {
     this.send("PING_IDLE", {
       idleSeconds,
       ...context,
       language: context.language || getStoredAppLanguage(),
+    });
+  }
+
+  public sendHumanBargeIn(reason: string = "human_barge_in", userId?: string): void {
+    this.send("HUMAN_BARGE_IN", {
+      reason,
+      timestamp: Date.now(),
+      ...(userId ? { user_id: userId } : {}),
     });
   }
 

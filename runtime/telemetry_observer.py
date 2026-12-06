@@ -18,6 +18,7 @@ from core.schemas import (
     ImplicitObservationPayload,
     ImplicitSignalKind,
     LessonTelemetry,
+    ProjectStudioTelemetry,
     QuizTelemetry,
     ReaderTelemetry,
     SimulationTelemetry,
@@ -95,6 +96,7 @@ _TELEMETRY_SUBMODELS: Dict[str, Any] = {
     "quiz": QuizTelemetry,
     "simulation": SimulationTelemetry,
     "lesson": LessonTelemetry,
+    "project_studio": ProjectStudioTelemetry,
 }
 
 
@@ -309,6 +311,37 @@ def summarize_telemetry_for_prompt(
             ctx_parts.append(f'project_title="{ptitle[:60]}"')
     if ctx_parts:
         segments.append(" ".join(ctx_parts))
+
+    # 5b. Stage 3 Project Studio pane state
+    ps = snap.project_studio
+    if ps is not None and not snap.project_frozen and (
+        ps.active_milestone_id
+        or ps.active_milestone_status
+        or ps.active_deliverable_id
+        or ps.linked_chapter
+        or ps.draft_char_count > 0
+        or ps.submission_count > 0
+        or ps.pinned_blocks_count > 0
+        or ps.unmet_criteria_count > 0
+    ):
+        ps_parts: List[str] = []
+        if ps.active_milestone_id:
+            ms_st = f"({ps.active_milestone_status})" if ps.active_milestone_status else ""
+            ps_parts.append(f"project_ms={_collapse_ws(ps.active_milestone_id)[:40]}{ms_st}")
+        elif ps.active_milestone_status:
+            ps_parts.append(f"project_ms_status={_collapse_ws(ps.active_milestone_status)[:24]}")
+        if ps.active_deliverable_id:
+            ps_parts.append(f"deliv={_collapse_ws(ps.active_deliverable_id)[:40]}")
+        if ps.linked_chapter:
+            ps_parts.append(f'ms_chap="{_collapse_ws(ps.linked_chapter)[:50]}"')
+        ps_parts.append(f"draft_chars={int(ps.draft_char_count)}")
+        if ps.submission_count > 0:
+            ps_parts.append(f"subs={int(ps.submission_count)}")
+        if ps.pinned_blocks_count > 0:
+            ps_parts.append(f"blocks={int(ps.pinned_blocks_count)}")
+        if ps.unmet_criteria_count > 0:
+            ps_parts.append(f"unmet={int(ps.unmet_criteria_count)}")
+        segments.append(" ".join(ps_parts))
 
     # 6. Active lesson state
     les = snap.lesson
@@ -817,6 +850,87 @@ class TelemetryObserver:
                 return obs
 
         return None
+
+
+def evaluate_proactive_gate(
+    *,
+    dwell_ms: float = 0.0,
+    interaction_count: int = 0,
+    draft_velocity_cpm: float = 0.0,
+    draft_delta_60s: int = 0,
+    tab_switches_60s: int = 0,
+    submission_count: int = 0,
+    unmet_criteria_count: int = 0,
+    quiz_flips: int = 0,
+    is_drawing: bool = False,
+    is_chat_composing: bool = False,
+    lesson_active: bool = False,
+    cold_start_already_emitted: bool = False,
+    cold_start_threshold_ms: float = 12_000.0,
+) -> Dict[str, Any]:
+    """Deterministic <1ms CPU 0-token 3-regime proactive timing gate.
+
+    Regime 1 (FLOW_PROTECTED): Always SILENT when learner is actively typing, drawing, or in an active lesson.
+    Regime 2 (COLD_START_STALL): Fires once per visit at >=12s idle with zero interactions (never dead-coded).
+    Regime 3 (WHEEL_SPINNING): Fires on tab thrashing without draft progress, repeated failed submissions, or quiz hesitation.
+    """
+    safe_dwell = max(0.0, _safe_float(dwell_ms, 0.0))
+    safe_velocity = max(0.0, _safe_float(draft_velocity_cpm, 0.0))
+    safe_tabs = max(0, _safe_int(tab_switches_60s, 0))
+    safe_subs = max(0, _safe_int(submission_count, 0))
+    safe_unmet = max(0, _safe_int(unmet_criteria_count, 0))
+    safe_flips = max(0, _safe_int(quiz_flips, 0))
+
+    # Regime 1: Flow Protection (anti-Clippy)
+    if safe_velocity > 15.0 or is_drawing or is_chat_composing or lesson_active:
+        return {
+            "decision": "SILENT",
+            "regime": "FLOW_PROTECTED",
+            "score": 0.0,
+            "reason": "learner_in_flow",
+        }
+
+    # Regime 2: Cold-Start Stall (12s once per course/lobby entry)
+    if (
+        not cold_start_already_emitted
+        and safe_dwell >= max(1000.0, float(cold_start_threshold_ms))
+        and max(0, _safe_int(interaction_count, 0)) == 0
+        and safe_velocity == 0.0
+    ):
+        return {
+            "decision": "TRIGGER_COLD_START",
+            "regime": "COLD_START_STALL",
+            "score": 1.0,
+            "reason": "cold_start_stall",
+        }
+
+    # Regime 3: Wheel-Spinning / Confusion Detection
+    tab_thrash = safe_tabs >= 5 and _safe_int(draft_delta_60s, 0) <= 0
+    repeated_unmet = safe_subs >= 2 and safe_unmet > 0
+    quiz_hesitation = safe_flips >= QUIZ_HESITATION_MIN_FLIPS
+
+    if tab_thrash or repeated_unmet or quiz_hesitation:
+        s_thrash = min(1.0, safe_tabs / 6.0)
+        p_ws = 0.85 if repeated_unmet else (0.75 if quiz_hesitation else 0.0)
+        score = round(max(0.65, 0.45 * s_thrash + 0.55 * p_ws), 3)
+        reason = (
+            "repeated_unmet_criteria"
+            if repeated_unmet
+            else ("tab_thrashing" if tab_thrash else "quiz_hesitation")
+        )
+        return {
+            "decision": "TRIGGER_WHEEL_SPINNING",
+            "regime": "WHEEL_SPINNING",
+            "score": score,
+            "reason": reason,
+        }
+
+    return {
+        "decision": "SILENT",
+        "regime": "QUIET_OBSERVING",
+        "score": 0.0,
+        "reason": "below_threshold",
+    }
 
 
 ImplicitObservationEngine = TelemetryObserver

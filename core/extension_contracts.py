@@ -120,6 +120,7 @@ class CourseModeState(BaseModel):
     deep_ready: bool = False
     recommend_no_project: bool = False
     recommend_no_project_reason: str = ""
+    recommend_no_project_reason_code: str = ""
     updated_at_ms: int = Field(default=0, ge=0)
 
 
@@ -134,6 +135,110 @@ ProjectMilestoneStatus = Literal[
     "submitted",
     "completed",
 ]
+
+ConceptReadinessStatus = Literal[
+    "learned",
+    "unlearned",
+    "due",
+    "has_misconception",
+]
+
+CriterionVerdictStatus = Literal[
+    "met",
+    "partial",
+    "unmet",
+]
+
+ProjectBuildingBlockKind = Literal[
+    "formula",
+    "diagram",
+    "excerpt",
+    "note",
+    "figure",
+]
+
+BuildingBlockSourceSurface = Literal[
+    "tutor",
+    "scratchpad",
+    "reader",
+    "project",
+]
+
+MilestoneTemplateKind = Literal[
+    "stem_symbolic",
+    "argument_case",
+    "balanced",
+]
+
+
+class MilestoneConceptBadge(BaseModel):
+    """Readiness badge derived directly from SemanticDAG + Graph-FSRS for a milestone concept."""
+
+    concept_id: str
+    label: str
+    status: ConceptReadinessStatus = "unlearned"
+    misconception_detail: str = ""
+
+
+class DeliverableCitation(BaseModel):
+    """Textbook source citation attached to a Project Studio deliverable or revision."""
+
+    citation_id: str
+    source_file: str = ""
+    section_name: str = ""
+    page_number: Optional[int] = Field(default=None, ge=0)
+    quote: str = ""
+
+
+class ProjectBuildingBlock(BaseModel):
+    """Pinned reference block (formula, diagram, excerpt, note, figure) in the Building Blocks Tray."""
+
+    block_id: str
+    milestone_id: Optional[str] = None
+    kind: ProjectBuildingBlockKind = "excerpt"
+    title: str
+    content: str = ""
+    latex: str = ""
+    diagram_spec: str = ""
+    source_surface: BuildingBlockSourceSurface = "project"
+    section_ref: str = ""
+    page_number: Optional[int] = Field(default=None, ge=0)
+    source_file: str = ""
+    created_at_ms: int = Field(default=0, ge=0)
+
+
+class CriterionReviewResult(BaseModel):
+    """Dual-evidence grounded verdict for a single acceptance criterion."""
+
+    criterion_index: int = Field(..., ge=0)
+    criterion_text: str
+    status: CriterionVerdictStatus
+    student_evidence_quote: str = ""
+    source_evidence_quote: str = ""
+    source_section: str = ""
+    source_page: Optional[int] = Field(default=None, ge=0)
+    evidence_guard_passed: bool = False
+    sympy_verified: Optional[bool] = None
+    feedback: str = ""
+
+
+class ProjectSubmissionRevision(BaseModel):
+    """Immutable snapshot of one deliverable submission with rubric review & Socratic feedback."""
+
+    revision_id: str
+    version: int = Field(..., ge=1)
+    submitted_at_ms: int = Field(default=0, ge=0)
+    deliverable_id: str
+    draft_snapshot: str = ""
+    citations_snapshot: List[DeliverableCitation] = Field(default_factory=list)
+    passed: bool = False
+    criteria_results: List[CriterionReviewResult] = Field(default_factory=list)
+    socratic_hint: str = ""
+    hint_level: int = Field(default=1, ge=1, le=3)
+    anti_spoiler_filtered: bool = True
+    misconception_concepts: List[str] = Field(default_factory=list)
+    recommended_chapter: str = ""
+    recommended_section: str = ""
 
 
 class ProjectDeliverable(BaseModel):
@@ -156,6 +261,9 @@ class ProjectDeliverable(BaseModel):
     submitted_uri: Optional[str] = None
     is_verified: bool = False
     feedback: str = ""
+    draft_content: str = ""
+    citations: List[DeliverableCitation] = Field(default_factory=list)
+    updated_at_ms: int = Field(default=0, ge=0)
 
 
 class ProjectMilestone(BaseModel):
@@ -172,6 +280,9 @@ class ProjectMilestone(BaseModel):
     deliverables: List[ProjectDeliverable] = Field(default_factory=list)
     acceptance_criteria: List[str] = Field(default_factory=list)
     estimated_minutes: Optional[int] = None
+    concept_badges: List[MilestoneConceptBadge] = Field(default_factory=list)
+    revisions: List[ProjectSubmissionRevision] = Field(default_factory=list)
+    template_kind: MilestoneTemplateKind = "balanced"
 
 
 class ChapterProjectLink(BaseModel):
@@ -204,6 +315,11 @@ class ProjectStudioWorkspace(BaseModel):
     completion_percent: float = Field(default=0.0, ge=0.0, le=100.0)
     created_at_ms: int = 0
     updated_at_ms: int = 0
+    building_blocks: List[ProjectBuildingBlock] = Field(default_factory=list)
+    source_suggestion_id: Optional[str] = None
+    custom_title_authored: bool = False
+    custom_summary_authored: bool = False
+    language: Literal["vi", "en"] = "vi"
 
 
 class CourseProjectState(BaseModel):
@@ -215,6 +331,7 @@ class CourseProjectState(BaseModel):
     selection_mode: ProjectSelectionMode = "none"
     recommend_no_project: bool = False
     recommend_no_project_reason: str = ""
+    recommend_no_project_reason_code: str = ""
     suggestions: List[ProjectSuggestion] = Field(default_factory=list)
     workspace: Optional[ProjectStudioWorkspace] = None
     chapter_links: List[ChapterProjectLink] = Field(default_factory=list)

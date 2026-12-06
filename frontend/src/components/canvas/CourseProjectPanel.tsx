@@ -23,7 +23,9 @@ import type {
 } from "../../types";
 import {
   getDisciplineLabel,
+  getProjectDifficultyLabel,
   resolveEffectiveDisciplineCategory,
+  resolveNoProjectReasonText,
 } from "../../utils/stage2CourseState";
 
 interface CourseProjectPanelProps {
@@ -41,6 +43,7 @@ interface CourseProjectPanelProps {
     custom_summary?: string;
   }) => Promise<void> | void;
   onToggleProject?: (enabled: boolean) => Promise<void> | void;
+  onOpenProjectStudio?: () => void;
 }
 
 export const CourseProjectPanel: React.FC<CourseProjectPanelProps> = ({
@@ -53,6 +56,7 @@ export const CourseProjectPanel: React.FC<CourseProjectPanelProps> = ({
   onRefreshSuggestions,
   onSelectProject,
   onToggleProject,
+  onOpenProjectStudio,
 }) => {
   const { lang, tx } = useI18n();
   const [customTitle, setCustomTitle] = useState("");
@@ -72,10 +76,11 @@ export const CourseProjectPanel: React.FC<CourseProjectPanelProps> = ({
   const recommendNoProject = Boolean(
     projectState?.recommend_no_project ?? modeState?.recommend_no_project
   );
-  const recommendReason =
-    projectState?.recommend_no_project_reason ||
-    modeState?.recommend_no_project_reason ||
-    "";
+  const recommendReason = resolveNoProjectReasonText(
+    projectState?.recommend_no_project_reason || modeState?.recommend_no_project_reason || "",
+    projectState?.recommend_no_project_reason_code || modeState?.recommend_no_project_reason_code || "",
+    lang
+  );
   const effectiveDiscipline = resolveEffectiveDisciplineCategory(modeState);
   const showMilestones =
     Boolean(workspace) &&
@@ -173,6 +178,14 @@ export const CourseProjectPanel: React.FC<CourseProjectPanelProps> = ({
         <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-[#F0FDF4] border border-[#BBF7D0] text-[#15803D] text-[10.5px] font-semibold">
           <CheckCircle2 className="w-3 h-3" strokeWidth={2.2} />
           <span>✓ {tx("Hoàn thành", "Completed")}</span>
+        </span>
+      );
+    }
+    if (status === "submitted") {
+      return (
+        <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-[#FFFBEB] border border-[#FDE68A] text-[#B45309] text-[10.5px] font-semibold">
+          <Clock className="w-3 h-3" strokeWidth={2} />
+          <span>{tx("Đã nộp", "Submitted")}</span>
         </span>
       );
     }
@@ -319,6 +332,17 @@ export const CourseProjectPanel: React.FC<CourseProjectPanelProps> = ({
                   {workspace.summary}
                 </p>
               )}
+              {onOpenProjectStudio && (
+                <button
+                  type="button"
+                  data-testid="open-project-studio-btn"
+                  onClick={onOpenProjectStudio}
+                  className="w-full inline-flex items-center justify-center gap-1.5 px-3 py-1.5 rounded-lg bg-[var(--accent-primary)] hover:bg-[var(--accent-hover)] text-white text-[11px] font-semibold transition-colors"
+                >
+                  <FolderKanban className="w-3.5 h-3.5" strokeWidth={1.9} />
+                  <span>{tx("Mở Project Studio", "Open Project Studio")}</span>
+                </button>
+              )}
             </div>
 
             <div className="space-y-2">
@@ -460,7 +484,7 @@ export const CourseProjectPanel: React.FC<CourseProjectPanelProps> = ({
                         {s.title}
                       </span>
                       <span className="px-1.5 py-0.5 rounded bg-[var(--surface-subtle)] border border-[var(--border-hairline)] text-[10px] font-mono text-[var(--ink-muted)] shrink-0">
-                        {s.difficulty}
+                        {getProjectDifficultyLabel(s.difficulty, lang)}
                       </span>
                     </div>
                     <p className="text-[11px] text-[var(--ink-secondary)] leading-relaxed">

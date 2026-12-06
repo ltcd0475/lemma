@@ -67,9 +67,13 @@ def _make_live_test_client(tmp_path, doc_processor=None):
 
 def test_stage2_rest_routes_ingest_mode_discipline_project_and_404_boundaries(tmp_path):
     with _make_live_test_client(tmp_path)[0] as client:
-        # 1. Stage 3 negative boundary must remain 404
-        assert client.get("/api/project-studio/workspaces").status_code == 404
-        assert client.post("/api/project-studio/sync", json={"course_id": "c1"}).status_code == 404
+        # 1. Stage 3 Project Studio is mounted while Stage 4 / World Model boundaries remain 404
+        assert client.get("/api/project-studio/workspaces").status_code == 400
+        assert client.get("/api/project-studio/workspaces", params={"course_id": "unknown_c"}).status_code == 404
+        assert client.post("/api/project-studio/sync", json={"course_id": "unknown_c"}).status_code == 404
+        assert client.get("/api/code-workbench/sessions").status_code == 404
+        assert client.post("/api/code-workbench/dry-run", json={"code": "print(1)"}).status_code == 404
+        assert client.get("/api/world-model/state").status_code == 404
 
         # 2. Unknown course_id returns 404 on every Stage 2 /api/courses/{course_id}/* route
         for method, path, body in [

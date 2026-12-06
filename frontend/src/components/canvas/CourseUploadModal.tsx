@@ -104,7 +104,7 @@ export const CourseUploadModal: React.FC<CourseUploadModalProps> = ({
   useEffect(() => {
     if (!isOpen || targetMode !== "existing" || !selectedExistingId) return;
     let cancelled = false;
-    void fetchCourseMode(selectedExistingId, activeUserId)
+    void fetchCourseMode(selectedExistingId, activeUserId, lang)
       .then((res) => {
         if (cancelled) return;
         setFreshCourseState({
@@ -122,7 +122,7 @@ export const CourseUploadModal: React.FC<CourseUploadModalProps> = ({
     return () => {
       cancelled = true;
     };
-  }, [isOpen, targetMode, selectedExistingId, activeUserId, onModeOrProjectUpdated]);
+  }, [isOpen, targetMode, selectedExistingId, activeUserId, lang, onModeOrProjectUpdated]);
 
   const selectedExistingCourse = useMemo(
     () => courses.find((c) => c.course_id === selectedExistingId) || courses[0] || null,
@@ -265,6 +265,7 @@ export const CourseUploadModal: React.FC<CourseUploadModalProps> = ({
           userId: activeUserId,
           depthChoice: effectiveDepth,
           disciplineOverride: isNew ? disciplineOverride : undefined,
+          language: lang,
           ingestionConfig: {
             depth_choice: effectiveDepth,
             ...(isNew && disciplineOverride ? { discipline_override: disciplineOverride } : {}),
@@ -293,11 +294,13 @@ export const CourseUploadModal: React.FC<CourseUploadModalProps> = ({
             selection_mode: "custom",
             custom_title: customProjectTitle.trim(),
             custom_summary: customProjectSummary.trim(),
+            language: lang,
           }).catch(() => latestProjectState);
         } else if (projectChoice === "none") {
           latestProjectState = await selectCourseProject(resolvedCourseId, {
             user_id: activeUserId,
             selection_mode: "none",
+            language: lang,
           }).catch(() => latestProjectState);
         }
       }

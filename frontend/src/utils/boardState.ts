@@ -2,6 +2,7 @@ import type {
   BoardActionItem,
   BoardSheetItem,
   BoardStateData,
+  ProjectStudioWorkspace,
   VisualActionPayload,
   VisualFigure,
 } from "../types/index.ts";
@@ -476,6 +477,176 @@ export function buildStudySheetMarkdown(params: {
       .trim()
       .replace(/\[[^\]]+\]\(board:([a-zA-Z0-9_:-]+)\)/g, `*(${tx("xem", "see")} \`#$1\` ${tx("trên bảng", "on board")})*`);
     lines.push(`\n---\n\n## ${tx("Chi tiết Lời Giảng Tổng hợp", "Compiled Lecture Notes")}\n`, cleanNotes);
+  }
+
+  return lines.join("\n");
+}
+
+export function buildProjectPortfolioMarkdown(params: {
+  workspace: ProjectStudioWorkspace;
+  courseTitle?: string;
+  disciplineLabel?: string;
+  language?: AppLanguage;
+}): string {
+  const { workspace, courseTitle = "", disciplineLabel = "", language = "vi" } = params;
+  const isEn = language === "en";
+  const tx = (vi: string, en: string) => (isEn ? en : vi);
+
+  const milestones = [...(workspace.milestones || [])].sort(
+    (a, b) => (a.order_index ?? 0) - (b.order_index ?? 0)
+  );
+  const completedCount = milestones.filter((m) => m.status === "completed").length;
+
+  const lines: string[] = [
+    `# ${tx("Hồ sơ Tổng kết Dự án", "Capstone Project Portfolio")}: ${workspace.title || tx("Dự án học tập", "Learning Project")}`,
+  ];
+  if (courseTitle.trim()) {
+    lines.push(`> **${tx("Môn học", "Course")}:** ${courseTitle.trim()}`);
+  }
+  lines.push(
+    `> **${tx("Ngành / Phong cách", "Discipline")}:** ${disciplineLabel || workspace.discipline}`,
+    `> **${tx("Tiến độ", "Progress")}:** ${completedCount}/${milestones.length} ${tx("cột mốc", "milestones")} (${Math.round(workspace.completion_percent || 0)}%)`
+  );
+  if (workspace.summary?.trim()) {
+    lines.push("", workspace.summary.trim());
+  }
+  lines.push("", "---");
+
+  for (const ms of milestones) {
+    const statusLabel =
+      ms.status === "completed"
+        ? tx("Hoàn thành", "Completed")
+        : ms.status === "submitted"
+          ? tx("Đã nộp", "Submitted")
+          : ms.status === "in_progress"
+            ? tx("Đang thực hiện", "In Progress")
+            : ms.status === "available"
+              ? tx("Sẵn sàng", "Available")
+              : tx("Chờ chương", "Locked");
+    lines.push(
+      `\n## M${(ms.order_index ?? 0) + 1}: ${ms.title} [${statusLabel}]`
+    );
+    if (ms.linked_chapter) {
+      const secText = ms.linked_sections?.length
+        ? ` — ${ms.linked_sections.join(", ")}`
+        : "";
+      lines.push(`- **${tx("Chương liên kết", "Linked Chapter")}:** ${ms.linked_chapter}${secText}`);
+    }
+    if (ms.description?.trim()) {
+      lines.push(`- **${tx("Mục tiêu", "Objective")}:** ${ms.description.trim()}`);
+    }
+    if (ms.concept_badges?.length) {
+      const badgeStr = ms.concept_badges
+        .map((b) => `${b.label} (${b.status})`)
+        .join(", ");
+      lines.push(`- **${tx("Khái niệm nền", "Foundation Concepts")}:** ${badgeStr}`);
+    }
+
+    const revisions = [...(ms.revisions || [])].sort(
+      (a, b) => (a.version ?? 0) - (b.version ?? 0)
+    );
+    const latestRevision = revisions.length > 0 ? revisions[revisions.length - 1] : null;
+
+    for (const deliv of ms.deliverables || []) {
+      const delivRev = [...revisions]
+        .reverse()
+        .find((r) => r.deliverable_id === deliv.deliverable_id);
+      const draftText = (deliv.draft_content || delivRev?.draft_snapshot || "").trim();
+      const citations = deliv.citations?.length
+        ? deliv.citations
+        : delivRev?.citations_snapshot || [];
+      const stateTag = deliv.is_verified
+        ? tx("Đã nghiệm thu", "Verified")
+        : draftText
+          ? tx("Bản nháp / Đang làm", "Draft")
+          : tx("Chưa có nội dung", "Not started");
+
+      lines.push(`\n### ${deliv.title} (${stateTag})`);
+      if (draftText) {
+        lines.push("", draftText);
+      } else {
+        lines.push(`*${tx("Chưa có nội dung bài làm.", "No deliverable content yet.")}*`);
+      }
+
+      if (citations.length > 0) {
+        lines.push(`\n**${tx("Trích dẫn nguồn giáo trình", "Textbook Citations")}:**`);
+        for (const cit of citations) {
+          const loc = [
+            cit.source_file || "",
+            cit.section_name || "",
+            cit.page_number != null ? `${tx("Tr.", "p.")}${cit.page_number}` : "",
+          ]
+            .filter(Boolean)
+            .join(" · ");
+          const quotePart = cit.quote?.trim() ? ` — *"${cit.quote.trim()}"*` : "";
+          lines.push(`- ${loc || tx("Tài liệu học tập", "Course Source")}${quotePart}`);
+        }
+      }
+    }
+
+    const criteriaResults = latestRevision?.criteria_results || [];
+    if (criteriaResults.length > 0) {
+      lines.push(
+        `\n**${tx("Kết quả nghiệm thu Rubric", "Rubric Verification")} (v${latestRevision?.version ?? 1}):**`
+      );
+      for (const cr of criteriaResults) {
+        const verdictTag =
+          cr.status === "met"
+            ? "MET"
+            : cr.status === "partial"
+              ? "PARTIAL"
+              : "UNMET";
+        const sympyTag =
+          cr.sympy_verified === true
+            ? " · SymPy ✓"
+            : cr.sympy_verified === false
+              ? " · SymPy ✗"
+              : "";
+        lines.push(`- [${verdictTag}${sympyTag}] ${cr.criterion_text}`);
+        if (cr.source_evidence_quote?.trim()) {
+          const srcLoc = [
+            cr.source_section || "",
+            cr.source_page != null ? `${tx("Tr.", "p.")}${cr.source_page}` : "",
+          ]
+            .filter(Boolean)
+            .join(" · ");
+          lines.push(
+            `  - ${tx("Đối chiếu nguồn", "Source evidence")}${srcLoc ? ` (${srcLoc})` : ""}: "${cr.source_evidence_quote.trim()}"`
+          );
+        }
+      }
+    } else if (ms.acceptance_criteria?.length) {
+      lines.push(`\n**${tx("Tiêu chí nghiệm thu", "Acceptance Criteria")}:**`);
+      for (const crit of ms.acceptance_criteria) {
+        lines.push(`- [ ] ${crit}`);
+      }
+    }
+  }
+
+  const blocks = workspace.building_blocks || [];
+  if (blocks.length > 0) {
+    lines.push(
+      `\n---\n\n## ${tx("Phụ lục: Khay Bổ đề & Nguyên liệu đã ghim", "Appendix: Pinned Building Blocks")}`
+    );
+    for (const blk of blocks) {
+      const refLoc = [
+        blk.source_surface,
+        blk.section_ref || "",
+        blk.page_number != null ? `${tx("Tr.", "p.")}${blk.page_number}` : "",
+      ]
+        .filter(Boolean)
+        .join(" · ");
+      lines.push(`\n### [${blk.kind}] ${blk.title || blk.block_id}${refLoc ? ` (${refLoc})` : ""}`);
+      if (blk.latex?.trim()) {
+        lines.push(`$$\n${blk.latex.trim()}\n$$`);
+      }
+      if (blk.content?.trim()) {
+        lines.push(blk.content.trim());
+      }
+      if (blk.diagram_spec?.trim()) {
+        lines.push("```json\n" + blk.diagram_spec.trim() + "\n```");
+      }
+    }
   }
 
   return lines.join("\n");

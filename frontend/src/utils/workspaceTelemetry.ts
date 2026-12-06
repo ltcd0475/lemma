@@ -9,6 +9,7 @@ import type {
   LessonTelemetry,
   LiveWorkspaceTelemetry,
   OmniBoardTab,
+  ProjectStudioTelemetry,
   QuizSubMode,
   QuizTelemetry,
   ReaderMode,
@@ -41,13 +42,14 @@ export interface WorkspaceTelemetryInput {
   quiz?: Partial<QuizTelemetry> | null;
   simulation?: Partial<SimulationTelemetry> | null;
   lesson?: Partial<LessonTelemetry> | null;
+  project_studio?: Partial<ProjectStudioTelemetry> | null;
 }
 
 const VALID_LANGUAGES = new Set(["vi", "en"]);
 const VALID_THEMES = new Set(["swiss", "sage", "ivory", "slate", "dark"]);
 const VALID_COURSE_VIEWS = new Set(["section", "course"]);
 const VALID_DEPTH_MODES = new Set(["deep", "express"]);
-const VALID_OMNI_TABS = new Set(["scratchpad", "simulation", "graph", "quiz"]);
+const VALID_OMNI_TABS = new Set(["scratchpad", "simulation", "graph", "quiz", "project"]);
 const VALID_QUIZ_SUBMODES = new Set(["quiz", "fsrs"]);
 const VALID_STAGE_LOCKS = new Set(["auto", "dialogue", "split", "board"]);
 const VALID_READER_MODES = new Set(["pdf", "markdown", "figures"]);
@@ -160,6 +162,19 @@ export function createDefaultLessonTelemetry(): LessonTelemetry {
     current_step_idx: 0,
     total_steps: 0,
     paused_concept: "",
+  };
+}
+
+export function createDefaultProjectStudioTelemetry(): ProjectStudioTelemetry {
+  return {
+    active_milestone_id: null,
+    active_milestone_status: null,
+    active_deliverable_id: null,
+    draft_char_count: 0,
+    submission_count: 0,
+    pinned_blocks_count: 0,
+    unmet_criteria_count: 0,
+    linked_chapter: "",
   };
 }
 
@@ -281,6 +296,39 @@ export function sanitizeLessonTelemetry(
   };
 }
 
+export function sanitizeProjectStudioTelemetry(
+  input?: Partial<ProjectStudioTelemetry> | null
+): ProjectStudioTelemetry | null {
+  if (!input || typeof input !== "object" || Array.isArray(input)) {
+    return null;
+  }
+  return {
+    active_milestone_id:
+      typeof input.active_milestone_id === "string" &&
+      input.active_milestone_id.trim()
+        ? input.active_milestone_id.trim()
+        : null,
+    active_milestone_status:
+      typeof input.active_milestone_status === "string" &&
+      input.active_milestone_status.trim()
+        ? input.active_milestone_status.trim()
+        : null,
+    active_deliverable_id:
+      typeof input.active_deliverable_id === "string" &&
+      input.active_deliverable_id.trim()
+        ? input.active_deliverable_id.trim()
+        : null,
+    draft_char_count: sanitizeNonNegInt(input.draft_char_count, 0),
+    submission_count: sanitizeNonNegInt(input.submission_count, 0),
+    pinned_blocks_count: sanitizeNonNegInt(input.pinned_blocks_count, 0),
+    unmet_criteria_count: sanitizeNonNegInt(input.unmet_criteria_count, 0),
+    linked_chapter:
+      typeof input.linked_chapter === "string"
+        ? truncateTelemetryText(input.linked_chapter, 200)
+        : "",
+  };
+}
+
 export function buildWorkspaceTelemetrySnapshot(
   input: WorkspaceTelemetryInput
 ): LiveWorkspaceTelemetry {
@@ -356,6 +404,7 @@ export function buildWorkspaceTelemetrySnapshot(
     quiz: sanitizeQuizTelemetry(input.quiz),
     simulation: sanitizeSimulationTelemetry(input.simulation),
     lesson: sanitizeLessonTelemetry(input.lesson),
+    project_studio: sanitizeProjectStudioTelemetry(input.project_studio),
   };
 }
 
@@ -398,5 +447,6 @@ export function serializeTelemetryTransitionKey(
       title: snapshot.simulation.title,
     },
     lesson: snapshot.lesson,
+    project_studio: snapshot.project_studio ?? null,
   });
 }

@@ -21,7 +21,14 @@ from core.extension_contracts import (
     ProjectStudioWorkspace,
     SymbolicDryRunTrace,
 )
-from core.schemas import UIAction, UIActionOp
+from core.schemas import (
+    ProjectStudioTelemetry,
+    TIER1_AUTO_UNDO_OPS,
+    TIER2_CONFIRM_REQUIRED_OPS,
+    UIAction,
+    UIActionOp,
+    WorkspaceTelemetrySnapshot,
+)
 
 pytestmark = [pytest.mark.e2e, pytest.mark.stage1]
 
@@ -439,12 +446,36 @@ def test_pairwise_f1_f5_stage2_ingest_config_and_telemetry_chat_interoperate(
 
 
 def test_pairwise_f3_f6_f7_stage1_ui_action_ops_strictly_scoped_from_stage3_4() -> None:
-    """F3 + F6 + F7: UIActionOp stays scoped to Stage 1 Lemma controls while Stage 3-4 contracts coexist."""
+    """F3 + F6 + F7: Stage 3 safe tutor ops coexist with Stage 1 ops while ghostwriting & Stage 4 ops remain excluded."""
     all_ops = set(get_args(UIActionOp))
-    for forbidden in ("open_project_studio", "submit_deliverable", "run_symbolic_dry_run", "post_pr_review"):
+    assert len(TIER1_AUTO_UNDO_OPS) == 53
+    assert len(TIER2_CONFIRM_REQUIRED_OPS) == 13
+    assert len(all_ops) == 66
+    for safe_stage3_op in (
+        "focus_project_milestone",
+        "pin_project_building_block",
+        "highlight_project_criterion",
+    ):
+        assert safe_stage3_op in all_ops
+        assert safe_stage3_op in TIER1_AUTO_UNDO_OPS
+
+    for forbidden in (
+        "open_project_studio",
+        "submit_deliverable",
+        "write_project_draft",
+        "complete_project_milestone",
+        "run_symbolic_dry_run",
+        "post_pr_review",
+    ):
         assert forbidden not in all_ops
 
-    stage1_act = UIAction(action_id="uia_1", op="switch_omni_tab", params={"tab": "graph"})
+    stage1_act = UIAction(action_id="uia_1", op="switch_omni_tab", params={"tab": "project"})
+    snap = WorkspaceTelemetrySnapshot(
+        active_tab="project",
+        project_studio=ProjectStudioTelemetry(active_milestone_id="m1", active_milestone_status="available"),
+    )
+    assert snap.active_tab == "project"
+    assert snap.project_studio is not None
     proj_ws = ProjectStudioWorkspace(
         project_id="proj_1",
         title="Matrix Lab",

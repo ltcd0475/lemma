@@ -300,8 +300,7 @@ class FakeChatModel:
                 flags=re.DOTALL | re.IGNORECASE,
             )
             src_snippet = (src_match.group(1).strip() if src_match else "")
-            src_lower = src_snippet.lower()
-            if not src_snippet or "eigenvalue" in src_lower or "trị riêng" in src_lower:
+            if not src_snippet:
                 concept_name = "Eigenvalue"
                 concept_vn = "Trị riêng"
                 beat_title = "Khái niệm Trị riêng"
@@ -328,6 +327,18 @@ class FakeChatModel:
                 )
                 tokens = re.findall(r"[A-Za-z0-9À-ỹ]+", first_line)[:4]
                 concept_name = " ".join(tokens).strip() or f"Concept_{hashlib.md5(src_snippet.encode('utf-8')).hexdigest()[:6]}"
+                if concept_name.lower() in {"eigenvalue", "trị riêng"}:
+                    sec_clean = re.sub(
+                        r"^(?:Section|Mục)\s+[0-9.]+\s*[:.\-–—]\s*",
+                        "",
+                        context_section,
+                        flags=re.IGNORECASE,
+                    ).strip()
+                    concept_name = (
+                        f"{concept_name} {sec_clean}".strip()
+                        if sec_clean and sec_clean.lower() not in {"eigenvalue", "trị riêng"}
+                        else f"{concept_name}_{hashlib.md5(src_snippet.encode('utf-8')).hexdigest()[:6]}"
+                    )
                 concept_vn = concept_name
                 beat_title = f"Khái niệm {concept_name}"
                 beat_title_en = f"{concept_name} Core"
@@ -467,6 +478,39 @@ class FakeChatModel:
             and "json" in lower
             and "[live workspace telemetry]" not in lower
         ):
+            explicit_en_tag = bool(re.search(r'\blanguage["\']?\s*[:=]\s*["\']?en\b', lower))
+            explicit_vi_tag = bool(re.search(r'\blanguage["\']?\s*[:=]\s*["\']?vi\b', lower))
+            unquoted_text = re.sub(r'"[^"]*"|\'[^\']*\'', " ", prompt_text)
+            unquoted_lower = unquoted_text.lower()
+            explicit_vi_phrase = (
+                "in vietnamese" in unquoted_lower
+                or "write in vietnamese" in unquoted_lower
+                or "tiếng việt" in unquoted_lower
+                or "bằng tiếng việt" in unquoted_lower
+            )
+            explicit_en_phrase = (
+                "in english" in unquoted_lower
+                or "write in english" in unquoted_lower
+                or "bằng tiếng anh" in unquoted_lower
+            )
+            has_vi_text = bool(
+                re.search(
+                    r"[àáạảãâầấậẩẫăằắặẳẵèéẹẻẽêềếệểễìíịỉĩ"
+                    r"òóọỏõôồốộổỗơờớợởỡùúụủũưừứựửữỳýỵỷỹđ]",
+                    unquoted_text,
+                    flags=re.IGNORECASE,
+                )
+            ) or any(tok in unquoted_lower for tok in ("gợi ý", "đồ án", "ngành", "trả về", "viết bằng"))
+            if explicit_en_tag:
+                is_en = True
+            elif explicit_vi_tag or explicit_vi_phrase:
+                is_en = False
+            elif explicit_en_phrase:
+                is_en = True
+            elif has_vi_text:
+                is_en = False
+            else:
+                is_en = ("academic english" in lower or "english" in lower) and "vietnamese" not in lower
             is_law_hum = any(
                 k in lower
                 for k in ("humanities_law", "social_sciences", "economics_finance", "luật", "kinh tế", "nhân văn")
@@ -477,43 +521,85 @@ class FakeChatModel:
                 else ("economics_finance" if "economics_finance" in lower else "stem_theoretical")
             )
             p_type = "case_analysis" if is_law_hum else "applied_modeling"
-            return json.dumps(
-                {
-                    "suggestions": [
-                        {
-                            "suggestion_id": f"sug_{p_disc}_1",
-                            "title": "Phân tích tình huống & phản biện đối chiếu" if is_law_hum else "Mô hình hóa & mô phỏng định lượng",
-                            "summary": "Tổng hợp luận điểm, trích dẫn nguồn và phản biện." if is_law_hum else "Xây dựng mô hình giải tích và kiểm chứng tham số.",
-                            "project_type": p_type,
-                            "discipline": p_disc,
-                            "difficulty": "starter",
-                            "deliverables": ["Hồ sơ phân tích" if is_law_hum else "Báo cáo mô hình"],
-                            "estimated_minutes": 45,
-                        },
-                        {
-                            "suggestion_id": f"sug_{p_disc}_2",
-                            "title": "Bản tóm lược chính sách & án lệ đối chiếu" if is_law_hum else "Bộ công cụ thực hành từng bước",
-                            "summary": "Đối chiếu điều khoản và lập luận đa chiều." if is_law_hum else "Triển khai bài toán thực nghiệm theo từng chương.",
-                            "project_type": p_type,
-                            "discipline": p_disc,
-                            "difficulty": "intermediate",
-                            "deliverables": ["Ma trận đối chiếu" if is_law_hum else "Mã nguồn & kiểm thử"],
-                            "estimated_minutes": 75,
-                        },
-                        {
-                            "suggestion_id": f"sug_{p_disc}_3",
-                            "title": "Nghiên cứu chuyên đề tổng hợp" if is_law_hum else "Hệ thống tích hợp toàn khóa",
-                            "summary": "Tổng kết toàn bộ khung lý thuyết qua bài luận phản biện." if is_law_hum else "Kết nối các chương thành mô phỏng hoàn chỉnh.",
-                            "project_type": p_type,
-                            "discipline": p_disc,
-                            "difficulty": "advanced",
-                            "deliverables": ["Báo cáo tổng hợp"],
-                            "estimated_minutes": 120,
-                        },
-                    ]
-                },
-                ensure_ascii=False,
-            )
+            if is_en:
+                suggestions_payload = [
+                    {
+                        "suggestion_id": f"sug_{p_disc}_1",
+                        "title": "Case Analysis & Comparative Critique" if is_law_hum else "Quantitative Modeling & Simulation",
+                        "summary": (
+                            "Synthesize legal arguments, source citations, and counter-arguments."
+                            if is_law_hum
+                            else "Build an analytical model and validate parameter behavior."
+                        ),
+                        "project_type": p_type,
+                        "discipline": p_disc,
+                        "difficulty": "starter",
+                        "deliverables": ["Analysis Brief" if is_law_hum else "Model Report"],
+                        "estimated_minutes": 45,
+                    },
+                    {
+                        "suggestion_id": f"sug_{p_disc}_2",
+                        "title": "Policy & Case Precedent Matrix" if is_law_hum else "Stepwise Applied Toolkit",
+                        "summary": (
+                            "Compare statutory clauses and multi-perspective reasoning."
+                            if is_law_hum
+                            else "Implement empirical problem workflows chapter by chapter."
+                        ),
+                        "project_type": p_type,
+                        "discipline": p_disc,
+                        "difficulty": "intermediate",
+                        "deliverables": ["Comparative Matrix" if is_law_hum else "Code & Verification Suite"],
+                        "estimated_minutes": 75,
+                    },
+                    {
+                        "suggestion_id": f"sug_{p_disc}_3",
+                        "title": "Comprehensive Capstone Inquiry" if is_law_hum else "Full-Course Integrated System",
+                        "summary": (
+                            "Consolidate the full theoretical framework in a critical essay."
+                            if is_law_hum
+                            else "Integrate chapter modules into an end-to-end simulation."
+                        ),
+                        "project_type": p_type,
+                        "discipline": p_disc,
+                        "difficulty": "advanced",
+                        "deliverables": ["Capstone Synthesis Report"],
+                        "estimated_minutes": 120,
+                    },
+                ]
+            else:
+                suggestions_payload = [
+                    {
+                        "suggestion_id": f"sug_{p_disc}_1",
+                        "title": "Phân tích tình huống & phản biện đối chiếu" if is_law_hum else "Mô hình hóa & mô phỏng định lượng",
+                        "summary": "Tổng hợp luận điểm, trích dẫn nguồn và phản biện." if is_law_hum else "Xây dựng mô hình giải tích và kiểm chứng tham số.",
+                        "project_type": p_type,
+                        "discipline": p_disc,
+                        "difficulty": "starter",
+                        "deliverables": ["Hồ sơ phân tích" if is_law_hum else "Báo cáo mô hình"],
+                        "estimated_minutes": 45,
+                    },
+                    {
+                        "suggestion_id": f"sug_{p_disc}_2",
+                        "title": "Bản tóm lược chính sách & án lệ đối chiếu" if is_law_hum else "Bộ công cụ thực hành từng bước",
+                        "summary": "Đối chiếu điều khoản và lập luận đa chiều." if is_law_hum else "Triển khai bài toán thực nghiệm theo từng chương.",
+                        "project_type": p_type,
+                        "discipline": p_disc,
+                        "difficulty": "intermediate",
+                        "deliverables": ["Ma trận đối chiếu" if is_law_hum else "Mã nguồn & kiểm thử"],
+                        "estimated_minutes": 75,
+                    },
+                    {
+                        "suggestion_id": f"sug_{p_disc}_3",
+                        "title": "Nghiên cứu chuyên đề tổng hợp" if is_law_hum else "Hệ thống tích hợp toàn khóa",
+                        "summary": "Tổng kết toàn bộ khung lý thuyết qua bài luận phản biện." if is_law_hum else "Kết nối các chương thành mô phỏng hoàn chỉnh.",
+                        "project_type": p_type,
+                        "discipline": p_disc,
+                        "difficulty": "advanced",
+                        "deliverables": ["Báo cáo tổng hợp"],
+                        "estimated_minutes": 120,
+                    },
+                ]
+            return json.dumps({"suggestions": suggestions_payload}, ensure_ascii=False)
 
         with self._lock:
             if self.next_responses:

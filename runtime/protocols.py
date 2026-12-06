@@ -3,6 +3,7 @@ import json
 import re
 from typing import Any, Dict, List, Optional
 
+from core.i18n import normalize_lang
 from core.schemas import AgentResult, BoardAction, CriticReport
 
 
@@ -2262,4 +2263,286 @@ def scope_telemetry_for_course(
         scoped["project_enabled"] = False
         scoped["project_frozen"] = False
         scoped["project_title"] = None
+        scoped["project_studio"] = None
     return scoped
+
+
+def build_project_studio_context(
+    graph_db: Any,
+    *,
+    user_id: str,
+    course_id: str = "",
+    target_file: str = "",
+    target_section: str = "",
+    workspace_telemetry: Optional[Dict[str, Any]] = None,
+    language: str = "",
+) -> Optional[Dict[str, Any]]:
+    """Build compact Stage 3 Project Studio context from Graph/FSRS state and scoped telemetry."""
+    clean_uid = str(user_id or "guest_01").strip() or "guest_01"
+    clean_file = str(target_file or "").strip()
+    clean_sec = str(target_section or "").strip()
+    resolved_cid = str(course_id or "").strip()
+    if not resolved_cid and clean_file.startswith("course::"):
+        resolved_cid = clean_file[len("course::"):].strip()
+    if not resolved_cid and clean_file and graph_db is not None and hasattr(graph_db, "find_course_by_doc"):
+        try:
+            found = graph_db.find_course_by_doc(clean_file)
+            if isinstance(found, dict) and found.get("course_id"):
+                resolved_cid = str(found["course_id"]).strip()
+        except Exception:
+            pass
+    if not resolved_cid and isinstance(workspace_telemetry, dict):
+        resolved_cid = str(workspace_telemetry.get("course_id") or "").strip()
+
+    scoped_wt = scope_telemetry_for_course(workspace_telemetry, resolved_cid)
+    ps_tel = (
+        scoped_wt.get("project_studio")
+        if isinstance(scoped_wt, dict) and isinstance(scoped_wt.get("project_studio"), dict)
+        else {}
+    )
+
+    ps_state: Optional[Dict[str, Any]] = None
+    if resolved_cid and graph_db is not None and hasattr(graph_db, "get_course_project_state"):
+        try:
+            raw_ps = graph_db.get_course_project_state(resolved_cid, user_id=clean_uid)
+            if isinstance(raw_ps, dict):
+                ps_state = raw_ps
+        except Exception:
+            ps_state = None
+
+    if isinstance(ps_state, dict):
+        if ps_state.get("enabled") is False or ps_state.get("frozen") is True:
+            return None
+        ws = ps_state.get("workspace")
+        if isinstance(ws, dict):
+            milestones = [m for m in (ws.get("milestones") or []) if isinstance(m, dict)]
+            active_ms: Optional[Dict[str, Any]] = None
+            tel_mid = str(ps_tel.get("active_milestone_id") or "").strip()
+            ws_mid = str(ws.get("active_milestone_id") or "").strip()
+            if tel_mid:
+                active_ms = next((m for m in milestones if str(m.get("milestone_id") or "").strip() == tel_mid), None)
+            if active_ms is None and ws_mid:
+                active_ms = next((m for m in milestones if str(m.get("milestone_id") or "").strip() == ws_mid), None)
+            if active_ms is None and clean_sec:
+                low_sec = clean_sec.lower()
+                active_ms = next(
+                    (
+                        m
+                        for m in milestones
+                        if any(str(s or "").strip().lower() == low_sec for s in (m.get("linked_sections") or []))
+                        or str(m.get("linked_chapter") or "").strip().lower() == low_sec
+                    ),
+                    None,
+                )
+            if active_ms is None and milestones:
+                active_ms = next(
+                    (m for m in milestones if str(m.get("status") or "") in {"in_progress", "submitted", "available"}),
+                    milestones[0],
+                )
+
+            req_ids = (
+                [str(c).strip() for c in (active_ms.get("required_concept_ids") or []) if str(c).strip()]
+                if active_ms
+                else []
+            )
+            ctx_lang = normalize_lang(
+                ws.get("language") or language or (scoped_wt or {}).get("language") or "vi"
+            )
+            badges: List[Dict[str, Any]] = []
+            if req_ids and graph_db is not None and hasattr(graph_db, "get_concept_readiness"):
+                try:
+                    try:
+                        raw_badges = graph_db.get_concept_readiness(
+                            clean_uid,
+                            req_ids,
+                            language=ctx_lang,
+                        )
+                    except TypeError:
+                        raw_badges = graph_db.get_concept_readiness(clean_uid, req_ids)
+                    if isinstance(raw_badges, list):
+                        badges = [b for b in raw_badges if isinstance(b, dict)]
+                except Exception:
+                    badges = []
+            if not badges and active_ms:
+                badges = [b for b in (active_ms.get("concept_badges") or []) if isinstance(b, dict)]
+
+            misconceptions: List[Dict[str, str]] = []
+            missing_concepts: List[str] = []
+            learned_concepts: List[str] = []
+            for b in badges:
+                st = str(b.get("status") or "unlearned").strip().lower()
+                lbl = str(b.get("label") or b.get("concept_id") or "").strip()
+                cid_b = str(b.get("concept_id") or lbl).strip()
+                if st == "has_misconception":
+                    misconceptions.append({
+                        "concept_id": cid_b,
+                        "label": lbl or cid_b,
+                        "detail": str(b.get("misconception_detail") or "").strip(),
+                    })
+                elif st in {"unlearned", "due"}:
+                    if lbl:
+                        missing_concepts.append(f"{lbl} ({st})" if st == "due" else lbl)
+                elif st == "learned":
+                    if lbl:
+                        learned_concepts.append(lbl)
+
+            deliverables = [d for d in ((active_ms or {}).get("deliverables") or []) if isinstance(d, dict)]
+            tel_did = str(ps_tel.get("active_deliverable_id") or "").strip()
+            active_deliv = (
+                next((d for d in deliverables if str(d.get("deliverable_id") or "").strip() == tel_did), None)
+                if tel_did
+                else None
+            )
+            if active_deliv is None and deliverables:
+                active_deliv = deliverables[0]
+
+            revisions = [r for r in ((active_ms or {}).get("revisions") or []) if isinstance(r, dict)]
+            unmet_criteria: List[str] = []
+            if revisions:
+                latest_rev = revisions[-1]
+                for cr in latest_rev.get("criteria_results") or []:
+                    if isinstance(cr, dict) and str(cr.get("status") or "").strip().lower() != "met":
+                        c_txt = str(cr.get("criterion_text") or "").strip()
+                        if c_txt:
+                            unmet_criteria.append(c_txt)
+            if not unmet_criteria and active_ms:
+                raw_ac = active_ms.get("acceptance_criteria") or (active_deliv or {}).get("acceptance_criteria") or []
+                unmet_criteria = [str(c).strip() for c in raw_ac if str(c).strip()][:5]
+
+            draft_chars = (
+                int(ps_tel["draft_char_count"])
+                if ps_tel.get("draft_char_count") is not None
+                else len(str((active_deliv or {}).get("draft_content") or ""))
+            )
+            sub_cnt = (
+                int(ps_tel["submission_count"])
+                if ps_tel.get("submission_count") is not None
+                else len(revisions)
+            )
+            blk_cnt = (
+                int(ps_tel["pinned_blocks_count"])
+                if ps_tel.get("pinned_blocks_count") is not None
+                else len(ws.get("building_blocks") or [])
+            )
+            unmet_cnt = (
+                len(unmet_criteria)
+                if unmet_criteria
+                else int(ps_tel.get("unmet_criteria_count") or 0)
+            )
+
+            return {
+                "course_id": resolved_cid,
+                "project_id": str(ws.get("project_id") or ""),
+                "project_title": str(ws.get("title") or ps_tel.get("project_title") or (scoped_wt or {}).get("project_title") or ""),
+                "discipline": str(ws.get("discipline") or (scoped_wt or {}).get("discipline_category") or "general"),
+                "completion_percent": float(ws.get("completion_percent") or 0.0),
+                "active_milestone_id": str((active_ms or {}).get("milestone_id") or ps_tel.get("active_milestone_id") or ""),
+                "active_milestone_title": str((active_ms or {}).get("title") or ""),
+                "active_milestone_status": str((active_ms or {}).get("status") or ps_tel.get("active_milestone_status") or ""),
+                "linked_chapter": str((active_ms or {}).get("linked_chapter") or ps_tel.get("linked_chapter") or ""),
+                "linked_sections": list((active_ms or {}).get("linked_sections") or []),
+                "active_deliverable_id": str((active_deliv or {}).get("deliverable_id") or tel_did or ""),
+                "active_deliverable_title": str((active_deliv or {}).get("title") or ""),
+                "draft_char_count": draft_chars,
+                "submission_count": sub_cnt,
+                "pinned_blocks_count": blk_cnt,
+                "unmet_criteria": unmet_criteria[:5],
+                "unmet_criteria_count": unmet_cnt,
+                "missing_concepts": missing_concepts[:8],
+                "learned_concepts": learned_concepts[:8],
+                "misconceptions": misconceptions[:4],
+            }
+
+    if isinstance(scoped_wt, dict) and scoped_wt.get("project_enabled") and not scoped_wt.get("project_frozen"):
+        if scoped_wt.get("project_title") or ps_tel:
+            return {
+                "course_id": resolved_cid,
+                "project_id": "",
+                "project_title": str(scoped_wt.get("project_title") or ""),
+                "discipline": str(scoped_wt.get("discipline_category") or "general"),
+                "completion_percent": 0.0,
+                "active_milestone_id": str(ps_tel.get("active_milestone_id") or ""),
+                "active_milestone_title": str(ps_tel.get("active_milestone_id") or ""),
+                "active_milestone_status": str(ps_tel.get("active_milestone_status") or ""),
+                "linked_chapter": str(ps_tel.get("linked_chapter") or ""),
+                "linked_sections": [],
+                "active_deliverable_id": str(ps_tel.get("active_deliverable_id") or ""),
+                "active_deliverable_title": "",
+                "draft_char_count": int(ps_tel.get("draft_char_count") or 0),
+                "submission_count": int(ps_tel.get("submission_count") or 0),
+                "pinned_blocks_count": int(ps_tel.get("pinned_blocks_count") or 0),
+                "unmet_criteria": [],
+                "unmet_criteria_count": int(ps_tel.get("unmet_criteria_count") or 0),
+                "missing_concepts": [],
+                "learned_concepts": [],
+                "misconceptions": [],
+            }
+    return None
+
+
+def format_project_context_for_prompt(
+    project_context: Optional[Dict[str, Any]],
+    *,
+    max_chars: int = 1200,
+) -> str:
+    """Format compact [PROJECT STUDIO CONTEXT] prompt block for ProfessorAgent and SupportAgent."""
+    if not isinstance(project_context, dict) or not project_context or max_chars <= 0:
+        return ""
+
+    lines: List[str] = ["[PROJECT STUDIO CONTEXT]"]
+    title = str(project_context.get("project_title") or "").strip()
+    disc = str(project_context.get("discipline") or "").strip()
+    pct = project_context.get("completion_percent")
+    if title:
+        meta_parts = []
+        if disc:
+            meta_parts.append(f"discipline={disc}")
+        if isinstance(pct, (int, float)):
+            meta_parts.append(f"completion={pct:.0f}%")
+        meta_str = f" ({', '.join(meta_parts)})" if meta_parts else ""
+        lines.append(f'- Project: "{title}"{meta_str}')
+
+    ms_id = str(project_context.get("active_milestone_id") or "").strip()
+    ms_title = str(project_context.get("active_milestone_title") or ms_id).strip()
+    ms_status = str(project_context.get("active_milestone_status") or "").strip()
+    chap = str(project_context.get("linked_chapter") or "").strip()
+    if ms_title or ms_id or chap:
+        ms_bits = [b for b in (f"id={ms_id}" if ms_id else "", f"status={ms_status}" if ms_status else "", f'linked_chapter="{chap}"' if chap else "") if b]
+        lines.append(f"- Active Milestone: {ms_title or ms_id} ({', '.join(ms_bits)})")
+
+    deliv_id = str(project_context.get("active_deliverable_id") or "").strip()
+    deliv_title = str(project_context.get("active_deliverable_title") or deliv_id).strip()
+    draft_chars = int(project_context.get("draft_char_count") or 0)
+    subs = int(project_context.get("submission_count") or 0)
+    blks = int(project_context.get("pinned_blocks_count") or 0)
+    if deliv_title or deliv_id or draft_chars or subs or blks:
+        d_label = deliv_title or deliv_id or "active"
+        lines.append(f"- Deliverable: {d_label} (draft_chars={draft_chars}, submissions={subs}, pinned_blocks={blks})")
+
+    missing = [str(c).strip() for c in (project_context.get("missing_concepts") or []) if str(c).strip()]
+    if missing:
+        lines.append(f"- Missing/Due Concepts (teach proactively): {', '.join(missing[:6])}")
+
+    miscs = [m for m in (project_context.get("misconceptions") or []) if isinstance(m, dict)]
+    if miscs:
+        misc_strs = [
+            f"{m.get('label') or m.get('concept_id')}: {m.get('detail')}"
+            if m.get("detail")
+            else str(m.get("label") or m.get("concept_id"))
+            for m in miscs[:3]
+        ]
+        lines.append(f"- Detected :HAS_MISCONCEPTION (address directly): {'; '.join(misc_strs)}")
+
+    unmet = [str(c).strip() for c in (project_context.get("unmet_criteria") or []) if str(c).strip()]
+    unmet_cnt = int(project_context.get("unmet_criteria_count") or len(unmet) or 0)
+    if unmet:
+        lines.append(f"- Unmet Criteria ({unmet_cnt}): {'; '.join(unmet[:4])}")
+    elif unmet_cnt > 0:
+        lines.append(f"- Unmet Criteria Count: {unmet_cnt}")
+
+    if len(lines) == 1:
+        return ""
+    rendered = "\n".join(lines)
+    if len(rendered) > max_chars:
+        rendered = rendered[: max(0, max_chars - 3)] + "..."
+    return rendered

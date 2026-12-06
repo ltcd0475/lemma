@@ -27,7 +27,12 @@ from application.contracts import (
     ResumeLessonRequest,
     SourceBriefingView,
 )
-from application.discipline_profiler import DISCIPLINE_CATEGORIES, DisciplineProfiler
+from application.discipline_profiler import (
+    DISCIPLINE_CATEGORIES,
+    DisciplineProfiler,
+    infer_no_project_reason_code,
+    localize_no_project_reason,
+)
 from application.events import ApplicationEvent, EventKind
 from application.exceptions import InvalidModeError, OperationFailedError, ResourceNotFoundError, ValidationError
 from application.ingestion_service import IngestionService
@@ -41,6 +46,8 @@ from core.extension_contracts import (
     DisciplineProfile,
     IngestionModeConfig,
     LosslessModeSwitchRequest,
+    ProjectBuildingBlock,
+    ProjectDeliverable,
 )
 from core.i18n import normalize_lang, tr
 from application.mappers import (
@@ -326,6 +333,7 @@ class LearningApplication:
         generate_suggestions_if_deep: bool = False,
         eff_depth: str = "deep",
         rec_no_proj: bool = False,
+        language: str = "",
     ) -> None:
         clean_cid = str(course_id or "").strip()
         if not clean_cid or not hasattr(self, "project_studio_service") or self.project_studio_service is None:
@@ -356,13 +364,18 @@ class LearningApplication:
                     user_ids = ["guest_01"]
 
                 for target_uid in user_ids:
-                    ps = self.project_studio_service.get_project_state(target_uid, clean_cid)
+                    target_lang = self.resolve_language(
+                        target_uid,
+                        language if (not clean_primary or target_uid == clean_primary) else "",
+                    )
+                    ps = self.project_studio_service.get_project_state(target_uid, clean_cid, language=target_lang)
                     if ps.workspace is not None:
                         ps = self.project_studio_service.sync_milestones_with_syllabus(
                             target_uid,
                             clean_cid,
                             syllabus=syllabus,
                             force_state=ps,
+                            language=target_lang,
                         )
                     elif generate_suggestions_if_deep and target_uid == clean_primary:
                         ps = self.project_studio_service.sync_milestones_with_syllabus(
@@ -370,6 +383,7 @@ class LearningApplication:
                             clean_cid,
                             syllabus=syllabus,
                             force_state=ps,
+                            language=target_lang,
                         )
                     if (
                         generate_suggestions_if_deep
@@ -378,7 +392,12 @@ class LearningApplication:
                         and not rec_no_proj
                         and not ps.suggestions
                     ):
-                        self.project_studio_service.generate_suggestions(target_uid, clean_cid, refresh=False)
+                        self.project_studio_service.generate_suggestions(
+                            target_uid,
+                            clean_cid,
+                            refresh=False,
+                            language=target_lang,
+                        )
         except Exception:
             pass
 
@@ -593,6 +612,7 @@ class LearningApplication:
         bg_status: str,
         bg_progress: float,
         deep_ready: bool,
+        language: str = "",
     ) -> None:
         clean_cid = str(course_id or "").strip()
         if not clean_cid or not hasattr(self.graph_store, "get_course"):
@@ -601,6 +621,7 @@ class LearningApplication:
         if not isinstance(course, dict):
             return
         uid = str(getattr(request, "user_id", "guest_01") or "guest_01").strip() or "guest_01"
+        lang = self.resolve_language(uid, language or getattr(request, "language", ""))
 
         toc: dict[str, list[str]] = {}
         if hasattr(self.graph_store, "get_table_of_contents"):
@@ -621,12 +642,13 @@ class LearningApplication:
             title=doc_title,
             page_count=resolved_page_count,
         )
-        rec_no_proj, rec_reason = self.discipline_profiler.is_reference_or_short_doc(
+        rec_no_proj, rec_reason_code, rec_reason = self.discipline_profiler.classify_reference_or_short_doc(
             content_for_profiling,
             toc,
             title=doc_title,
             page_count=resolved_page_count,
             section_count=resolved_section_count,
+            language=lang,
         )
 
         raw_cfg = getattr(request, "ingestion_config", None) or {}
@@ -692,8 +714,17 @@ class LearningApplication:
                 if doc_cnt > 1 and (not existing_mode.get("recommend_no_project", False) or not rec_no_proj):
                     rec_no_proj = False
                     rec_reason = ""
-                elif existing_mode.get("recommend_no_project") and rec_no_proj and existing_mode.get("recommend_no_project_reason"):
-                    rec_reason = str(existing_mode["recommend_no_project_reason"])
+                    rec_reason_code = ""
+                elif existing_mode.get("recommend_no_project") and rec_no_proj:
+                    existing_code = str(existing_mode.get("recommend_no_project_reason_code") or "").strip()
+                    existing_reason = str(existing_mode.get("recommend_no_project_reason") or "").strip()
+                    if existing_code or existing_reason:
+                        rec_reason_code = existing_code or infer_no_project_reason_code(existing_reason)
+                        rec_reason = localize_no_project_reason(
+                            rec_reason_code,
+                            lang,
+                            fallback_reason=existing_reason,
+                        )
             else:
                 eff_depth = "express" if req_depth == "express" else "deep"
                 eff_override = req_override
@@ -722,6 +753,7 @@ class LearningApplication:
                 deep_ready=live_deep_ready,
                 recommend_no_project=bool(rec_no_proj),
                 recommend_no_project_reason=rec_reason,
+                recommend_no_project_reason_code=rec_reason_code,
                 updated_at_ms=int(time.time() * 1000),
             ).model_dump()
 
@@ -742,10 +774,13 @@ class LearningApplication:
             generate_suggestions_if_deep=True,
             eff_depth=eff_depth,
             rec_no_proj=bool(rec_no_proj),
+            language=lang,
         )
 
-    def ingest(self, request: IngestDocumentRequest) -> Iterable[ApplicationEvent]:
-        meta = self._finalize_course_attachment(request)
+    def ingest(self, request: IngestDocumentRequest, *, language: str = "") -> Iterable[ApplicationEvent]:
+        uid = str(getattr(request, "user_id", "guest_01") or "guest_01").strip() or "guest_01"
+        lang = self.resolve_language(uid, language or getattr(request, "language", ""))
+        meta = self._finalize_course_attachment(request, language=lang)
         cid = str(getattr(request, "course_id", "") or meta.get("course_id") or "").strip()
 
         def _stream_and_sync() -> Iterable[ApplicationEvent]:
@@ -760,6 +795,7 @@ class LearningApplication:
                             bg_status="completed",
                             bg_progress=100.0,
                             deep_ready=True,
+                            language=lang,
                         )
                     except Exception:
                         pass
@@ -767,12 +803,14 @@ class LearningApplication:
 
         return _stream_and_sync()
 
-    def ingest_fast_start(self, request: IngestDocumentRequest) -> dict[str, Any]:
+    def ingest_fast_start(self, request: IngestDocumentRequest, *, language: str = "") -> dict[str, Any]:
         if not request.file_name or not request.file_name.strip():
             raise ValidationError("Document file_name is required.")
         if not request.content or not request.content.strip():
             raise ValidationError("Document content cannot be empty.")
-        meta = self._finalize_course_attachment(request)
+        uid = str(getattr(request, "user_id", "guest_01") or "guest_01").strip() or "guest_01"
+        lang = self.resolve_language(uid, language or getattr(request, "language", ""))
+        meta = self._finalize_course_attachment(request, language=lang)
         cid = str(getattr(request, "course_id", "") or meta.get("course_id") or "").strip()
         if cid and not getattr(request, "course_id", ""):
             request = IngestDocumentRequest(
@@ -786,6 +824,7 @@ class LearningApplication:
                 ingestion_config=request.ingestion_config,
                 depth_choice=getattr(request, "depth_choice", None),
                 discipline_override=getattr(request, "discipline_override", None),
+                language=lang,
             )
         result = self.ingestion.ingest_fast_start(request)
         if cid:
@@ -800,24 +839,32 @@ class LearningApplication:
                     bg_status=bg_status,
                     bg_progress=bg_pct,
                     deep_ready=deep_ready,
+                    language=lang,
                 )
             except Exception:
                 pass
         return result
 
     @staticmethod
-    def _pretty_stem(raw_name: str) -> str:
+    def _pretty_stem(raw_name: str, language: str = "vi") -> str:
         clean = re.sub(r"^doc_[0-9a-f]{8}__", "", os.path.basename(str(raw_name or "").strip()))
         stem = os.path.splitext(clean)[0].strip()
-        return stem or clean or "Môn học mới"
+        return stem or clean or tr(language, "Môn học mới", "New Course")
 
-    def _finalize_course_attachment(self, request: IngestDocumentRequest) -> dict[str, str]:
+    def _finalize_course_attachment(
+        self,
+        request: IngestDocumentRequest,
+        *,
+        language: str = "",
+    ) -> dict[str, str]:
         doc_id = str(request.file_name or "").strip()
+        uid = str(getattr(request, "user_id", "guest_01") or "guest_01").strip() or "guest_01"
+        lang = self.resolve_language(uid, language or getattr(request, "language", ""))
         if not doc_id or not hasattr(self.graph_store, "attach_document_to_course"):
-            return {"course_id": "", "course_title": "", "display_name": self._pretty_stem(doc_id)}
+            return {"course_id": "", "course_title": "", "display_name": self._pretty_stem(doc_id, lang)}
         cid = str(getattr(request, "course_id", "") or "").strip()
         c_title = str(getattr(request, "course_title", "") or "").strip()
-        disp = str(getattr(request, "display_name", "") or "").strip() or self._pretty_stem(doc_id)
+        disp = str(getattr(request, "display_name", "") or "").strip() or self._pretty_stem(doc_id, lang)
 
         if cid:
             existing = self.graph_store.get_course(cid) if hasattr(self.graph_store, "get_course") else None
@@ -878,7 +925,9 @@ class LearningApplication:
         depth_choice: str | None = None,
         discipline_override: str | None = None,
         ingestion_config: dict[str, Any] | None = None,
+        language: str = "",
     ) -> tuple[IngestDocumentRequest, dict[str, str]]:
+        lang = self.resolve_language(user_id, language)
         clean_raw = str(raw_name or "").strip() or "uploaded_doc.md"
         clean_cid = str(course_id or "").strip()
         clean_ctitle = str(course_title or "").strip()
@@ -910,15 +959,17 @@ class LearningApplication:
                 ingestion_config=_build_mode_cfg(req_depth, req_override),
                 depth_choice=req_depth if raw_depth_input is not None else None,
                 discipline_override=req_override,
+                language=lang,
             )
-            meta = self._finalize_course_attachment(req)
+            meta = self._finalize_course_attachment(req, language=lang)
             meta["depth_choice"] = req_depth
             meta["inherited_from_course"] = "false"
+            meta["language"] = lang
             return req, meta
 
         safe_base = re.sub(r"[^a-zA-Z0-9._-]+", "_", os.path.basename(clean_raw)).strip("_") or "document.md"
         doc_id = f"doc_{uuid.uuid4().hex[:8]}__{safe_base}"
-        final_disp = clean_disp or self._pretty_stem(clean_raw)
+        final_disp = clean_disp or self._pretty_stem(clean_raw, lang)
 
         existing_course: dict[str, Any] | None = None
         if clean_cid and hasattr(self.graph_store, "get_course"):
@@ -969,6 +1020,7 @@ class LearningApplication:
             ingestion_config=_build_mode_cfg(resolved_depth, resolved_override),
             depth_choice=resolved_depth,
             discipline_override=resolved_override,
+            language=lang,
         )
         return req, {
             "doc_id": doc_id,
@@ -977,6 +1029,7 @@ class LearningApplication:
             "display_name": final_disp,
             "depth_choice": resolved_depth,
             "inherited_from_course": "true" if inherited_from_course else "false",
+            "language": lang,
         }
 
     def _get_vector_section_statuses_for_doc(self, doc_id: str) -> dict[str, str]:
@@ -1904,7 +1957,13 @@ class LearningApplication:
                 parked_sessions.append(item)
         return {"handovers": handovers, "parked_sessions": parked_sessions}
 
-    def _resolve_course_mode_dict(self, course_id: str, course: dict[str, Any] | None = None) -> dict[str, Any]:
+    def _resolve_course_mode_dict(
+        self,
+        course_id: str,
+        course: dict[str, Any] | None = None,
+        *,
+        language: str = "vi",
+    ) -> dict[str, Any]:
         raw_ms = (
             self.graph_store.get_course_mode_state(course_id)
             if hasattr(self.graph_store, "get_course_mode_state")
@@ -1915,6 +1974,18 @@ class LearningApplication:
         base = CourseModeState.model_validate(
             {**(raw_ms or {}), "course_id": course_id}
         ).model_dump()
+
+        reason_code = str(base.get("recommend_no_project_reason_code") or "").strip()
+        raw_reason = str(base.get("recommend_no_project_reason") or "").strip()
+        if not reason_code and raw_reason:
+            reason_code = infer_no_project_reason_code(raw_reason)
+        base["recommend_no_project_reason_code"] = reason_code
+        if reason_code or raw_reason:
+            base["recommend_no_project_reason"] = localize_no_project_reason(
+                reason_code,
+                language,
+                fallback_reason=raw_reason,
+            )
 
         if base.get("discipline_profile") is None and hasattr(self, "discipline_profiler") and self.discipline_profiler is not None:
             auto_prof = None
@@ -2003,14 +2074,33 @@ class LearningApplication:
             pass
         return base
 
-    def get_course_mode_state(self, course_id: str, user_id: str = "guest_01") -> dict[str, Any]:
+    def get_course_mode_state(
+        self,
+        course_id: str,
+        user_id: str = "guest_01",
+        *,
+        language: str = "",
+    ) -> dict[str, Any]:
         course = self._require_course_exists(course_id)
-        return self._resolve_course_mode_dict(str(course.get("course_id") or course_id), course)
-
-    def get_course_mode_overview(self, course_id: str, user_id: str = "guest_01") -> dict[str, Any]:
         clean_uid = str(user_id or "guest_01").strip() or "guest_01"
-        mode_state = self.get_course_mode_state(course_id, user_id=clean_uid)
-        project_state = self.get_course_project_state(course_id, user_id=clean_uid)
+        lang = self.resolve_language(clean_uid, language)
+        return self._resolve_course_mode_dict(
+            str(course.get("course_id") or course_id),
+            course,
+            language=lang,
+        )
+
+    def get_course_mode_overview(
+        self,
+        course_id: str,
+        user_id: str = "guest_01",
+        *,
+        language: str = "",
+    ) -> dict[str, Any]:
+        clean_uid = str(user_id or "guest_01").strip() or "guest_01"
+        lang = self.resolve_language(clean_uid, language)
+        mode_state = self.get_course_mode_state(course_id, user_id=clean_uid, language=lang)
+        project_state = self.get_course_project_state(course_id, user_id=clean_uid, language=lang)
         return {"mode_state": mode_state, "project_state": project_state}
 
     def switch_course_depth_mode(
@@ -2021,15 +2111,17 @@ class LearningApplication:
         to_mode: str,
         document_name: str = "",
         section_name: str = "",
+        language: str = "",
     ) -> dict[str, Any]:
         course = self._require_course_exists(course_id)
         clean_cid = str(course.get("course_id") or course_id).strip()
         clean_uid = str(user_id or "guest_01").strip() or "guest_01"
+        lang = self.resolve_language(clean_uid, language)
         clean_to = str(to_mode or "").strip().lower()
         if clean_to not in {"deep", "express"}:
             raise ValidationError(f"Unsupported depth mode: {to_mode}")
         with self._get_course_mode_lock():
-            cur_mode = self._resolve_course_mode_dict(clean_cid, course)
+            cur_mode = self._resolve_course_mode_dict(clean_cid, course, language=lang)
             from_mode = "express" if str(cur_mode.get("depth_mode") or "").lower() == "express" else "deep"
             req = LosslessModeSwitchRequest(
                 user_id=clean_uid,
@@ -2040,7 +2132,7 @@ class LearningApplication:
                 to_mode=clean_to,  # type: ignore[arg-type]
             )
             res = self.mode_switch_service.switch_course_depth_mode(req)
-            updated_mode = self.get_course_mode_state(clean_cid, user_id=clean_uid)
+            updated_mode = self.get_course_mode_state(clean_cid, user_id=clean_uid, language=lang)
         return {
             "switch_result": res.model_dump(),
             "mode_state": updated_mode,
@@ -2052,16 +2144,18 @@ class LearningApplication:
         course_id: str,
         category: str | None,
         user_id: str = "guest_01",
+        language: str = "",
     ) -> dict[str, Any]:
         course = self._require_course_exists(course_id)
         clean_cid = str(course.get("course_id") or course_id).strip()
         clean_uid = str(user_id or "guest_01").strip() or "guest_01"
+        lang = self.resolve_language(clean_uid, language)
         clean_cat: str | None = str(category).strip().lower() if category is not None and str(category).strip() else None
         if clean_cat is not None and clean_cat not in DISCIPLINE_CATEGORIES:
             raise ValidationError(f"Unsupported discipline category: {category}")
 
         with self._get_course_mode_lock():
-            cur_mode = self._resolve_course_mode_dict(clean_cid, course)
+            cur_mode = self._resolve_course_mode_dict(clean_cid, course, language=lang)
             existing_prof = None
             if isinstance(cur_mode.get("discipline_profile"), dict):
                 try:
@@ -2112,21 +2206,34 @@ class LearningApplication:
 
         # Propagate Tier-1 discipline update to ProjectStudioService
         with self._get_project_sync_lock():
-            ps = self.project_studio_service.get_project_state(clean_uid, clean_cid)
+            ps = self.project_studio_service.get_project_state(clean_uid, clean_cid, language=lang)
             if ps.suggestions:
-                ps = self.project_studio_service.generate_suggestions(clean_uid, clean_cid, refresh=True)
+                ps = self.project_studio_service.generate_suggestions(clean_uid, clean_cid, refresh=True, language=lang)
             if ps.workspace is not None:
-                ps = self.project_studio_service.sync_milestones_with_syllabus(clean_uid, clean_cid)
+                ps = self.project_studio_service.sync_milestones_with_syllabus(clean_uid, clean_cid, language=lang)
 
         return {
             "mode_state": new_mode_payload,
             "project_state": ps.model_dump(),
         }
 
-    def get_course_project_state(self, course_id: str, user_id: str = "guest_01") -> dict[str, Any]:
+    def get_course_project_state(
+        self,
+        course_id: str,
+        user_id: str = "guest_01",
+        *,
+        language: str = "",
+    ) -> dict[str, Any]:
         self._require_course_exists(course_id)
         clean_uid = str(user_id or "guest_01").strip() or "guest_01"
-        return self.project_studio_service.get_project_state(clean_uid, course_id.strip()).model_dump()
+        lang = self.resolve_language(clean_uid, language)
+        with self._get_project_sync_lock():
+            ps = self.project_studio_service.get_project_state(
+                clean_uid,
+                course_id.strip(),
+                language=lang,
+            )
+        return ps.model_dump()
 
     def generate_project_suggestions(
         self,
@@ -2134,16 +2241,24 @@ class LearningApplication:
         user_id: str = "guest_01",
         *,
         refresh: bool = False,
+        language: str = "",
     ) -> dict[str, Any]:
         self._require_course_exists(course_id)
         clean_uid = str(user_id or "guest_01").strip() or "guest_01"
+        lang = self.resolve_language(clean_uid, language)
         with self._get_project_sync_lock():
-            ps = self.project_studio_service.generate_suggestions(clean_uid, course_id.strip(), refresh=refresh)
+            ps = self.project_studio_service.generate_suggestions(
+                clean_uid,
+                course_id.strip(),
+                refresh=refresh,
+                language=lang,
+            )
         ps_dict = ps.model_dump()
         return {
             "suggestions": ps_dict["suggestions"],
             "recommend_no_project": ps_dict["recommend_no_project"],
             "recommend_no_project_reason": ps_dict["recommend_no_project_reason"],
+            "recommend_no_project_reason_code": ps_dict.get("recommend_no_project_reason_code", ""),
             "project_state": ps_dict,
         }
 
@@ -2156,9 +2271,11 @@ class LearningApplication:
         suggestion_id: str = "",
         custom_title: str = "",
         custom_summary: str = "",
+        language: str = "",
     ) -> dict[str, Any]:
         self._require_course_exists(course_id)
         clean_uid = str(user_id or "guest_01").strip() or "guest_01"
+        lang = self.resolve_language(clean_uid, language)
         with self._get_project_sync_lock():
             ps = self.project_studio_service.select_project(
                 clean_uid,
@@ -2167,6 +2284,7 @@ class LearningApplication:
                 suggestion_id=suggestion_id or "",
                 custom_title=custom_title or "",
                 custom_summary=custom_summary or "",
+                language=lang,
             )
         return ps.model_dump()
 
@@ -2176,23 +2294,247 @@ class LearningApplication:
         user_id: str = "guest_01",
         *,
         enabled: bool,
+        language: str = "",
     ) -> dict[str, Any]:
         self._require_course_exists(course_id)
         clean_uid = str(user_id or "guest_01").strip() or "guest_01"
+        lang = self.resolve_language(clean_uid, language)
         with self._get_project_sync_lock():
             ps = self.project_studio_service.toggle_project(
                 clean_uid,
                 course_id.strip(),
                 enabled=bool(enabled),
+                language=lang,
             )
         return ps.model_dump()
+
+    # ------------------------------------------------------------------
+    # Stage 3 Project Studio Facade Methods
+    # ------------------------------------------------------------------
+
+    def get_project_studio_workspace(
+        self,
+        user_id: str,
+        course_id: str,
+        *,
+        language: str = "",
+    ) -> dict[str, Any]:
+        course = self._require_course_exists(course_id)
+        clean_cid = str(course.get("course_id") or course_id).strip()
+        clean_uid = str(user_id or "guest_01").strip() or "guest_01"
+        lang = self.resolve_language(clean_uid, language)
+        with self._get_project_sync_lock():
+            ps = self.project_studio_service.get_project_state(clean_uid, clean_cid, language=lang)
+        return {
+            "course_id": clean_cid,
+            "enabled": ps.enabled,
+            "frozen": ps.frozen,
+            "selection_mode": ps.selection_mode,
+            "workspace": ps.workspace.model_dump() if ps.workspace is not None else None,
+            "project_state": ps.model_dump(),
+        }
+
+    def sync_project_studio_workspace(
+        self,
+        user_id: str,
+        course_id: str,
+        *,
+        chapters: list[str] | None = None,
+        language: str = "",
+    ) -> dict[str, Any]:
+        course = self._require_course_exists(course_id)
+        clean_cid = str(course.get("course_id") or course_id).strip()
+        clean_uid = str(user_id or "guest_01").strip() or "guest_01"
+        lang = self.resolve_language(clean_uid, language)
+        with self._get_project_sync_lock():
+            if chapters is not None:
+                ws = self.project_studio_service.create_or_sync_workspace(
+                    clean_uid,
+                    clean_cid,
+                    list(chapters),
+                    language=lang,
+                )
+                ps = self.project_studio_service.get_project_state(clean_uid, clean_cid, language=lang)
+            else:
+                ps = self.project_studio_service.sync_milestones_with_syllabus(
+                    clean_uid,
+                    clean_cid,
+                    language=lang,
+                )
+                ws = ps.workspace
+        return {
+            "course_id": clean_cid,
+            "workspace": ws.model_dump() if ws is not None else None,
+            "project_state": ps.model_dump(),
+        }
+
+    def save_project_deliverable_draft(
+        self,
+        user_id: str,
+        course_id: str,
+        milestone_id: str,
+        deliverable_id: str,
+        *,
+        draft_content: str,
+        citations: list[dict[str, Any]] | None = None,
+        project_id: str = "",
+        language: str = "",
+    ) -> dict[str, Any]:
+        course = self._require_course_exists(course_id)
+        clean_cid = str(course.get("course_id") or course_id).strip()
+        clean_uid = str(user_id or "guest_01").strip() or "guest_01"
+        lang = self.resolve_language(clean_uid, language)
+        with self._get_project_sync_lock():
+            ws = self.project_studio_service.save_draft(
+                clean_uid,
+                clean_cid,
+                milestone_id,
+                deliverable_id,
+                draft_content=draft_content,
+                citations=citations,
+                project_id=project_id,
+                language=lang,
+            )
+            ps = self.project_studio_service.get_project_state(clean_uid, clean_cid, language=lang)
+        return {
+            "workspace": ws.model_dump(),
+            "project_state": ps.model_dump(),
+        }
+
+    def submit_project_deliverable(
+        self,
+        user_id: str,
+        course_id: str,
+        project_id: str,
+        milestone_id: str,
+        deliverable: dict[str, Any] | ProjectDeliverable,
+        *,
+        language: str = "",
+    ) -> dict[str, Any]:
+        course = self._require_course_exists(course_id)
+        clean_cid = str(course.get("course_id") or course_id).strip()
+        clean_uid = str(user_id or "guest_01").strip() or "guest_01"
+        lang = self.resolve_language(clean_uid, language)
+        if isinstance(deliverable, ProjectDeliverable):
+            deliv_obj = deliverable.model_copy(update={"is_verified": False, "feedback": ""})
+        elif isinstance(deliverable, dict):
+            payload = dict(deliverable)
+            payload["is_verified"] = False
+            payload["feedback"] = ""
+            if isinstance(payload.get("citations"), list):
+                norm_cits: list[Any] = []
+                for idx, c in enumerate(payload["citations"]):
+                    if isinstance(c, dict):
+                        c_copy = dict(c)
+                        c_copy["citation_id"] = str(c_copy.get("citation_id") or "").strip() or f"cit_{idx}_{uuid.uuid4().hex[:6]}"
+                        norm_cits.append(c_copy)
+                    else:
+                        norm_cits.append(c)
+                payload["citations"] = norm_cits
+            deliv_obj = ProjectDeliverable.model_validate(payload)
+        else:
+            raise ValidationError("Invalid deliverable payload.")
+
+        with self._get_project_sync_lock():
+            ms = self.project_studio_service.submit_deliverable(
+                clean_uid,
+                project_id,
+                milestone_id,
+                deliv_obj,
+                course_id=clean_cid,
+                language=lang,
+            )
+            ps = self.project_studio_service.get_project_state(clean_uid, clean_cid, language=lang)
+        return {
+            "milestone": ms.model_dump(),
+            "revision": ms.revisions[-1].model_dump() if ms.revisions else None,
+            "workspace": ps.workspace.model_dump() if ps.workspace is not None else None,
+            "project_state": ps.model_dump(),
+        }
+
+    def pin_project_building_block(
+        self,
+        user_id: str,
+        course_id: str,
+        block: dict[str, Any] | ProjectBuildingBlock,
+        *,
+        project_id: str = "",
+        language: str = "",
+    ) -> dict[str, Any]:
+        course = self._require_course_exists(course_id)
+        clean_cid = str(course.get("course_id") or course_id).strip()
+        clean_uid = str(user_id or "guest_01").strip() or "guest_01"
+        lang = self.resolve_language(clean_uid, language)
+        with self._get_project_sync_lock():
+            ws = self.project_studio_service.pin_building_block(
+                clean_uid,
+                clean_cid,
+                block,
+                project_id=project_id,
+                language=lang,
+            )
+            ps = self.project_studio_service.get_project_state(clean_uid, clean_cid, language=lang)
+        return {
+            "workspace": ws.model_dump(),
+            "project_state": ps.model_dump(),
+        }
+
+    def unpin_project_building_block(
+        self,
+        user_id: str,
+        course_id: str,
+        block_id: str,
+        *,
+        project_id: str = "",
+        language: str = "",
+    ) -> dict[str, Any]:
+        course = self._require_course_exists(course_id)
+        clean_cid = str(course.get("course_id") or course_id).strip()
+        clean_uid = str(user_id or "guest_01").strip() or "guest_01"
+        lang = self.resolve_language(clean_uid, language)
+        with self._get_project_sync_lock():
+            ws = self.project_studio_service.unpin_building_block(
+                clean_uid,
+                clean_cid,
+                block_id,
+                project_id=project_id,
+                language=lang,
+            )
+            ps = self.project_studio_service.get_project_state(clean_uid, clean_cid, language=lang)
+        return {
+            "workspace": ws.model_dump(),
+            "project_state": ps.model_dump(),
+        }
+
+    def export_project_portfolio_markdown(
+        self,
+        user_id: str,
+        course_id: str,
+        *,
+        project_id: str = "",
+        language: str = "",
+    ) -> dict[str, Any]:
+        course = self._require_course_exists(course_id)
+        clean_cid = str(course.get("course_id") or course_id).strip()
+        clean_uid = str(user_id or "guest_01").strip() or "guest_01"
+        lang = self.resolve_language(clean_uid, language)
+        with self._get_project_sync_lock():
+            return self.project_studio_service.export_portfolio_markdown(
+                clean_uid,
+                clean_cid,
+                project_id=project_id,
+                language=lang,
+            )
 
     def _build_course_view(
         self,
         course: dict[str, Any],
         user_id: str,
         live_sources: set[str],
+        *,
+        language: str = "",
     ) -> dict[str, Any]:
+        lang = self.resolve_language(user_id, language)
         cid = str(course.get("course_id") or "")
         raw_docs = [d for d in (course.get("documents") or []) if isinstance(d, dict) and d.get("doc_id")]
         doc_ids = [str(d["doc_id"]) for d in raw_docs]
@@ -2206,7 +2548,7 @@ class LearningApplication:
                 status_info = {}
             enriched_docs.append({
                 "doc_id": did,
-                "display_name": str(d.get("display_name") or self._pretty_stem(did)),
+                "display_name": str(d.get("display_name") or self._pretty_stem(did, lang)),
                 "original_filename": str(d.get("original_filename") or did),
                 "added_at": d.get("added_at"),
                 "in_library": did in live_sources,
@@ -2231,16 +2573,20 @@ class LearningApplication:
         mode_state_dict: dict[str, Any] | None = None
         project_state_dict: dict[str, Any] | None = None
         try:
-            mode_state_dict = self._resolve_course_mode_dict(cid, course)
+            mode_state_dict = self._resolve_course_mode_dict(cid, course, language=lang)
             if hasattr(self.graph_store, "get_course"):
-                project_state_dict = self.project_studio_service.get_project_state(user_id, cid).model_dump()
+                project_state_dict = self.project_studio_service.get_project_state(
+                    user_id,
+                    cid,
+                    language=lang,
+                ).model_dump()
         except Exception:
             mode_state_dict = None
             project_state_dict = None
 
         return {
             "course_id": cid,
-            "title": str(course.get("title") or "Môn học mới"),
+            "title": str(course.get("title") or tr(lang, "Môn học mới", "New Course")),
             "description": str(course.get("description") or ""),
             "doc_count": len(enriched_docs),
             "documents": enriched_docs,
@@ -2258,8 +2604,9 @@ class LearningApplication:
             "updated_at": course.get("updated_at"),
         }
 
-    def list_courses(self, user_id: str = "guest_01") -> list[dict[str, Any]]:
+    def list_courses(self, user_id: str = "guest_01", *, language: str = "") -> list[dict[str, Any]]:
         clean_uid = user_id.strip() or "guest_01"
+        lang = self.resolve_language(clean_uid, language)
         self.ensure_legacy_courses_synced()
         if not hasattr(self.graph_store, "list_courses"):
             return []
@@ -2268,15 +2615,22 @@ class LearningApplication:
         except Exception:
             live_sources = set()
         return [
-            self._build_course_view(c, clean_uid, live_sources)
+            self._build_course_view(c, clean_uid, live_sources, language=lang)
             for c in self.graph_store.list_courses()
         ]
 
-    def get_course_details(self, course_id: str, user_id: str = "guest_01") -> dict[str, Any] | None:
+    def get_course_details(
+        self,
+        course_id: str,
+        user_id: str = "guest_01",
+        *,
+        language: str = "",
+    ) -> dict[str, Any] | None:
         clean_cid = course_id.strip()
         if not clean_cid or not hasattr(self.graph_store, "get_course"):
             return None
         clean_uid = user_id.strip() or "guest_01"
+        lang = self.resolve_language(clean_uid, language)
         self.ensure_legacy_courses_synced()
         course = self.graph_store.get_course(clean_cid)
         if course is None:
@@ -2285,7 +2639,7 @@ class LearningApplication:
             live_sources = {str(s) for s in (self.vector_store.list_sources() or [])}
         except Exception:
             live_sources = set()
-        return self._build_course_view(course, clean_uid, live_sources)
+        return self._build_course_view(course, clean_uid, live_sources, language=lang)
 
     def create_course(self, title: str, description: str = "") -> dict[str, Any]:
         clean_title = title.strip()
@@ -2329,11 +2683,14 @@ class LearningApplication:
         course_id: str,
         user_id: str = "guest_01",
         polish_with_llm: bool = False,
+        *,
+        language: str = "",
     ) -> dict[str, Any] | None:
         clean_cid = str(course_id or "").strip()
         if not clean_cid:
             raise ValidationError("Course ID is required.")
         clean_uid = user_id.strip() or "guest_01"
+        lang = self.resolve_language(clean_uid, language)
         syllabus = self.refresh_course_syllabus(
             clean_cid,
             user_id=clean_uid,
@@ -2351,8 +2708,12 @@ class LearningApplication:
         try:
             course = self.graph_store.get_course(clean_cid) if hasattr(self.graph_store, "get_course") else None
             if isinstance(course, dict):
-                mode_state_dict = self._resolve_course_mode_dict(clean_cid, course)
-                project_state_dict = self.project_studio_service.get_project_state(clean_uid, clean_cid).model_dump()
+                mode_state_dict = self._resolve_course_mode_dict(clean_cid, course, language=lang)
+                project_state_dict = self.project_studio_service.get_project_state(
+                    clean_uid,
+                    clean_cid,
+                    language=lang,
+                ).model_dump()
         except Exception:
             mode_state_dict = None
             project_state_dict = None

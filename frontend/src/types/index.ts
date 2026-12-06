@@ -1,4 +1,5 @@
 import type { CourseModeState, CourseProjectState } from "./futureStages.ts";
+import type { OmniBoardTab } from "./telemetry.ts";
 
 export interface DocumentSummary {
   file_name: string;
@@ -329,7 +330,7 @@ export interface BoardStateData {
 
 export interface BoardSnapshotData {
   boardState: BoardStateData;
-  activeTab: "scratchpad" | "simulation" | "graph" | "quiz";
+  activeTab: OmniBoardTab;
   visualAction?: VisualActionPayload | null;
   capturedAtLabel?: string;
 }
@@ -664,6 +665,13 @@ export interface ChatHistoryTurnItem {
   is_lecture?: boolean;
 }
 
+export interface ProactiveActionChip {
+  id: string;
+  label: string;
+  prompt?: string;
+  ui_actions?: import("./uiActions.ts").UIActionPayload[];
+}
+
 export interface ChatMessage {
   id: string;
   role: "user" | "assistant" | "tutor";
@@ -700,6 +708,8 @@ export interface ChatMessage {
     section_scope?: string;
     session?: ActiveLessonSession;
     board_state?: BoardStateData;
+    action_chips?: ProactiveActionChip[];
+    proactive_regime?: string;
     stack_event?: string;
     [key: string]: unknown;
   };
@@ -814,6 +824,7 @@ export type {
   LiveWorkspaceTelemetry,
   OmniBoardTab,
   OmniTab,
+  ProjectStudioTelemetry,
   QuizSubMode,
   QuizTelemetry,
   ReaderMode,
@@ -853,10 +864,15 @@ export type {
 
 export {
   BG_EXTRACTION_STATUSES,
+  BUILDING_BLOCK_SOURCE_SURFACES,
   CODE_REVIEW_VERDICTS,
+  CONCEPT_READINESS_STATUSES,
+  CRITERION_VERDICT_STATUSES,
   DISCIPLINE_CATEGORIES,
   INGEST_DEPTH_CHOICES,
+  MILESTONE_TEMPLATE_KINDS,
   PR_REVIEW_SEVERITIES,
+  PROJECT_BUILDING_BLOCK_KINDS,
   PROJECT_DIFFICULTIES,
   PROJECT_MILESTONE_STATUSES,
   PROJECT_SELECTION_MODES,
@@ -864,12 +880,17 @@ export {
 } from "./futureStages.ts";
 export type {
   BgExtractionStatus,
+  BuildingBlockSourceSurface,
   ChapterProjectLink,
   CodeFileBuffer,
   CodeReviewVerdict,
   CodeWorkbenchSession,
+  ConceptReadinessStatus,
   CourseModeState,
   CourseProjectState,
+  CriterionReviewResult,
+  CriterionVerdictStatus,
+  DeliverableCitation,
   DisciplineCategory,
   DisciplineProfile,
   IngestDepthChoice,
@@ -877,14 +898,19 @@ export type {
   InlinePRReview,
   LosslessModeSwitchRequest,
   LosslessModeSwitchResult,
+  MilestoneConceptBadge,
+  MilestoneTemplateKind,
   PRReviewComment,
   PRReviewSeverity,
+  ProjectBuildingBlock,
+  ProjectBuildingBlockKind,
   ProjectDeliverable,
   ProjectDifficulty,
   ProjectMilestone,
   ProjectMilestoneStatus,
   ProjectSelectionMode,
   ProjectStudioWorkspace,
+  ProjectSubmissionRevision,
   ProjectSuggestion,
   SupportedCodeLanguage,
   SymbolicDryRunTrace,

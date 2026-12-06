@@ -1,11 +1,13 @@
 import React from "react";
-import { RotateCcw, Sparkles, X } from "lucide-react";
+import { RotateCcw, Sparkles, Square, X } from "lucide-react";
 import type { UIUndoEntry } from "../../types";
 
 interface UIActionUndoBarProps {
   entry: UIUndoEntry | null;
   undoCount: number;
   language: "vi" | "en";
+  isContinuationActive?: boolean;
+  onStopContinuation?: () => void;
   onUndo: () => void;
   onDismiss: () => void;
 }
@@ -14,6 +16,8 @@ export const UIActionUndoBar: React.FC<UIActionUndoBarProps> = ({
   entry,
   undoCount,
   language,
+  isContinuationActive = false,
+  onStopContinuation,
   onUndo,
   onDismiss,
 }) => {
@@ -21,16 +25,19 @@ export const UIActionUndoBar: React.FC<UIActionUndoBarProps> = ({
 
   const isVi = language === "vi";
   const undoLabel = isVi ? "Hoàn tác" : "Undo";
+  const stopLabel = isVi ? "Dừng" : "Stop";
   const dismissLabel = isVi ? "Đóng" : "Dismiss";
   const appliedPrefix = isVi ? "Gia sư đã thực hiện:" : "Tutor applied:";
   const actionLabel = entry.action.label || entry.action.op;
+  const hopIndex = entry.action.hop_index ?? 0;
+  const maxHops = entry.action.max_hops ?? 3;
 
   return (
     <div
       data-testid="ui-action-undo-bar"
       role="status"
       aria-live="polite"
-      className="fixed top-14 right-4 sm:right-5 z-40 w-[min(420px,calc(100vw-2rem))] rounded-2xl border border-[var(--border-strong)] bg-[var(--surface-elevated)]/95 backdrop-blur-md text-[var(--ink-primary)] shadow-popover px-3.5 py-2.5 transition-all"
+      className="fixed top-16 right-4 sm:right-5 z-40 w-[min(440px,calc(100vw-2rem))] rounded-2xl border border-[var(--border-strong)] bg-[var(--surface-elevated)]/95 backdrop-blur-md text-[var(--ink-primary)] shadow-popover px-3.5 py-2.5 transition-all"
     >
       <div className="flex items-center gap-2.5">
         <span className="flex h-7 w-7 shrink-0 items-center justify-center rounded-xl border border-[var(--accent-border)] bg-[var(--accent-soft)] text-[var(--accent-ink)]">
@@ -42,6 +49,11 @@ export const UIActionUndoBar: React.FC<UIActionUndoBarProps> = ({
             <span className="text-[10px] font-semibold uppercase tracking-wider text-[var(--ink-muted)]">
               {appliedPrefix}
             </span>
+            {hopIndex > 0 && (
+              <span className="px-1.5 py-0.5 rounded-full bg-[var(--surface-subtle)] border border-[var(--border-hairline)] text-[10px] font-mono tabular-nums font-semibold text-[var(--accent-ink)]">
+                {isVi ? `Bước ${hopIndex}/${maxHops}` : `Step ${hopIndex}/${maxHops}`}
+              </span>
+            )}
             {undoCount > 1 && (
               <span className="px-1.5 py-0.5 rounded-full bg-[var(--accent-soft)] border border-[var(--accent-border)] text-[10px] font-mono tabular-nums font-semibold text-[var(--accent-ink)]">
                 {undoCount}
@@ -59,6 +71,17 @@ export const UIActionUndoBar: React.FC<UIActionUndoBarProps> = ({
         </div>
 
         <div className="flex items-center gap-1 shrink-0">
+          {isContinuationActive && onStopContinuation && (
+            <button
+              type="button"
+              data-testid="ui-action-stop-loop-btn"
+              onClick={onStopContinuation}
+              className="inline-flex items-center gap-1 rounded-xl border border-[#FECDD3] bg-[#FFF1F2] hover:bg-[#BE123C] px-2.5 py-1.5 text-xs font-semibold text-[#BE123C] hover:text-white transition-colors"
+            >
+              <Square className="h-3 w-3 fill-current" />
+              <span>{stopLabel}</span>
+            </button>
+          )}
           <button
             type="button"
             data-testid="ui-action-undo-btn"

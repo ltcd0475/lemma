@@ -120,6 +120,12 @@ function createSpyHandlers(
     restoreActiveSession: rec("restoreActiveSession"),
     restoreGraphAndSections: rec("restoreGraphAndSections"),
     restoreCourseSearchQuery: rec("restoreCourseSearchQuery"),
+    focusProjectMilestone: rec("focusProjectMilestone"),
+    pinProjectBuildingBlock: rec("pinProjectBuildingBlock"),
+    highlightProjectCriterion: rec("highlightProjectCriterion"),
+    setHubViewMode: rec("setHubViewMode"),
+    restoreProjectBuildingBlocks: rec("restoreProjectBuildingBlocks"),
+    restoreProjectStudioActionState: rec("restoreProjectStudioActionState"),
   };
 
   void liveState;
@@ -148,17 +154,17 @@ function makeAction(
 }
 
 describe("uiActionDispatcher catalog & registry completeness", () => {
-  it("contains exact 50 Tier-1 + 13 Tier-2 = 63 unique ops with exhaustive command registry", async () => {
-    assert.equal(UI_ACTION_TIER1_OPS.length, 50);
+  it("contains exact 54 Tier-1 + 13 Tier-2 = 67 unique ops with exhaustive command registry", async () => {
+    assert.equal(UI_ACTION_TIER1_OPS.length, 54);
     assert.equal(UI_ACTION_TIER2_OPS.length, 13);
     assert.equal(UI_ACTION_DYNAMIC_OVERWRITE_OPS.length, 4);
 
-    assert.equal(TIER1_OP_SET.size, 50);
+    assert.equal(TIER1_OP_SET.size, 54);
     assert.equal(TIER2_OP_SET.size, 13);
     assert.equal(DYNAMIC_OVERWRITE_OP_SET.size, 4);
     assert.equal(BACKEND_MUTATING_TIER2_OP_SET.size, 9);
     assert.equal(CLIENT_OWNED_TIER2_OP_SET.size, 4);
-    assert.equal(ALL_UI_ACTION_OPS.size, 63);
+    assert.equal(ALL_UI_ACTION_OPS.size, 67);
 
     for (const op of TIER2_OP_SET) {
       assert.equal(TIER1_OP_SET.has(op), false);
@@ -206,7 +212,7 @@ describe("uiActionDispatcher catalog & registry completeness", () => {
     const { handlers, calls } = createSpyHandlers(liveState);
     const registry = createUIActionCommandRegistry(handlers);
 
-    assert.equal(Object.keys(registry).length, 63);
+    assert.equal(Object.keys(registry).length, 67);
 
     const sampleParams: Partial<Record<UIActionOp, Record<string, unknown>>> = {
       switch_omni_tab: { tab: "graph" },
@@ -257,6 +263,20 @@ describe("uiActionDispatcher catalog & registry completeness", () => {
       clear_board_ink: { sheet_id: "sheet_1" },
       overwrite_board_item: { item_id: "eq_1", latex: "Av=\\lambda v" },
       delete_llm_key: { provider: "gemini", key_id: "k1" },
+      focus_project_milestone: { milestone_id: "ms_1", switch_tab: true },
+      pin_project_building_block: {
+        milestone_id: "ms_1",
+        kind: "formula",
+        title: "GD Update",
+        content: "Step rule",
+        latex: "x_{t+1}=x_t-\\eta g_t",
+      },
+      highlight_project_criterion: {
+        milestone_id: "ms_1",
+        criterion_index: 0,
+        criterion_text: "Show convergence",
+        socratic_question: "Why must eta be bounded by 2/L?",
+      },
     };
 
     for (const op of ALL_UI_ACTION_OPS) {
@@ -2357,6 +2377,380 @@ describe("Stage 2 course discipline & project UIAction ops + 1-tap Undo", () => 
     assert.equal(ctrl.getUndoStack().length, 0);
     assert.equal(emittedResults.at(-1)?.status, "undone");
     assert.equal(ctrl.getLiveState().depth_mode, "deep");
+  });
+});
+
+describe("Stage 3 Project Studio UIActionOps, Undo & Anti-Ghostwriting", () => {
+  it("supports switch_omni_tab('project') and Stage 3 Tier-1 ops with full undo", async () => {
+    const liveState = createDefaultUIActionLiveState({
+      course_id: "course_s3",
+      active_omni_tab: "scratchpad",
+    });
+    const { handlers, calls } = createSpyHandlers(liveState);
+
+    // 1. switch_omni_tab to project + undo
+    const tabAction = makeAction("switch_omni_tab", { tab: "project" });
+    const tabSnap = captureUIUndoSnapshot(tabAction, liveState);
+    await dispatchUIAction(tabAction, handlers, liveState);
+    assert.equal(liveState.active_omni_tab, "project");
+    await restoreUIUndoSnapshot(tabSnap, handlers, liveState);
+    assert.equal(liveState.active_omni_tab, "scratchpad");
+
+    // 2. focus_project_milestone + undo
+    const focusAction = makeAction("focus_project_milestone", {
+      milestone_id: "ms_2",
+      switch_tab: true,
+    });
+    const focusSnap = captureUIUndoSnapshot(focusAction, liveState);
+    await dispatchUIAction(focusAction, handlers, liveState);
+    assert.equal(liveState.active_project_milestone_id, "ms_2");
+    assert.equal(liveState.active_omni_tab, "project");
+    await restoreUIUndoSnapshot(focusSnap, handlers, liveState);
+    assert.equal(liveState.active_project_milestone_id, "");
+    assert.equal(liveState.active_omni_tab, "scratchpad");
+
+    // 3. pin_project_building_block + undo
+    const pinAction = makeAction("pin_project_building_block", {
+      milestone_id: "ms_2",
+      kind: "formula",
+      title: "Chain Rule",
+      content: "Composite derivative",
+      latex: "d(f\\circ g)/dx = f'(g(x))g'(x)",
+      section_ref: "Ch 2",
+      page_number: 18,
+    });
+    const pinSnap = captureUIUndoSnapshot(pinAction, liveState);
+    await dispatchUIAction(pinAction, handlers, liveState);
+    assert.equal(liveState.project_building_blocks?.length, 1);
+    assert.equal(liveState.project_building_blocks?.[0]?.source_surface, "tutor");
+    await restoreUIUndoSnapshot(pinSnap, handlers, liveState);
+    assert.equal(liveState.project_building_blocks?.length, 0);
+
+    // 4. highlight_project_criterion + undo
+    const hlAction = makeAction("highlight_project_criterion", {
+      milestone_id: "ms_2",
+      criterion_index: 1,
+      criterion_text: "Prove error bound",
+      socratic_question: "Which norm inequality bounds the residual?",
+    });
+    const hlSnap = captureUIUndoSnapshot(hlAction, liveState);
+    await dispatchUIAction(hlAction, handlers, liveState);
+    assert.equal(liveState.highlighted_project_criterion?.criterion_index, 1);
+    assert.equal(
+      liveState.highlighted_project_criterion?.socratic_question,
+      "Which norm inequality bounds the residual?"
+    );
+    await restoreUIUndoSnapshot(hlSnap, handlers, liveState);
+    assert.equal(liveState.highlighted_project_criterion, null);
+    assert.ok(calls.some((c) => c.name === "restoreProjectStudioActionState"));
+  });
+
+  it("rejects any forbidden ghostwriting ops in normalizeClientUIAction and dispatchUIAction", async () => {
+    const liveState = createDefaultUIActionLiveState();
+    const { handlers } = createSpyHandlers(liveState);
+    for (const ghostOp of [
+      "write_project_draft",
+      "edit_draft_content",
+      "overwrite_project_draft",
+      "force_complete_milestone",
+      "set_milestone_completed",
+      "update_deliverable_draft",
+    ]) {
+      assert.equal(
+        normalizeClientUIAction({ op: ghostOp, params: { draft_content: "cheat" } }),
+        null
+      );
+      await assert.rejects(async () => {
+        await dispatchUIAction(
+          {
+            action_id: `ghost_${ghostOp}`,
+            op: ghostOp as UIActionOp,
+            params: { draft_content: "cheat" },
+            autonomy_tier: UI_AUTONOMY_TIERS.AUTO_UNDO,
+            requires_confirmation: false,
+            reversible: true,
+            label: "Ghost",
+            reason: "Cheat",
+          },
+          handlers,
+          liveState
+        );
+      }, /Unsupported UIAction op/);
+    }
+  });
+
+  it("strips forbidden ghostwriting keys case-insensitively on Stage 3 ops in normalizeClientUIAction", () => {
+    for (const op of [
+      "focus_project_milestone",
+      "pin_project_building_block",
+      "highlight_project_criterion",
+    ] as const) {
+      const normalized = normalizeClientUIAction({
+        op,
+        params: {
+          milestone_id: "ms_1",
+          kind: "excerpt",
+          title: "Theorem 1",
+          content: "Proof idea",
+          socratic_question: "Why does the norm bound hold?",
+          draft_content: "ghostwritten",
+          DRAFT_CONTENT: "GHOSTWRITTEN",
+          force_complete: true,
+          Force_Complete: true,
+          status: "completed",
+          Status: "completed",
+          is_verified: true,
+          IS_VERIFIED: true,
+        },
+      });
+      assert.ok(normalized);
+      assert.equal("draft_content" in normalized.params, false);
+      assert.equal("DRAFT_CONTENT" in normalized.params, false);
+      assert.equal("force_complete" in normalized.params, false);
+      assert.equal("Force_Complete" in normalized.params, false);
+      assert.equal("status" in normalized.params, false);
+      assert.equal("Status" in normalized.params, false);
+      assert.equal("is_verified" in normalized.params, false);
+      assert.equal("IS_VERIFIED" in normalized.params, false);
+      assert.equal(normalized.params.milestone_id, "ms_1");
+    }
+  });
+
+  it("populates block.title from diagram_spec when pin_project_building_block provides only diagram_spec", async () => {
+    const liveState = createDefaultUIActionLiveState({ course_id: "course_s3" });
+    const { handlers } = createSpyHandlers(liveState);
+    const spec = '{"nodes":[{"id":"A","label":"Premise"}],"edges":[{"from":"A","to":"B"}]}';
+    const act = makeAction("pin_project_building_block", {
+      kind: "diagram",
+      diagram_spec: spec,
+    });
+    await dispatchUIAction(act, handlers, liveState);
+    assert.equal(liveState.project_building_blocks?.length, 1);
+    assert.equal(liveState.project_building_blocks?.[0]?.title, spec.slice(0, 60));
+    assert.equal(liveState.project_building_blocks?.[0]?.diagram_spec, spec);
+  });
+
+  it("truncates fallback pin_project_building_block titles safely without splitting UTF-16 surrogate pairs", async () => {
+    const liveState = createDefaultUIActionLiveState({ course_id: "course_s3" });
+    const { handlers } = createSpyHandlers(liveState);
+    const loneSurrogateRe =
+      /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/;
+
+    // 59 ASCII chars + 2-unit UTF-16 emoji "🚀" straddling index 59..60 across content, latex, and diagram_spec
+    const boundaryStr = "A".repeat(59) + "🚀" + "B".repeat(20);
+    await dispatchUIAction(
+      makeAction("pin_project_building_block", {
+        kind: "excerpt",
+        content: boundaryStr,
+      }),
+      handlers,
+      liveState
+    );
+    await dispatchUIAction(
+      makeAction("pin_project_building_block", {
+        kind: "formula",
+        latex: boundaryStr,
+      }),
+      handlers,
+      liveState
+    );
+    await dispatchUIAction(
+      makeAction("pin_project_building_block", {
+        kind: "diagram",
+        diagram_spec: boundaryStr,
+      }),
+      handlers,
+      liveState
+    );
+
+    // 58 ASCII chars + "🚀" fits cleanly inside 60 code units without dropping the pair
+    const exactFitStr = "A".repeat(58) + "🚀" + "B".repeat(20);
+    await dispatchUIAction(
+      makeAction("pin_project_building_block", {
+        kind: "diagram",
+        diagram_spec: exactFitStr,
+      }),
+      handlers,
+      liveState
+    );
+
+    const blocks = liveState.project_building_blocks || [];
+    assert.equal(blocks.length, 4);
+    for (let i = 0; i < 3; i++) {
+      assert.equal(loneSurrogateRe.test(blocks[i].title), false);
+      assert.equal(blocks[i].title, "A".repeat(59));
+    }
+    assert.equal(loneSurrogateRe.test(blocks[3].title), false);
+    assert.equal(blocks[3].title, "A".repeat(58) + "🚀");
+  });
+
+  it("executes queued Stage 3 burst via createUIActionBusController and restores cleanly via reverse Undo", async () => {
+    const liveState = createDefaultUIActionLiveState({
+      course_id: "course_s3",
+      active_omni_tab: "scratchpad",
+      active_project_milestone_id: "ms_1",
+      highlighted_project_criterion: null,
+      project_building_blocks: [],
+    });
+    const { handlers } = createSpyHandlers(liveState);
+    const bus = createUIActionBusController({
+      initialParams: {
+        userId: "u1",
+        language: "en",
+        liveState,
+        resolveLiveState: () => liveState,
+        handlers,
+        sendUIActionConfirm: () => {},
+        sendUIActionResult: () => {},
+      },
+      deferCommitToExternalSync: true,
+    });
+
+    await Promise.all([
+      bus.handleUIActionEvent({
+        type: "UI_ACTION",
+        payload: makeAction("focus_project_milestone", {
+          milestone_id: "ms_2",
+          switch_tab: true,
+        }),
+      }),
+      bus.handleUIActionEvent({
+        type: "UI_ACTION",
+        payload: makeAction("pin_project_building_block", {
+          milestone_id: "ms_2",
+          kind: "formula",
+          title: "Euler Formula",
+          content: "Complex exponential",
+          latex: "e^{i\\pi}+1=0",
+        }),
+      }),
+      bus.handleUIActionEvent({
+        type: "UI_ACTION",
+        payload: makeAction("highlight_project_criterion", {
+          milestone_id: "ms_2",
+          criterion_index: 0,
+          criterion_text: "Derive boundary condition",
+          socratic_question: "Which identity relates cos and sin here?",
+        }),
+      }),
+    ]);
+
+    assert.equal(bus.getLiveState().active_omni_tab, "project");
+    assert.equal(bus.getLiveState().active_project_milestone_id, "ms_2");
+    assert.equal(bus.getLiveState().project_building_blocks?.length, 1);
+    assert.equal(bus.getLiveState().highlighted_project_criterion?.criterion_index, 0);
+    assert.equal(bus.getUndoStack().length, 3);
+
+    await bus.undoLatest();
+    assert.equal(bus.getLiveState().highlighted_project_criterion, null);
+    assert.equal(bus.getLiveState().project_building_blocks?.length, 1);
+
+    await bus.undoLatest();
+    assert.equal(bus.getLiveState().project_building_blocks?.length, 0);
+
+    await bus.undoLatest();
+    assert.equal(bus.getLiveState().active_project_milestone_id, "ms_1");
+    assert.equal(bus.getLiveState().active_omni_tab, "scratchpad");
+  });
+
+  it("fires at most 1 delete per persisted block across restoreProjectBuildingBlocks and restoreProjectStudioActionState using synchronous coursesRef lookup", async () => {
+    const persistedBlock = {
+      block_id: "blk_srv_1",
+      milestone_id: "ms_1",
+      kind: "formula" as const,
+      title: "Gauss Divergence",
+      content: "Flux integral identity",
+      latex: "\\iiint_V (\\nabla \\cdot F) dV = \\iint_{\\partial V} F \\cdot dS",
+      diagram_spec: "",
+      source_surface: "tutor" as const,
+      section_ref: "3.2 Divergence",
+      page_number: 88,
+      source_file: "calc.pdf",
+      created_at_ms: 1000,
+    };
+    const optimisticBlock = {
+      ...persistedBlock,
+      block_id: "blk_opt_2",
+      title: "Pending Local Pin",
+    };
+
+    const liveState = createDefaultUIActionLiveState({
+      course_id: "course_s3",
+      active_omni_tab: "project",
+      active_project_milestone_id: "ms_1",
+      project_building_blocks: [persistedBlock, optimisticBlock],
+    });
+
+    const snapshot = captureUIUndoSnapshot(
+      makeAction("pin_project_building_block", {
+        milestone_id: "ms_1",
+        kind: "formula",
+        title: "Gauss Divergence",
+      }),
+      {
+        ...liveState,
+        project_building_blocks: [],
+      }
+    );
+
+    // Simulate App.tsx synchronous coursesRef store vs render-lagged activeCourseRef
+    let coursesRef = [
+      {
+        course_id: "course_s3",
+        project_state: {
+          workspace: {
+            project_id: "proj_s3",
+            building_blocks: [persistedBlock, optimisticBlock],
+          },
+        },
+      },
+    ];
+    const deleteCalls: string[] = [];
+
+    const syncDeleteAndUpdate = (blocks: typeof liveState.project_building_blocks) => {
+      const wsBeforeUndo = coursesRef.find((c) => c.course_id === "course_s3")?.project_state
+        ?.workspace;
+      const keptIds = new Set((blocks || []).map((b) => b.block_id));
+      const removedPersisted = (wsBeforeUndo?.building_blocks || []).filter(
+        (b) =>
+          b.block_id && !b.block_id.startsWith("blk_opt_") && !keptIds.has(b.block_id)
+      );
+      coursesRef = coursesRef.map((c) =>
+        c.course_id === "course_s3"
+          ? {
+              ...c,
+              project_state: {
+                ...c.project_state,
+                workspace: {
+                  ...c.project_state.workspace,
+                  building_blocks: [...(blocks || [])],
+                },
+              },
+            }
+          : c
+      );
+      if (wsBeforeUndo?.project_id) {
+        for (const removed of removedPersisted) {
+          deleteCalls.push(removed.block_id);
+        }
+      }
+    };
+
+    const { handlers } = createSpyHandlers(liveState);
+    handlers.restoreProjectBuildingBlocks = (blocks) => {
+      syncDeleteAndUpdate(blocks);
+    };
+    handlers.restoreProjectStudioActionState = ({ buildingBlocks }) => {
+      syncDeleteAndUpdate(buildingBlocks);
+    };
+
+    await restoreUIUndoSnapshot(snapshot, handlers, liveState);
+
+    assert.deepEqual(deleteCalls, ["blk_srv_1"]);
+    assert.deepEqual(
+      coursesRef[0].project_state.workspace.building_blocks,
+      []
+    );
   });
 });
 

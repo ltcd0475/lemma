@@ -2,9 +2,10 @@
 
 import uuid
 from typing import Any, Dict, Optional
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel, Field
 
+from api.demo_guard import is_demo_active
 from api.dependencies import get_learning_app
 from application.exceptions import ValidationError
 from application.facade import LearningApplication
@@ -32,10 +33,24 @@ class FsrsReviewPayload(BaseModel):
 
 
 @router.get("/users")
-def list_users(facade: LearningApplication = Depends(get_learning_app)) -> Dict[str, Any]:
+def list_users(
+    request: Request,
+    user_id: str = "",
+    facade: LearningApplication = Depends(get_learning_app),
+) -> Dict[str, Any]:
     """List all learner profiles with cognitive summaries and FSRS due badge counts."""
     try:
-        return {"users": facade.list_users()}
+        users = facade.list_users()
+        if is_demo_active(request.headers):
+            clean_uid = user_id.strip()
+            users = [
+                u for u in users
+                if not (
+                    str(u.get("user_id") or "").startswith("demo_")
+                    and str(u.get("user_id") or "") != clean_uid
+                )
+            ]
+        return {"users": users}
     except Exception as exc:
         raise HTTPException(status_code=500, detail=f"Failed to list profiles: {str(exc)}")
 

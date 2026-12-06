@@ -7,6 +7,7 @@ import {
   GitBranch,
   Grid3x3,
   HelpCircle,
+  Pin,
   Scale,
   SlidersHorizontal,
   Target,
@@ -28,6 +29,7 @@ interface VisualCardShellProps {
   isStreaming?: boolean;
   onSelect?: () => void;
   onAskStep?: () => void;
+  onPinToProject?: () => void;
   headerRight?: React.ReactNode;
   children: React.ReactNode;
 }
@@ -40,6 +42,7 @@ const VisualCardShell: React.FC<VisualCardShellProps> = ({
   isStreaming = false,
   onSelect,
   onAskStep,
+  onPinToProject,
   headerRight,
   children,
 }) => {
@@ -78,6 +81,20 @@ const VisualCardShell: React.FC<VisualCardShellProps> = ({
         </div>
         <div className="flex items-center gap-1.5 opacity-0 group-hover:opacity-100 focus-within:opacity-100 transition-opacity">
           {headerRight}
+          {onPinToProject && (
+            <button
+              type="button"
+              onClick={(e) => {
+                e.stopPropagation();
+                onPinToProject();
+              }}
+              className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-[var(--surface-subtle)] hover:bg-[var(--accent-soft)] border border-[var(--border-hairline)] text-[11px] font-medium text-[var(--ink-muted)] hover:text-[var(--accent-ink)] transition-colors"
+              title={tx("Ghim vào Khay Nguyên liệu Project", "Pin to Project Building Blocks")}
+            >
+              <Pin className="w-3 h-3" strokeWidth={1.75} />
+              <span>{tx("Ghim Project", "Pin Project")}</span>
+            </button>
+          )}
           {onAskStep && (
             <button
               type="button"
@@ -112,6 +129,7 @@ interface VisualCardProps {
   disciplineStyle?: BoardDisciplineStyle;
   onSelect?: () => void;
   onAskStep?: () => void;
+  onPinToProject?: (item: BoardActionItem) => void;
 }
 
 export const MathPlotCard: React.FC<VisualCardProps> = ({
@@ -120,6 +138,7 @@ export const MathPlotCard: React.FC<VisualCardProps> = ({
   isStreaming,
   onSelect,
   onAskStep,
+  onPinToProject,
 }) => {
   const { tx } = useI18n();
   const slider = item.slider;
@@ -248,6 +267,7 @@ export const MathPlotCard: React.FC<VisualCardProps> = ({
       isStreaming={isStreaming}
       onSelect={onSelect}
       onAskStep={onAskStep}
+      onPinToProject={onPinToProject ? () => onPinToProject(item) : undefined}
     >
       <div className="rounded-xl bg-[#FAFBFD] border border-[#E2E7F0] p-2.5">
         <svg
@@ -402,6 +422,7 @@ export const VectorSpaceCard: React.FC<VisualCardProps> = ({
   isStreaming,
   onSelect,
   onAskStep,
+  onPinToProject,
 }) => {
   const { tx } = useI18n();
   const uid = useId().replace(/:/g, "_");
@@ -441,6 +462,7 @@ export const VectorSpaceCard: React.FC<VisualCardProps> = ({
       isStreaming={isStreaming}
       onSelect={onSelect}
       onAskStep={onAskStep}
+      onPinToProject={onPinToProject ? () => onPinToProject(item) : undefined}
     >
       <div className="rounded-xl bg-[#FAFBFD] border border-[#E2E7F0] p-2.5">
         <svg viewBox={`0 0 ${W} ${H}`} className="w-full h-auto max-h-[240px] select-none">
@@ -517,6 +539,7 @@ export const DiagramFlowCard: React.FC<VisualCardProps> = ({
   disciplineStyle = "balanced",
   onSelect,
   onAskStep,
+  onPinToProject,
 }) => {
   const { tx } = useI18n();
   const nodes = item.nodes || [];
@@ -555,6 +578,7 @@ export const DiagramFlowCard: React.FC<VisualCardProps> = ({
       isStreaming={isStreaming}
       onSelect={onSelect}
       onAskStep={onAskStep}
+      onPinToProject={onPinToProject ? () => onPinToProject(item) : undefined}
       headerRight={
         isArgumentMode ? (
           <span className="px-2 py-0.5 rounded-full bg-[#EFF6FF] border border-[#BFDBFE] text-[10px] font-semibold text-[#1E3A8A]">
@@ -631,6 +655,7 @@ export const MatrixOpCard: React.FC<VisualCardProps> = ({
   isStreaming,
   onSelect,
   onAskStep,
+  onPinToProject,
 }) => {
   const { tx } = useI18n();
   const [focusCell, setFocusCell] = useState<[number, number] | null>(
@@ -702,6 +727,7 @@ export const MatrixOpCard: React.FC<VisualCardProps> = ({
       isStreaming={isStreaming}
       onSelect={onSelect}
       onAskStep={onAskStep}
+      onPinToProject={onPinToProject ? () => onPinToProject(item) : undefined}
     >
       <div className="flex flex-wrap items-center justify-center gap-3 py-1">
         {matrices.map((m, idx) => (

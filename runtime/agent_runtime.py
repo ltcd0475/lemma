@@ -32,6 +32,7 @@ from runtime.protocols import (
     _ARCHETYPE_EN_TITLES,
     agent_result_to_event,
     apply_board_actions,
+    build_project_studio_context,
     clean_think_tags,
     coerce_text_content,
     critic_report_to_event,
@@ -79,6 +80,7 @@ class MultiAgentRuntime:
             graph_db=self.graph_db,
             vector_db=self.vector_db,
             lookup_fn=self.lookup_past_section,
+            project_inspector_fn=self._inspect_project_studio_readonly,
         )
         self.agents = agents or self._build_default_agents()
         self._local_sessions: Dict[str, Dict[str, Any]] = {}
@@ -89,6 +91,27 @@ class MultiAgentRuntime:
 
             self.asset_store = AssetStore()
         return self.asset_store
+
+    def _inspect_project_studio_readonly(
+        self,
+        *,
+        user_id: str = "guest_01",
+        course_id: str = "",
+        milestone_id: str = "",
+        language: str = "vi",
+    ) -> Optional[Dict[str, Any]]:
+        if not course_id or self.graph_db is None:
+            return None
+        try:
+            from application.project_studio_service import ProjectStudioService
+
+            svc = ProjectStudioService(
+                graph_store=self.graph_db,
+                vector_store=self.vector_db,
+            )
+            return svc.get_project_state(user_id, course_id, language=language).model_dump()
+        except Exception:
+            return None
 
     def _build_default_agents(self) -> Dict[str, Any]:
         tools = {
@@ -224,6 +247,27 @@ class MultiAgentRuntime:
                     return {"category": wt_cat.strip().lower()}
         return None
 
+    def _refresh_project_context(
+        self,
+        *,
+        user_id: str,
+        course_id: str = "",
+        target_file: str = "",
+        target_section: str = "",
+        workspace_telemetry: Optional[Dict[str, Any]] = None,
+    ) -> Optional[Dict[str, Any]]:
+        try:
+            return build_project_studio_context(
+                self.graph_db,
+                user_id=user_id,
+                course_id=course_id,
+                target_file=target_file,
+                target_section=target_section,
+                workspace_telemetry=workspace_telemetry,
+            )
+        except Exception:
+            return None
+
     def build_blackboard(
         self,
         *,
@@ -262,6 +306,15 @@ class MultiAgentRuntime:
         )
         if disc_prof:
             bb.artifacts["discipline_profile"] = disc_prof
+        proj_ctx = self._refresh_project_context(
+            user_id=user_id,
+            course_id=cid,
+            target_file=target_file,
+            target_section=target_section,
+            workspace_telemetry=scoped_wt,
+        )
+        if proj_ctx:
+            bb.artifacts["project_context"] = proj_ctx
         return bb
 
     @staticmethod
@@ -1081,6 +1134,17 @@ class MultiAgentRuntime:
         )
         if latest_prof:
             blackboard.artifacts["discipline_profile"] = latest_prof
+        latest_proj = self._refresh_project_context(
+            user_id=user_id,
+            course_id=cid,
+            target_file=target_file,
+            target_section=target_section,
+            workspace_telemetry=blackboard.artifacts.get("workspace_telemetry") if isinstance(blackboard.artifacts.get("workspace_telemetry"), dict) else None,
+        )
+        if latest_proj:
+            blackboard.artifacts["project_context"] = latest_proj
+        else:
+            blackboard.artifacts.pop("project_context", None)
         if isinstance(board_context, dict) and board_context.get("sheets") and not isinstance(blackboard.artifacts.get("board_state"), dict):
             blackboard.artifacts["board_state"] = board_context
 
@@ -1428,6 +1492,17 @@ class MultiAgentRuntime:
         )
         if latest_prof:
             blackboard.artifacts["discipline_profile"] = latest_prof
+        latest_proj = self._refresh_project_context(
+            user_id=user_id,
+            course_id=cid,
+            target_file=target_file,
+            target_section=target_section,
+            workspace_telemetry=blackboard.artifacts.get("workspace_telemetry") if isinstance(blackboard.artifacts.get("workspace_telemetry"), dict) else None,
+        )
+        if latest_proj:
+            blackboard.artifacts["project_context"] = latest_proj
+        else:
+            blackboard.artifacts.pop("project_context", None)
         if isinstance(board_context, dict) and board_context.get("sheets") and not isinstance(blackboard.artifacts.get("board_state"), dict):
             blackboard.artifacts["board_state"] = board_context
 
@@ -1489,6 +1564,17 @@ class MultiAgentRuntime:
             )
             if inline_prof:
                 bb_0.artifacts["discipline_profile"] = inline_prof
+            inline_proj = self._refresh_project_context(
+                user_id=user_id,
+                course_id=cid_0,
+                target_file=target_file,
+                target_section=target_section,
+                workspace_telemetry=bb_0.artifacts["workspace_telemetry"],
+            )
+            if inline_proj:
+                bb_0.artifacts["project_context"] = inline_proj
+            else:
+                bb_0.artifacts.pop("project_context", None)
 
         wants_inline = bool(
             (playhead_commit and (playhead_commit.get("truncated") or playhead_commit.get("inline_barge_in")))
@@ -1657,6 +1743,17 @@ class MultiAgentRuntime:
             )
             if inline_prof:
                 bb_0.artifacts["discipline_profile"] = inline_prof
+            inline_proj = self._refresh_project_context(
+                user_id=user_id,
+                course_id=cid_0,
+                target_file=target_file,
+                target_section=target_section,
+                workspace_telemetry=bb_0.artifacts["workspace_telemetry"],
+            )
+            if inline_proj:
+                bb_0.artifacts["project_context"] = inline_proj
+            else:
+                bb_0.artifacts.pop("project_context", None)
 
         wants_inline = bool(
             (playhead_commit and (playhead_commit.get("truncated") or playhead_commit.get("inline_barge_in")))
@@ -3615,6 +3712,17 @@ class MultiAgentRuntime:
         )
         if latest_prof:
             blackboard.artifacts["discipline_profile"] = latest_prof
+        latest_proj = self._refresh_project_context(
+            user_id=user_id,
+            course_id=cid,
+            target_file=target_file,
+            target_section=target_section,
+            workspace_telemetry=blackboard.artifacts.get("workspace_telemetry") if isinstance(blackboard.artifacts.get("workspace_telemetry"), dict) else None,
+        )
+        if latest_proj:
+            blackboard.artifacts["project_context"] = latest_proj
+        else:
+            blackboard.artifacts.pop("project_context", None)
         if isinstance(session.get("depth_mode"), str) and session["depth_mode"].strip().lower() in {"deep", "express"}:
             blackboard.artifacts["depth_mode"] = session["depth_mode"].strip().lower()
         explicit_lang = str(language or "").strip()

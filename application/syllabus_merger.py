@@ -103,10 +103,19 @@ def _strip_container_prefix(title: str) -> str:
     return cur or str(title or "").strip()
 
 
+_COMPOUND_HEAD_SPLIT_RE = re.compile(r"\s*(?:—|–|\||:)\s*")
+
+
 def _normalize_topic_text(text: str) -> str:
     clean = _fold_ascii(_strip_container_prefix(text)).lower()
     clean = re.sub(r"[^a-z0-9\s]+", " ", clean)
     return re.sub(r"\s+", " ", clean).strip()
+
+
+def _extract_head_topic(text: str) -> str:
+    core = _strip_container_prefix(text)
+    head = _COMPOUND_HEAD_SPLIT_RE.split(core, maxsplit=1)[0].strip()
+    return _normalize_topic_text(head)
 
 
 def _normalize_entity(name: str) -> str:
@@ -305,8 +314,20 @@ class CourseSyllabusBuilder:
                 if s_name not in ordered_titles:
                     ordered_titles.append(s_name)
 
-            # Sort sections lacking explicit TOC order by seq_id
-            if not toc_order:
+            toc_pos_map = {sn: idx for idx, sn in enumerate(ordered_titles)}
+            distinct_seq_ids = {
+                int(((rec or {}).get("metadata") or {}).get("seq_id", 0) or 0)
+                for rec in by_sec_title.values()
+            }
+            # Preserve true chronological document sequence whenever distinct seq_ids exist
+            if len(distinct_seq_ids) > 1:
+                ordered_titles.sort(
+                    key=lambda sn: (
+                        int(((by_sec_title.get(sn) or {}).get("metadata") or {}).get("seq_id", toc_pos_map.get(sn, 0)) or 0),
+                        toc_pos_map.get(sn, 0),
+                    )
+                )
+            elif not toc_order:
                 ordered_titles.sort(
                     key=lambda sn: int(((by_sec_title.get(sn) or {}).get("metadata") or {}).get("seq_id", 0) or 0)
                 )
@@ -337,6 +358,11 @@ class CourseSyllabusBuilder:
                 ck = (store_ns, did, sec_title, sig_hash)
                 pending_embs.append((ck, sig_text))
 
+                resolved_seq = (
+                    int(meta.get("seq_id", sec_idx) or 0)
+                    if (len(distinct_seq_ids) > 1 and meta.get("seq_id") is not None)
+                    else sec_idx
+                )
                 slices.append({
                     "doc_id": did,
                     "display_name": disp,
@@ -347,7 +373,7 @@ class CourseSyllabusBuilder:
                     "norm_topic": _normalize_topic_text(sec_title),
                     "chapter": chap,
                     "role": role,
-                    "seq_id": int(meta.get("seq_id", sec_idx) or sec_idx),
+                    "seq_id": resolved_seq,
                     "rel_pos": float(sec_idx / n_secs),
                     "start_page": meta.get("start_page"),
                     "end_page": meta.get("end_page"),
@@ -376,19 +402,27 @@ class CourseSyllabusBuilder:
         if not raw_a or not raw_b:
             return 0.0, False
 
+        norm_set_a = {_normalize_entity(x) for x in raw_a if _normalize_entity(x)}
+        norm_set_b = {_normalize_entity(x) for x in raw_b if _normalize_entity(x)}
+
         matched_a = 0
         for ea in raw_a:
             na = _normalize_entity(ea)
+            if any(
+                (na and na == _normalize_entity(eb)) or is_acronym_match(ea, eb) or is_acronym_match(eb, ea)
+                for eb in raw_b
+            ):
+                matched_a += 1
+                continue
             for eb in raw_b:
                 nb = _normalize_entity(eb)
+                if nb in norm_set_a:
+                    continue
                 if has_sibling_contrast(ea, eb):
                     # Explicitly block contrasting entity pairs on primary topic entities
                     if ea == raw_a[0] or eb == raw_b[0]:
                         return 0.0, True
                     continue
-                if (na and na == nb) or is_acronym_match(ea, eb) or is_acronym_match(eb, ea):
-                    matched_a += 1
-                    break
 
         denom = max(1, min(len(raw_a), len(raw_b)))
         return min(1.0, matched_a / denom), False
@@ -439,15 +473,26 @@ class CourseSyllabusBuilder:
         if title_jaccard >= 0.65 and emb_sim >= 0.45:
             return min(1.0, 0.5 * title_jaccard + 0.5 * emb_sim)
 
-        # Practice slice attachment slightly looser when core entity matches theory/slide slice
+        # Practice / cross-role compound title head match (e.g. "3.2 Attention — Variance Proof Drill" -> "3.2 Attention")
         is_practice_pair = (a["role"] == "practice") ^ (b["role"] == "practice")
+        if a["role"] != b["role"]:
+            head_a = _extract_head_topic(a["section"])
+            head_b = _extract_head_topic(b["section"])
+            head_match = (
+                (bool(head_a) and len(head_a) >= 3 and head_a == norm_b and not _BOILERPLATE_TOPIC_RE.match(head_a))
+                or (bool(head_b) and len(head_b) >= 3 and head_b == norm_a and not _BOILERPLATE_TOPIC_RE.match(head_b))
+            )
+            if head_match and (ent_sim >= 0.45 or emb_sim >= 0.45):
+                return 0.97 if ent_sim >= 0.50 else max(0.95, min(0.96, emb_sim))
+
+        # Practice slice attachment slightly looser when core entity matches theory/slide slice
         min_ent_emb = 0.52 if (is_practice_pair and title_jaccard >= 0.15) else (0.66 if is_practice_pair else (0.58 if title_jaccard >= 0.20 else 0.72))
         if ent_sim >= 0.50 and emb_sim >= min_ent_emb:
             return min(1.0, 0.45 * ent_sim + 0.55 * emb_sim)
 
         # Strong bilingual dense embedding similarity (e.g. "Hồi quy tuyến tính" vs "Linear Regression")
         if emb_sim >= 0.76:
-            return emb_sim
+            return min(0.94, emb_sim)
 
         # Pure offline structural test without dense embedder but clear shared primary entities
         if not (a.get("embedding") and b.get("embedding")) and ent_sim >= 0.66:
@@ -608,18 +653,62 @@ class CourseSyllabusBuilder:
         adj: List[Set[int]] = [set() for _ in range(n)]
         indeg: List[int] = [0] * n
 
+        def _is_reachable(src: int, target: int) -> bool:
+            if src == target:
+                return True
+            seen: Set[int] = {src}
+            stack: List[int] = [src]
+            while stack:
+                cur = stack.pop()
+                for nxt in adj[cur]:
+                    if nxt == target:
+                        return True
+                    if nxt not in seen:
+                        seen.add(nxt)
+                        stack.append(nxt)
+            return False
+
+        # 1. Preserve intra-document authorial monotonicity first: never scramble sections inside the same file
+        unit_doc_ids: List[Set[str]] = []
+        by_doc: Dict[str, List[Tuple[int, float, int]]] = {}
+        for idx in range(n):
+            slices = units[idx].get("_raw_slices") or units[idx].get("source_slices") or []
+            d_ids: Set[str] = set()
+            for s in slices:
+                did = str(s.get("doc_id") or "").strip()
+                if not did:
+                    continue
+                d_ids.add(did)
+                seq_v = int(s.get("seq_id", idx) if s.get("seq_id") is not None else idx)
+                rel_v = float(s.get("rel_pos", 0.0) or 0.0)
+                by_doc.setdefault(did, []).append((seq_v, rel_v, idx))
+            unit_doc_ids.append(d_ids)
+
+        for entries in by_doc.values():
+            entries.sort(key=lambda x: (x[0], x[1], x[2]))
+            for k in range(len(entries) - 1):
+                u_prev = entries[k][2]
+                u_next = entries[k + 1][2]
+                if u_prev != u_next and u_next not in adj[u_prev] and not _is_reachable(u_next, u_prev):
+                    adj[u_prev].add(u_next)
+                    indeg[u_next] += 1
+
+        # 2. Apply cross-document PREREQUISITE_OF edges only between units from disjoint documents (cycle-safe)
         if prereq_pairs:
             prereq_set = set(prereq_pairs)
             for i in range(n):
                 for j in range(n):
                     if i == j or not unit_ent_sets[i] or not unit_ent_sets[j]:
                         continue
+                    # Never let noisy concept edges override authorial ordering inside the same document
+                    if unit_doc_ids[i] and unit_doc_ids[j] and not unit_doc_ids[i].isdisjoint(unit_doc_ids[j]):
+                        continue
                     linked = any(
                         (ei, ej) in prereq_set
                         for ei in unit_ent_sets[i]
                         for ej in unit_ent_sets[j]
                     )
-                    if linked and j not in adj[i]:
+                    if linked and j not in adj[i] and not _is_reachable(j, i):
                         adj[i].add(j)
                         indeg[j] += 1
 
@@ -879,20 +968,40 @@ class CourseSyllabusBuilder:
         else:
             polished_fp = prev_fp if (existing and prev_fp == fingerprint) else ""
 
+        fallback_chaps: Set[str] = {course_title.strip().lower()}
+        for d in (course.get("documents") or []):
+            if not isinstance(d, dict):
+                continue
+            dn = str(d.get("display_name") or "").strip().lower()
+            if dn:
+                fallback_chaps.add(dn)
+            raw_did = str(d.get("doc_id") or "")
+            stem = re.sub(r"^doc_[0-9a-f]{8}__", "", raw_did)
+            stem = re.sub(r"\.[a-z0-9]{1,5}$", "", stem, flags=re.IGNORECASE)
+            stem = re.sub(r"[_\-]+", " ", stem).strip().lower()
+            if stem:
+                fallback_chaps.add(stem)
+
         toc: Dict[str, List[str]] = {}
         clean_units: List[Dict[str, Any]] = []
+        last_chap = ""
         for idx, u in enumerate(ordered_units):
             u.pop("_locked_title", None)
             u.pop("_raw_slices", None)
             u["seq_id"] = idx
             chap = str(u.get("chapter") or course_title).strip() or course_title
+            if chap.lower() in fallback_chaps and chap in toc and last_chap and last_chap != chap:
+                raw_primary_sec = str((u.get("source_slices") or [{}])[0].get("section") or "").strip()
+                chap = raw_primary_sec or u["title"]
+                u["chapter"] = chap
             toc.setdefault(chap, []).append(u["title"])
+            last_chap = chap
             clean_units.append(u)
 
         syllabus_obj = {
             "course_id": cid,
             "virtual_file_name": f"course::{cid}",
-            "version": 1,
+            "version": 2,
             "fingerprint": fingerprint,
             "polished_fingerprint": polished_fp,
             "table_of_contents": toc,

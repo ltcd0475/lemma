@@ -1194,7 +1194,7 @@ def test_f5_lossless_mode_switch_enforces_preservation_flags() -> None:
         assert dumped[key] >= 1
 
 
-def test_f5_stage2_ui_and_runtime_implemented_without_stage3_leak(
+def test_f5_stage2_ui_and_stage3_studio_integrated_with_stage4_isolated(
     api_client: Any, e2e_backend: Any
 ) -> None:
     course_id = e2e_backend.seeded_data["course_id"]
@@ -1203,18 +1203,39 @@ def test_f5_stage2_ui_and_runtime_implemented_without_stage3_leak(
     project_studio_ui = [
         p.name for p in (FRONTEND_DIR / "components").rglob("*.tsx") if "projectstudio" in p.name.lower()
     ]
-    assert project_studio_ui == [], f"Stage 3 *ProjectStudio*.tsx forbidden in Stage 2: {project_studio_ui}"
+    assert project_studio_ui == ["ProjectStudioPanel.tsx"]
+    code_workbench_ui = [
+        p.name for p in (FRONTEND_DIR / "components").rglob("*.tsx") if "codeworkbench" in p.name.lower()
+    ]
+    assert code_workbench_ui == [], f"Stage 4 *CodeWorkbench*.tsx forbidden: {code_workbench_ui}"
 
     panel_text = panel_files[0].read_text(encoding="utf-8")
+    main_canvas_text = (FRONTEND_DIR / "components" / "canvas" / "MainCanvas.tsx").read_text(encoding="utf-8")
     upload_modal_text = (FRONTEND_DIR / "components" / "canvas" / "CourseUploadModal.tsx").read_text(encoding="utf-8")
     app_header_text = (FRONTEND_DIR / "components" / "layout" / "AppHeader.tsx").read_text(encoding="utf-8")
     assert "course-project-panel" in panel_text
+    assert "ProjectStudioPanel" in main_canvas_text
+    assert 'displayedTab === "project"' in main_canvas_text
     assert "upload-depth-deep" in upload_modal_text
     assert "course-discipline-badge" in app_header_text
 
     assert api_client.get(f"/api/courses/{course_id}/mode", params={"user_id": "guest_01"}).status_code == 200
     assert api_client.get(f"/api/courses/{course_id}/project", params={"user_id": "guest_01"}).status_code == 200
-    assert api_client.get("/api/project-studio/workspaces").status_code == 404
+    assert api_client.get("/api/project-studio/workspaces").status_code == 400
+    assert (
+        api_client.get(
+            "/api/project-studio/workspaces",
+            params={"course_id": course_id, "user_id": "guest_01"},
+        ).status_code
+        == 200
+    )
+    assert (
+        api_client.get(
+            "/api/project-studio/workspaces",
+            params={"course_id": "unknown_stage3_course_xyz", "user_id": "guest_01"},
+        ).status_code
+        == 404
+    )
     assert api_client.get("/api/code-workbench/sessions").status_code == 404
 
 
@@ -1335,12 +1356,74 @@ def test_f6_iproject_studio_service_protocol_contract() -> None:
     assert not isinstance(_IncompleteService(), IProjectStudioService)
 
 
-def test_f6_negative_boundary_zero_stage3_ui_or_routes(api_client: Any) -> None:
-    stage3_ui = [
-        p.name for p in (FRONTEND_DIR / "components").rglob("*.tsx") if "projectstudio" in p.name.lower()
+def test_f6_stage3_studio_mounted_anti_ghostwriting_and_stage4_boundary(
+    api_client: Any, e2e_backend: Any
+) -> None:
+    course_id = e2e_backend.seeded_data["course_id"]
+    stage3_files = list((FRONTEND_DIR / "components").rglob("ProjectStudioPanel.tsx"))
+    assert len(stage3_files) == 1
+    studio_text = stage3_files[0].read_text(encoding="utf-8")
+    for testid in (
+        "project-studio-panel",
+        "project-milestone-rail",
+        "project-deliverable-workspace",
+        "project-building-blocks-tray",
+        "project-rubric-review",
+    ):
+        assert testid in studio_text
+
+    assert api_client.get("/api/project-studio/workspaces").status_code == 400
+    assert (
+        api_client.get(
+            "/api/project-studio/workspaces",
+            params={"course_id": "unknown_s3_course_xyz", "user_id": "guest_01"},
+        ).status_code
+        == 404
+    )
+    assert (
+        api_client.get(
+            "/api/project-studio/workspaces",
+            params={"course_id": course_id, "user_id": "guest_01"},
+        ).status_code
+        == 200
+    )
+
+    # Anti-Ghostwriting: tutor actor must be rejected with 403 on draft/submit/sync routes
+    assert (
+        api_client.put(
+            "/api/project-studio/draft",
+            json={
+                "user_id": "guest_01",
+                "course_id": course_id,
+                "milestone_id": "ms_1",
+                "deliverable_id": "del_1",
+                "draft_content": "Tutor ghostwritten draft",
+                "actor": "professor",
+            },
+        ).status_code
+        == 403
+    )
+    assert (
+        api_client.post(
+            "/api/project-studio/deliverables",
+            json={
+                "user_id": "guest_01",
+                "course_id": course_id,
+                "milestone_id": "ms_1",
+                "deliverable_id": "del_1",
+                "draft_content": "Tutor ghostwritten submission",
+                "actor": "professor",
+            },
+        ).status_code
+        == 403
+    )
+
+    # Stage 4 Code Workbench boundary strictly preserved
+    stage4_ui = [
+        p.name for p in (FRONTEND_DIR / "components").rglob("*.tsx") if "codeworkbench" in p.name.lower()
     ]
-    assert stage3_ui == []
-    assert api_client.get("/api/project-studio/workspaces").status_code == 404
+    assert stage4_ui == []
+    assert api_client.get("/api/code-workbench/sessions").status_code == 404
 
 
 # ==============================================================================

@@ -18,12 +18,17 @@ from application.events import ApplicationEvent, EventKind
 from application.mappers import map_runtime_event
 from core.extension_contracts import (
     BgExtractionStatus,
+    BuildingBlockSourceSurface,
     ChapterProjectLink,
     CodeFileBuffer,
     CodeReviewVerdict,
     CodeWorkbenchSession,
+    ConceptReadinessStatus,
     CourseModeState,
     CourseProjectState,
+    CriterionReviewResult,
+    CriterionVerdictStatus,
+    DeliverableCitation,
     DisciplineCategory,
     DisciplineProfile,
     ICodeWorkbenchEvaluator,
@@ -33,14 +38,19 @@ from core.extension_contracts import (
     InlinePRReview,
     LosslessModeSwitchRequest,
     LosslessModeSwitchResult,
+    MilestoneConceptBadge,
+    MilestoneTemplateKind,
     PRReviewComment,
     PRReviewSeverity,
+    ProjectBuildingBlock,
+    ProjectBuildingBlockKind,
     ProjectDeliverable,
     ProjectDifficulty,
     ProjectMilestone,
     ProjectMilestoneStatus,
     ProjectSelectionMode,
     ProjectStudioWorkspace,
+    ProjectSubmissionRevision,
     ProjectSuggestion,
     SupportedCodeLanguage,
     SymbolicDryRunTrace,
@@ -64,6 +74,7 @@ from core.schemas import (
     ImplicitSignalKind,
     LessonTelemetry,
     LiveWorkspaceTelemetry,
+    ProjectStudioTelemetry,
     QuizTelemetry,
     ReaderTelemetry,
     SimulationTelemetry,
@@ -146,6 +157,7 @@ def test_workspace_telemetry_snapshot_defaults_and_json_keys():
         "quiz",
         "simulation",
         "lesson",
+        "project_studio",
     }
     assert set(dumped.keys()) == expected_top_keys
     assert set(dumped["reader"].keys()) == set(ReaderTelemetry.model_fields.keys())
@@ -159,6 +171,32 @@ def test_workspace_telemetry_snapshot_defaults_and_json_keys():
     assert dumped["project_enabled"] is False
     assert dumped["project_frozen"] is False
     assert dumped["project_title"] is None
+    assert dumped["project_studio"] is None
+
+    proj_snap = WorkspaceTelemetrySnapshot(
+        active_tab="project",
+        project_studio=ProjectStudioTelemetry(
+            active_milestone_id="ms_1",
+            active_milestone_status="in_progress",
+            active_deliverable_id="del_1",
+            draft_char_count=128,
+            submission_count=2,
+            pinned_blocks_count=3,
+            unmet_criteria_count=1,
+            linked_chapter="Chapter 2",
+        ),
+    )
+    assert proj_snap.active_tab == "project"
+    assert proj_snap.project_studio is not None
+    assert proj_snap.project_studio.draft_char_count == 128
+    for bad_ps in (
+        {"draft_char_count": -1},
+        {"submission_count": -1},
+        {"pinned_blocks_count": -1},
+        {"unmet_criteria_count": -1},
+    ):
+        with pytest.raises(ValidationError):
+            ProjectStudioTelemetry(**bad_ps)
 
 
 def test_telemetry_truncation_and_validation():
@@ -229,13 +267,28 @@ def test_implicit_signal_and_observation_contracts():
 
 def test_ui_action_op_catalog_partition_and_count():
     all_ops = set(get_args(UIActionOp))
-    assert len(all_ops) == 63
-    assert len(TIER1_AUTO_UNDO_OPS) == 50
+    assert len(all_ops) == 67
+    assert len(TIER1_AUTO_UNDO_OPS) == 54
     assert len(TIER2_CONFIRM_REQUIRED_OPS) == 13
     assert "submit_board_blank" in all_ops
     assert "submit_board_blank" in TIER1_AUTO_UNDO_OPS
     assert {"set_course_discipline", "set_course_project"}.issubset(all_ops)
     assert {"set_course_discipline", "set_course_project"}.issubset(TIER1_AUTO_UNDO_OPS)
+    stage3_ops = {
+        "focus_project_milestone",
+        "pin_project_building_block",
+        "highlight_project_criterion",
+    }
+    assert stage3_ops.issubset(all_ops)
+    assert stage3_ops.issubset(TIER1_AUTO_UNDO_OPS)
+    forbidden_ghostwriting_ops = {
+        "write_project_draft",
+        "edit_draft_content",
+        "overwrite_project_draft",
+        "force_complete_milestone",
+        "set_milestone_completed",
+    }
+    assert all_ops.isdisjoint(forbidden_ghostwriting_ops)
     assert TIER1_AUTO_UNDO_OPS & TIER2_CONFIRM_REQUIRED_OPS == set()
     assert TIER1_AUTO_UNDO_OPS | TIER2_CONFIRM_REQUIRED_OPS == all_ops
     assert DYNAMIC_OVERWRITE_ESCALATION_OPS == {
@@ -275,6 +328,10 @@ def test_ui_action_tier2_enforcement_and_dynamic_escalation():
 
     with pytest.raises(ValidationError):
         UIAction(op="nonexistent_ui_op")  # type: ignore[arg-type]
+    with pytest.raises(ValidationError):
+        UIAction(op="write_project_draft")  # type: ignore[arg-type]
+    with pytest.raises(ValidationError):
+        UIAction(op="force_complete_milestone")  # type: ignore[arg-type]
 
 
 def test_ui_action_confirm_and_result_payloads():
@@ -504,6 +561,84 @@ def test_stage3_and_stage4_contracts_and_protocols():
         completion_percent=25.0,
     )
     assert workspace.milestones[0].deliverables[0].artifact_type == "code"
+    assert workspace.building_blocks == []
+    assert workspace.language == "vi"
+    assert workspace.custom_title_authored is False
+    assert workspace.custom_summary_authored is False
+    assert workspace.milestones[0].template_kind == "balanced"
+    assert workspace.milestones[0].concept_badges == []
+    assert workspace.milestones[0].revisions == []
+    assert workspace.milestones[0].deliverables[0].draft_content == ""
+    assert workspace.milestones[0].deliverables[0].citations == []
+    assert CourseModeState().recommend_no_project_reason_code == ""
+    assert CourseProjectState().recommend_no_project_reason_code == ""
+
+    badge = MilestoneConceptBadge(
+        concept_id="c_grad",
+        label="Gradient Descent",
+        status="has_misconception",
+        misconception_detail="Sign error in update step",
+    )
+    citation = DeliverableCitation(
+        citation_id="cit_1",
+        source_file="opt.pdf",
+        section_name="Chapter 3",
+        page_number=42,
+        quote="theta_{t+1} = theta_t - eta * grad",
+    )
+    block = ProjectBuildingBlock(
+        block_id="blk_1",
+        milestone_id="ms_1",
+        kind="formula",
+        title="GD Update",
+        latex=r"\theta_{t+1} = \theta_t - \eta \nabla f(\theta_t)",
+        source_surface="scratchpad",
+        section_ref="Chapter 3",
+        page_number=42,
+    )
+    crit_res = CriterionReviewResult(
+        criterion_index=0,
+        criterion_text="Converges on convex quadratic",
+        status="met",
+        student_evidence_quote="We set eta < 2/L",
+        source_evidence_quote="Step size bound eta < 2/L",
+        source_section="Chapter 3",
+        source_page=43,
+        evidence_guard_passed=True,
+        sympy_verified=True,
+    )
+    rev = ProjectSubmissionRevision(
+        revision_id="rev_s3_1",
+        version=1,
+        submitted_at_ms=1733130000000,
+        deliverable_id="del_1",
+        draft_snapshot="My derivation...",
+        citations_snapshot=[citation],
+        passed=True,
+        criteria_results=[crit_res],
+        socratic_hint="",
+        hint_level=1,
+        anti_spoiler_filtered=True,
+        misconception_concepts=[],
+        recommended_chapter="Chapter 3",
+        recommended_section="Section 3.1",
+    )
+    assert badge.status == "has_misconception"
+    assert block.kind == "formula"
+    assert rev.criteria_results[0].sympy_verified is True
+
+    with pytest.raises(ValidationError):
+        MilestoneConceptBadge(concept_id="c1", label="L", status="unknown")  # type: ignore[arg-type]
+    with pytest.raises(ValidationError):
+        DeliverableCitation(citation_id="c1", page_number=-1)
+    with pytest.raises(ValidationError):
+        CriterionReviewResult(criterion_index=-1, criterion_text="x", status="met")
+    with pytest.raises(ValidationError):
+        CriterionReviewResult(criterion_index=0, criterion_text="x", status="bogus")  # type: ignore[arg-type]
+    with pytest.raises(ValidationError):
+        ProjectSubmissionRevision(revision_id="r1", version=0, deliverable_id="d1")
+    with pytest.raises(ValidationError):
+        ProjectSubmissionRevision(revision_id="r1", version=1, deliverable_id="d1", hint_level=4)
 
     with pytest.raises(ValidationError):
         ProjectStudioWorkspace(project_id="p", title="bad", completion_percent=120.0)
@@ -618,6 +753,7 @@ def test_stage2_4_pure_contract_boundaries_and_ts_parity():
     assert _extract_ts_interface_fields(tel_ts, "QuizTelemetry") == set(QuizTelemetry.model_fields.keys())
     assert _extract_ts_interface_fields(tel_ts, "SimulationTelemetry") == set(SimulationTelemetry.model_fields.keys())
     assert _extract_ts_interface_fields(tel_ts, "LessonTelemetry") == set(LessonTelemetry.model_fields.keys())
+    assert _extract_ts_interface_fields(tel_ts, "ProjectStudioTelemetry") == set(ProjectStudioTelemetry.model_fields.keys())
     assert _extract_ts_interface_fields(tel_ts, "TelemetrySignalPayload") == set(TelemetrySignal.model_fields.keys())
     assert _extract_ts_interface_fields(tel_ts, "ImplicitObservationPayload") == set(ImplicitObservationPayload.model_fields.keys())
     assert set(_extract_ts_const_object_values(tel_ts, "IMPLICIT_SIGNAL_KINDS")) == set(get_args(ImplicitSignalKind))
@@ -628,6 +764,11 @@ def test_stage2_4_pure_contract_boundaries_and_ts_parity():
     assert set(_extract_ts_const_object_values(future_ts, "PROJECT_DIFFICULTIES")) == set(get_args(ProjectDifficulty))
     assert set(_extract_ts_const_object_values(future_ts, "BG_EXTRACTION_STATUSES")) == set(get_args(BgExtractionStatus))
     assert set(_extract_ts_const_object_values(future_ts, "PROJECT_MILESTONE_STATUSES")) == set(get_args(ProjectMilestoneStatus))
+    assert set(_extract_ts_const_object_values(future_ts, "CONCEPT_READINESS_STATUSES")) == set(get_args(ConceptReadinessStatus))
+    assert set(_extract_ts_const_object_values(future_ts, "CRITERION_VERDICT_STATUSES")) == set(get_args(CriterionVerdictStatus))
+    assert set(_extract_ts_const_object_values(future_ts, "PROJECT_BUILDING_BLOCK_KINDS")) == set(get_args(ProjectBuildingBlockKind))
+    assert set(_extract_ts_const_object_values(future_ts, "BUILDING_BLOCK_SOURCE_SURFACES")) == set(get_args(BuildingBlockSourceSurface))
+    assert set(_extract_ts_const_object_values(future_ts, "MILESTONE_TEMPLATE_KINDS")) == set(get_args(MilestoneTemplateKind))
     assert set(_extract_ts_const_object_values(future_ts, "SUPPORTED_CODE_LANGUAGES")) == set(get_args(SupportedCodeLanguage))
     assert set(_extract_ts_const_object_values(future_ts, "PR_REVIEW_SEVERITIES")) == set(get_args(PRReviewSeverity))
     assert set(_extract_ts_const_object_values(future_ts, "CODE_REVIEW_VERDICTS")) == set(get_args(CodeReviewVerdict))
@@ -640,6 +781,11 @@ def test_stage2_4_pure_contract_boundaries_and_ts_parity():
         ("ProjectSuggestion", ProjectSuggestion),
         ("CourseModeState", CourseModeState),
         ("CourseProjectState", CourseProjectState),
+        ("MilestoneConceptBadge", MilestoneConceptBadge),
+        ("DeliverableCitation", DeliverableCitation),
+        ("ProjectBuildingBlock", ProjectBuildingBlock),
+        ("CriterionReviewResult", CriterionReviewResult),
+        ("ProjectSubmissionRevision", ProjectSubmissionRevision),
         ("ProjectDeliverable", ProjectDeliverable),
         ("ProjectMilestone", ProjectMilestone),
         ("ChapterProjectLink", ChapterProjectLink),

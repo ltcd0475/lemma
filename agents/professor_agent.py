@@ -11,7 +11,9 @@ from runtime.protocols import (
     _strip_board_tags,
     apply_board_actions,
     extract_professor_directives,
+    format_project_context_for_prompt,
     has_exercise_intent,
+    scope_telemetry_for_course,
     summarize_board_state_for_prompt,
     visual_action_to_board_action,
 )
@@ -55,6 +57,8 @@ class ProfessorAgent(BaseAgent):
             return tr(lang, "🧭 Thầy đang chẩn đoán lỗ hổng trên đồ thị kiến thức...", "🧭 Diagnosing prerequisite gaps on the knowledge graph...")
         if t == "lookup_section":
             return tr(lang, "📖 Thầy đang tra cứu nguyên văn mục liên quan...", "📖 Looking up related textbook section verbatim...")
+        if t == "inspect_project_studio":
+            return tr(lang, "📂 Thầy đang đọc bài nháp & tiêu chí Project Studio...", "📂 Inspecting your Project Studio draft & rubric...")
         return tr(lang, f"⚙️ Đang chạy công cụ {t}...", f"⚙️ Running tool {t}...")
 
     @staticmethod
@@ -128,13 +132,23 @@ class ProfessorAgent(BaseAgent):
         return (
             "\n[UI ACTION BUS PROTOCOL]\n"
             '- Optionally trigger workspace UI controls via inline [[UI_ACTION:{"op":"<op>","params":{...},"label":"<short label>","reason":"<why>"}]]:\n'
-            "  * Safe navigation/view ops (auto-execute with 1-tap Undo): switch_omni_tab (scratchpad|simulation|graph|quiz), switch_quiz_submode (quiz|fsrs), "
+            "  * Safe navigation/view ops (auto-execute with 1-tap Undo): switch_omni_tab (scratchpad|simulation|graph|quiz|project), switch_quiz_submode (quiz|fsrs), "
             "open_reader, close_reader, reader_navigate (mode, page_number, highlight_text, section), select_course, select_document, select_section, select_subsection, "
             "select_graph_node, set_graph_scope, set_depth_mode ({\"depth_mode\":\"deep\"|\"express\",\"course_id\"?:...}), "
             "set_course_discipline ({\"category\":\"stem_theoretical\"|\"computer_science\"|\"engineering_applied\"|\"natural_sciences\"|\"medicine_biology\"|\"economics_finance\"|\"social_sciences\"|\"humanities_law\"|\"general\"|null,\"course_id\"?:...}), "
             "set_course_project ({\"enabled\":true|false,\"selection_mode\"?:\"suggested\"|\"custom\"|\"none\",\"suggestion_id\"?:...,\"custom_title\"?:...,\"custom_summary\"?:...,\"course_id\"?:...} — NEVER emit enabled=true with selection_mode=\"none\"), "
+            "focus_project_milestone ({\"milestone_id\":\"...\",\"switch_tab\"?:true}), "
+            "pin_project_building_block ({\"milestone_id\"?:...,\"kind\":\"formula\"|\"diagram\"|\"excerpt\"|\"note\"|\"figure\",\"title\":\"...\",\"content\":\"...\",\"latex\"?:...,\"section_ref\"?:...,\"page_number\"?:...,\"source_file\"?:...}), "
+            "highlight_project_criterion ({\"milestone_id\":\"...\",\"criterion_index\"?:0,\"criterion_text\"?:...,\"socratic_question\":\"...\"}), "
+            "switch_hub_view ({\"view\":\"courses\"|\"projects\"}), start_lesson, resume_lesson, "
             "set_studio_theme, set_language, set_stage_lock, toggle_tutor_panel, focus_quiz_question, "
             "open_fsrs_review, reveal_fsrs_card, generate_quiz, generate_simulation, set_simulation_params.\n"
+            "  * [CLOSED-LOOP UI & READ-ONLY PROJECT INSPECTION]: When the learner asks you to open and inspect their Project from another tab, emit "
+            '[[UI_ACTION:{"op":"switch_omni_tab","params":{"tab":"project"},"await_continuation":true,"label":"Mở Project Studio"}]] '
+            'and/or call [[TOOL_CALL:{"tool":"inspect_project_studio","args":{}}]] to read their live draft & rubric (max 3 hops). '
+            "When the learner agrees to start/continue a Step-by-Step lesson (e.g., replying 'ok'/'dạy đi'/'yes' to a course check-in), emit start_lesson (or resume_lesson if a session is paused) with await_continuation=false.\n"
+            "  * [ANTI-GHOSTWRITING & HARD SOCRATIC STOPPING POINT]: NEVER write, edit, or overwrite the learner's deliverable draft_content, NEVER emit any draft-writing or force-complete op, "
+            "and NEVER mark or claim a milestone as completed outside 2-stage rubric evaluation. Only guide via Socratic hints, pin reference blocks, focus milestones, and highlight unmet criteria — always end Project reviews with 1 specific Socratic question.\n"
             "  * Destructive/overwrite ops ALWAYS require learner confirmation (server enforces confirm_required — never assume auto-execution): "
             "delete_course, delete_document, remove_course_doc, clear_chat_history, clear_active_session, delete_user_profile, reset_user_profile, "
             "delete_student_sheet, delete_student_scratch_item, clear_board_ink, overwrite_board_item, restart_lesson, delete_llm_key.\n"
@@ -155,11 +169,38 @@ class ProfessorAgent(BaseAgent):
             allow_query_override=is_qa_turn,
             effective_lang=eff_lang,
         )
+        tf = str(getattr(blackboard, "target_file", "") or "").strip()
+        active_cid = str(
+            task.metadata.get("course_id")
+            or blackboard.artifacts.get("course_id")
+            or (tf[len("course::"):] if tf.startswith("course::") else "")
+            or ""
+        ).strip()
         raw_telemetry = task.metadata.get("workspace_telemetry") or blackboard.artifacts.get("workspace_telemetry")
+        if isinstance(raw_telemetry, dict) and active_cid:
+            raw_telemetry = scope_telemetry_for_course(raw_telemetry, active_cid)
         telemetry_summary = summarize_telemetry_for_prompt(raw_telemetry)
         telemetry_block = (
             f"\n[LIVE WORKSPACE TELEMETRY]\n{telemetry_summary}\n"
             if telemetry_summary
+            else ""
+        )
+        raw_project_context = task.metadata.get("project_context") or blackboard.artifacts.get("project_context")
+        if isinstance(raw_project_context, dict) and active_cid:
+            pc_cid = str(raw_project_context.get("course_id") or "").strip()
+            if pc_cid and pc_cid != active_cid:
+                raw_project_context = None
+        project_prompt_text = format_project_context_for_prompt(
+            raw_project_context if isinstance(raw_project_context, dict) else None
+        )
+        project_block = f"\n{project_prompt_text}\n" if project_prompt_text else ""
+        project_pedagogy_rule = (
+            "\n[PROJECT STUDIO PEDAGOGY & ANTI-GHOSTWRITING RULE]\n"
+            "- Connect the current chapter/section theory directly to the learner's active Project Studio milestone and deliverable.\n"
+            "- Proactively teach any Missing/Due Concepts and directly address any Detected :HAS_MISCONCEPTION listed in [PROJECT STUDIO CONTEXT].\n"
+            "- STRICT ANTI-GHOSTWRITING: NEVER write, generate, or edit the learner's deliverable draft_content, and NEVER force or claim status='completed' outside 2-stage rubric evaluation. "
+            "Guide with Socratic questions (`highlight_project_criterion`), pin reusable reference blocks (`pin_project_building_block`), or focus the relevant milestone (`focus_project_milestone`).\n"
+            if project_prompt_text
             else ""
         )
         raw_discipline_profile = (
@@ -167,13 +208,6 @@ class ProfessorAgent(BaseAgent):
             or task.metadata.get("discipline_profile")
         )
         if not raw_discipline_profile and isinstance(raw_telemetry, dict) and raw_telemetry.get("discipline_category"):
-            tf = str(getattr(blackboard, "target_file", "") or "").strip()
-            active_cid = str(
-                task.metadata.get("course_id")
-                or blackboard.artifacts.get("course_id")
-                or (tf[len("course::"):] if tf.startswith("course::") else "")
-                or ""
-            ).strip()
             wt_cid = str(raw_telemetry.get("course_id") or "").strip()
             if not wt_cid or not active_cid or wt_cid == active_cid:
                 raw_discipline_profile = {"category": str(raw_telemetry["discipline_category"]).strip().lower()}
@@ -205,6 +239,7 @@ class ProfessorAgent(BaseAgent):
                 "[STRICT SUPPLEMENT CONSTRAINTS]\n"
                 "- NEVER emit `[[CHECKPOINT:...]]`, `[[LESSON_COMPLETE]]`, `[[ESCALATE_GLOBAL:...]]`, or `\"op\":\"new_sheet\"` inside supplement mode; append cleanly onto the active sheet.\n"
                 + pedagogy_block
+                + project_pedagogy_rule
             )
             human_prompt = (
                 f"[CURRENT SECTION]\n{blackboard.target_section or 'EMPTY'}\n\n"
@@ -212,6 +247,7 @@ class ProfessorAgent(BaseAgent):
                 f"[ALREADY TAUGHT DRAFT (DO NOT REPEAT)]\n{prev_draft or 'NONE'}\n\n"
                 f"[CURRENT BOARD STATE]\n{board_summary or 'EMPTY'}\n"
                 + telemetry_block
+                + project_block
                 + self._omni_board_protocol_block(blackboard.target_section or tr(eff_lang, "Mục hiện tại", "Current Section"))
                 + f"\n[SUPPLEMENT INSTRUCTION]\n{revised_instruction or task.instruction}\n\n"
                 f"[MACRO CONTEXT]\n{(blackboard.macro_context or 'EMPTY')[:6000]}"
@@ -267,6 +303,7 @@ class ProfessorAgent(BaseAgent):
                 + '  * diagnose_gap: {"concept":"<Concept Name>"} — check unlearned prerequisites or misconceptions in Neo4j.\n'
                 + "- Use KaTeX math ($...$ / $$...$$). Never wrap the entire response in code fences."
                 + pedagogy_block
+                + project_pedagogy_rule
                 + self._ui_action_protocol_block()
             )
         else:
@@ -364,6 +401,7 @@ class ProfessorAgent(BaseAgent):
                 )
                 + directive_rules
                 + pedagogy_block
+                + project_pedagogy_rule
                 + self._ui_action_protocol_block()
             )
 
@@ -489,7 +527,7 @@ class ProfessorAgent(BaseAgent):
 {json.dumps(blackboard.semantic_memory[:3], ensure_ascii=False) if blackboard.semantic_memory else 'EMPTY'}
 
 [RECENT HISTORY]
-{json.dumps(blackboard.recent_history[:3], ensure_ascii=False) if blackboard.recent_history else 'EMPTY'}{handover_block}{bridge_block}{profile_block}{stack_block}{tail_block}{agenda_block}{lookup_block}{telemetry_block}{board_block}{visual_block}
+{json.dumps(blackboard.recent_history[:3], ensure_ascii=False) if blackboard.recent_history else 'EMPTY'}{handover_block}{bridge_block}{profile_block}{stack_block}{tail_block}{agenda_block}{lookup_block}{telemetry_block}{project_block}{board_block}{visual_block}
 [PROFESSOR TASK]
 {task.instruction}
 {revision_block}"""

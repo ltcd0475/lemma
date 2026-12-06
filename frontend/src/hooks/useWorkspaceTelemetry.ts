@@ -8,6 +8,7 @@ import type {
   InteractiveSimulationData,
   LiveWorkspaceTelemetry,
   OmniBoardTab,
+  ProjectStudioTelemetry,
   QuizQuestionItem,
   QuizSubMode,
   QuizTelemetry,
@@ -54,6 +55,7 @@ export interface UseWorkspaceTelemetryParams {
   simulation: InteractiveSimulationData | null;
   latestWidgetState: Record<string, Record<string, unknown>>;
   activeSession: ActiveLessonSession | null;
+  projectStudio?: Partial<ProjectStudioTelemetry> | null;
   onSyncWorkspaceTelemetry?: (
     userId: string,
     snapshot: LiveWorkspaceTelemetry
@@ -223,6 +225,7 @@ export function useWorkspaceTelemetry(
         total_steps: p.activeSession?.total_steps ?? 0,
         paused_concept: p.activeSession?.paused_concept || "",
       },
+      project_studio: p.projectStudio ?? null,
     });
   }, []);
 
@@ -299,6 +302,7 @@ export function useWorkspaceTelemetry(
     params.dueFsrsCount,
     params.simulation,
     params.activeSession,
+    params.projectStudio,
     scheduleSyncIfTransitioned,
   ]);
 

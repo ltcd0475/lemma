@@ -1,64 +1,68 @@
-# DESIGN.md — Your-Learning Quiet Monograph Studio
+# DESIGN.md: Lemma Quiet Monograph Studio
 
 ## 1. Visual Philosophy
-**Direction:** The Quiet Monograph Studio (Editorial Swiss Studio by default, with Warm Ivory Monograph & Deep Graphite Dark materials)  
-The frontend adopts a calm, high-craft academic monograph aesthetic designed to eliminate chrome fatigue across dense STEM notebooks, KaTeX derivations, Neo4j knowledge graphs, interactive simulations, and scanned PDF textbooks.
+
+**Direction:** The Quiet Monograph Studio. A calm academic monograph aesthetic that keeps chrome out of the way of dense STEM content: KaTeX derivations, the prerequisite graph, interactive simulations, scanned PDF pages, and long-form Project Studio drafts.
 
 ---
 
-## 2. 3-Theme Material System (`[data-theme]`)
+## 2. 5-Theme Material System (`[data-theme]`)
 
-Synced via `document.documentElement.dataset.theme` (`yl_studio_theme` in `localStorage`, switched cleanly via the Header 3-way pill):
+Synced via `document.documentElement.dataset.theme` and persisted in `localStorage["yl_studio_theme"]`. The theme selector lives inside the `#profile-switcher-trigger` System Popover in `AppHeader.tsx` (`StudioTheme` in `frontend/src/types/index.ts`). Source of truth: `frontend/src/index.css`.
 
-| Token | `swiss` (Default · Hướng A) | `ivory` (Hướng B · Warm Vellum) | `dark` (Deep Graphite Chalkboard) | Usage |
-| :--- | :--- | :--- | :--- | :--- |
-| **`--bg-canvas`** | `#F6F8FB` | `#FAF7F0` | `#0E1117` | Viewport canvas, chat stream backdrop |
-| **`--surface-primary`** | `#FFFFFF` | `#FFFCF5` | `#11161E` | Header, primary studio panels, reader |
-| **`--surface-elevated`** | `#FFFFFF` | `#FFFDF9` | `#151B24` | Active step cards, floating pills, popovers |
-| **`--surface-subtle`** | `#F1F5F9` | `#F3EFE3` | `#1B2330` | Segmented tray wells, hover surfaces |
-| **`--ink-primary`** | `#0B0D12` | `#16181D` | `#E6EDF3` | Primary prose, headings, student bubbles |
-| **`--ink-secondary`** | `#475569` | `#4E525E` | `#A7B4C4` | Secondary narration, captions, icons |
-| **`--accent-ink`** | `#1D4ED8` | `#1E40AF` | `#60A5FA` | Primary focal links, spine active numbers, CTAs |
-| **`--border-hairline`** | `#E2E7F0` | `#E7E1D3` | `#253041` | `1px` architectural seams and hairlines |
-| **`.pdf-figure-mat`** | `#F6F8FB` | `#F6F8FB` | `#F6F8FB` | Protective daylight mat behind textbook figures so black-ink diagrams stay glare-free in Dark mode |
+| Token | `swiss` (Default, Soft Mist) | `sage` (Soft Sage) | `ivory` (Warm Ivory Paper) | `slate` (Slate Charcoal) | `dark` (Deep Graphite) | Usage |
+| :--- | :--- | :--- | :--- | :--- | :--- | :--- |
+| **`--bg-canvas`** | `#E9EEF5` | `#E6EFE9` | `#F5F1E8` | `#1D212A` | `#0B0E14` | Viewport canvas, chat stream backdrop |
+| **`--surface-primary`** | `#F1F5FA` | `#EFF5F1` | `#FAF7F0` | `#232832` | `#0E1117` | Header, primary panels, reader |
+| **`--surface-elevated`** | `#F7F9FC` | `#F6FAF7` | `#FCF9F2` | `#2B313D` | `#151B24` | Active step cards, popovers, `.bg-white` harmonization |
+| **`--surface-subtle`** | `#EAEFF6` | `#E8F0EB` | `#F2ECE0` | `#262B36` | `#121720` | Segmented tray wells, hover surfaces |
+| **`--surface-muted`** | `#DFE6F0` | `#DCE7E0` | `#EAE3D2` | `#323947` | `#1C2331` | Muted fills, disabled wells |
+| **`--ink-primary`** | `#0B0D12` | `#101C15` | `#16181D` | `#ECEFF4` | `#E6EDF3` | Primary prose, headings |
+| **`--ink-secondary`** | `#1E2430` | `#203127` | `#2A2D35` | `#D2D8E2` | `#C5D0DC` | Narration, captions, icons |
+| **`--ink-muted`** | `#4B5565` | `#4A5F52` | `#565963` | `#9CA6B5` | `#9DA7B3` | Meta labels, counters |
+| **`--accent-ink`** | `#1D4ED8` | `#0F766E` | `#1E40AF` | `#7AA2F7` | `#60A5FA` | Focal links, active spine numbers, CTAs |
+| **`--border-hairline`** | `#D5DFEC` | `#CEDDD4` | `#E5DEC9` | `#363E4D` | `#212835` | `1px` seams and hairlines |
+| **`--spine-line`** | `#CFD9E6` | `#C8D9CE` | `#DDD4BE` | `#363E4D` | `#212835` | Monograph spine connectors |
+
+`.pdf-figure-mat` keeps a daylight mat behind textbook figures (`#F8FAFC` in light themes, `#F6F8FB` in `slate` and `dark`) so black-ink diagrams stay legible on dark surfaces.
 
 ---
 
 ## 3. Typography & Numeric Discipline
 
-- **Monograph Display Serif (`font-serif` / `.font-monograph`):** `Newsreader` — used for Cold-Open monograph headings, chapter bookmarks, and studio titles.
-- **Primary Sans (`font-sans`):** `Be Vietnam Pro` — selected for sharp Vietnamese diacritic rendering and clean geometric proportion across body copy, labels, and UI chrome.
-- **Monospace (`font-mono`):** `Fira Code` — used for Carbon/Graphite code blocks, LaTeX sources, and tabular spine indices (`01`, `02`, `03`).
-- **Numeric Alignment:** Interactive counters, token/page telemetry, stage indices, and simulation parameters use `.tabular-nums` (`font-variant-numeric: tabular-nums`) to prevent horizontal jitter during live updates.
-- **Mathematics Rendering:** `KatexMath` (`katex.min.css`) inherits `color: inherit` cleanly across Swiss, Ivory, and Dark themes.
+- **Monograph Display Serif (`.font-monograph`):** `Newsreader` for monograph headings, chapter bookmarks, and studio titles.
+- **Primary Sans:** `Be Vietnam Pro` for sharp Vietnamese diacritics across body copy, labels, and UI chrome.
+- **Monospace (`font-mono`):** `Fira Code` for code blocks, LaTeX sources, and spine indices (`01`, `02`, `03`).
+- **Numeric Alignment:** Counters, page telemetry, stage indices, and simulation parameters use `.tabular-nums` to avoid jitter during live updates.
+- **Mathematics:** `KatexMath` (`katex.min.css`) inherits `color` across all five themes.
 
 ---
 
-## 4. 4-Move Decluttered Architecture
+## 4. Workspace Architecture
 
-1. **Single `48px` (`h-12`) 3-Zone Whisper Header (`AppHeader.tsx`) + `3px` Beat Hairline (`MainCanvas.tsx`):**
-   - Left Zone: Brand mark, Unified Courses & Files popover (`Unified Syllabus`, file switcher, remove confirm, upload modal), and `CourseOutlinePopover`.
-   - Center Zone: Segmented `Board · Graph · Review` mode pill (`Tabular` due FSRS badge) and `Text` textbook toggle.
-   - Right Zone: Split `[▶ Teach | ▾]` primary CTA (Deep / Express depth toggle, Simulate, Section Agenda), 3-Theme Material Switcher (`swiss` | `ivory` | `dark`), and unified `#profile-switcher-trigger` System Popover housing `#lang-toggle-vi`, `#lang-toggle-en`, `#llm-settings-trigger`, Neo4j/Qdrant/LLM health dots, and Learner Profiles.
-   - The old 40px Deep Beats bar becomes a **`3px` Interactive Progress Hairline** flush above the board (`hover` reveals current beat metadata).
-   - `App.tsx` replaces the static vertical divider with a **hover-revealed Center Seam Handle** (`Auto · Theory · Split · Board` + Collapse Tutor).
-2. **Borderless Monograph Spine Chalkboard (`ChalkboardScratchpad.tsx` & `BoardVisualRenderers.tsx`):**
-   - Inactive steps sit cleanly on the studio surface (`border-transparent`, separated vertically by `01`, `02`, `03` left Monograph Spine indices connected by `1px` `--spine-line` hairlines); only the active/selected step elevates with Doppelrand `--active-card-shadow`.
-   - Step actions (`Ask`, `Listen`, `Unfold`, `p.N`, `Delete`) remain hidden until card hover/focus (`group-hover`). Dot-grid appears **only** in Pen drawing mode or Student Scratchpad mode.
-   - Sheet switching & drawing tools float in a Top-Left pill (`#create-student-sheet-btn`, `#toggle-pen-mode-btn`), while Guided Stepper playback controls float at bottom-center **only** while stepping or when unrevealed steps remain.
-3. **Single Magnetic Omni-Composer & Inline Socratic Checkpoints (`TutorCompanion.tsx` & `App.tsx`):**
-   - Eliminates redundant per-step and on-board Q&A inputs plus pinned top checkpoint forms.
-   - Active Socratic Checkpoints render inline at the bottom of the seminar chat stream and bind into the single `#tutor-chat-input` Omni-Composer (`Checkpoint k/N` + `✓ Region selected` + ghost `Hint · Continue · Restart`), while clicking any board card or `Ask` snaps `[↗ Step #k ×]` directly into `#tutor-chat-input`.
-   - When the Tutor column is collapsed (`isTutorCollapsed`), a centered bottom Floating Omni-Composer & Expand Pill preserves uninterrupted full-board interaction.
-4. **Purified Seminar Column & Monograph Bookmarks (`TutorCompanion.tsx` & `FormattedContent.tsx`):**
-   - Removes redundant multi-tier breadcrumb bars (retaining a slim contextual strip only inside active `Side Branch` calls or `Course Trunk` when a Pop can be resumed).
-   - `[BOARD_SESSION]` summaries render as restrained hairline-bordered monograph chapter bookmarks, and suggestion prompts below the stream appear as borderless ghost text links.
+1. **3-Zone Header (`AppHeader.tsx`, `h-14` / `56px`) + `3px` Beat Hairline (`MainCanvas.tsx`):**
+   - Left Zone: Lemma brand mark, Courses & Files popover (Unified Syllabus, file switcher, upload), and `CourseOutlinePopover`.
+   - Center Zone: Segmented mode pill with 4 tabs `Board · Graph · Review · Project` (`Bảng · Bản đồ · Ôn tập · Dự án`), a due-FSRS badge, and the textbook toggle. A fifth `OmniBoardTab`, `simulation`, is reachable through `switch_omni_tab` / `generate_simulation` and renders `SimulationSandbox.tsx` with a Back to Board button.
+   - Right Zone: Course mode, discipline and Deep/Express controls, Project topic button, split `[▶ Teach | ▾]` CTA, `#llm-settings-trigger`, and `#profile-switcher-trigger` (language `VI | EN`, 5-theme selector, Neo4j/Qdrant/LLM health dots, learner profiles).
+   - A hover-revealed Center Seam Handle in `App.tsx` sets `stageLock` (`auto · dialogue · split · board`, i.e. `60/40`, `38/62`, `28/72`) and collapses the Tutor column.
+2. **Course Hub (`CourseHubGrid.tsx`):** Shown when no course is selected. Two views, `Courses` and `Projects` (cross-course portfolio grid with `all | active | completed | frozen | uninitialized` filters, freeze/resume, open-in-Studio, and `.md` export).
+3. **Borderless Monograph Spine Chalkboard (`ChalkboardScratchpad.tsx`, `BoardVisualRenderers.tsx`):**
+   - 17 board ops (`BoardOpType`) across `teacher`, `side`, and `student` sheets. Inactive steps sit on the surface separated by `01`, `02`, `03` spine indices joined by `--spine-line`; only the active step elevates with `--active-card-shadow`.
+   - Step actions (`Ask`, `Listen`, `Unfold`, `p.N`, `Pin Project`, `Delete`) appear on hover/focus. The dot grid appears only in Pen mode or on student sheets.
+   - Student sheets (`Nháp của em`) support KaTeX/note lines, per-sheet freehand ink with a stroke eraser, and a `Nhờ Thầy chấm nháp` review request.
+4. **Student Reference Reader (`StudentReferenceReader.tsx`):** Opens beside the board (`54% / 46%` of the right pane; the Tutor narrows to `24%`). Modes `pdf` (180-DPI pages, `50%–250%` zoom, drag-crop in `0..1000` normalized coordinates, Magic Lens `steps | simulate | example`), `markdown` (selection highlight), and `figures` (250-DPI crops). Every mode can pin to the board or to Project Building Blocks.
+5. **Single Magnetic Omni-Composer & Inline Socratic Checkpoints (`TutorCompanion.tsx`, `App.tsx`):** Checkpoints render inline at the bottom of the chat stream and bind into `#tutor-chat-input`. Clicking any board card or `Ask` snaps `[↗ Step #k ×]` into the composer. With the Tutor collapsed, the left pane is hidden and a centered Floating Omni-Composer plus a compact `ImplicitHintBanner` appear.
+6. **Project Studio (`ProjectStudioPanel.tsx`), 2-Stream Quiet Monograph:**
+   - Top Project Bar: discipline and template badges (`stem_symbolic | argument_case | balanced`), milestone progress, `Topics`, `Sync Chapters`, `Export Portfolio .md`.
+   - Stream A (left, `max-w-4xl`): milestone heading with `Open Chapter ↗`, collapsible concept readiness pill, horizontal `Brief & Goal | Acceptance Criteria` strip, the paper sheet (`Write | Split · KaTeX | Preview`, `Blocks (N)` shelf auto-visible when blocks exist, Starter Template, `550ms` debounced autosave, citation bar, `Submit for Critique`), then the full-width Rubric & Socratic Review ledger (version chips, `Snapshot` toggle, dual-quote evidence cards, ZPD hint card).
+   - Stream B (right, sticky `244–264px`): vertical numbered milestone stepper, circles joined by `2px` connectors. `#16A34A` Done, `#F59E0B` Active, muted grey Pending. On mobile it becomes a horizontal strip.
+7. **Mixed-Initiative Surfaces:** `UIActionUndoBar.tsx` (1-tap Undo and red Stop for agent-driven UI actions), `UIActionConfirmModal.tsx` (Tier-2 confirmations), `ImplicitHintBanner.tsx` (implicit observations), and `CourseProjectPanel.tsx` (project topic picker).
 
 ---
 
 ## 5. Craft Floor & Browser Surface Rules
 
-1. **Theme Browser Integration:** Smooth CSS transitions respecting `--border-hairline` and crisp `:focus-visible` accent rings (`var(--accent-ring)`).
-2. **Iconography Discipline:** Consistent `lucide-react` stroke icons across controls, tabs, and stage markers — raw emoji glyphs and Unicode symbol substitutes are excluded from UI chrome.
-3. **Motion Restraint:** Zero `animate-bounce` physics; full `@media (prefers-reduced-motion: reduce)` safeguard disabling non-essential transitions and animations.
-4. **Edge & Elevation Hygiene:** Equal hairline border geometry (no side-tab `border-l-*` accent stripes on rounded boxes) and clean single-layer card elevation.
+1. **Focus & Transitions:** Theme transitions respect `--border-hairline`; `:focus-visible` uses `outline: 2px solid #2563EB; outline-offset: 2px`.
+2. **Iconography:** `lucide-react` stroke icons across controls, tabs, and stage markers.
+3. **Motion Restraint:** No bounce physics; `@media (prefers-reduced-motion: reduce)` disables non-essential transitions.
+4. **Edge & Elevation:** Equal hairline borders and single-layer elevation. The one deliberate exception is the tutor-highlighted rubric criterion row in Project Studio, which uses a `border-l-2` accent to mark the criterion the tutor is pointing at.

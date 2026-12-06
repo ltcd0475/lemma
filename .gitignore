@@ -101,3 +101,13 @@ Desktop.ini
 skills-lock.json
 .cursorignore
 .cursorindexingignore
+
+# Public demo seed (pre-ingested courses baked into the container image)
+!demo_seed/
+!demo_seed/**
+!demo_seed/**/*.sqlite
+!demo_seed/**/*.sqlite3
+!demo_seed/**/*.db
+demo_seed/data/llm_settings.json
+demo_seed/**/.lock
+demo_seed/**/*.lock

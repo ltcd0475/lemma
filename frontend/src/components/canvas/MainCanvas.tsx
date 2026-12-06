@@ -35,7 +35,12 @@ import type {
   IngestionStatusData,
   InteractiveSimulationData,
   KnowledgeGraphData,
+  OmniBoardTab,
   ProjectSelectionMode,
+  ProjectStudioTelemetry,
+  ProjectStudioWorkspace,
+  ProjectSubmissionRevision,
+  DeliverableCitation,
   QuizQuestionItem,
   QuizTelemetry,
   SectionAgendaItem,
@@ -48,16 +53,24 @@ import type { GuidedStepperState } from "../../hooks/useGuidedStepper";
 import { FormattedContent } from "../common/FormattedContent";
 import { ChalkboardScratchpad } from "./ChalkboardScratchpad";
 import { CourseProjectPanel } from "./CourseProjectPanel";
+import {
+  ProjectStudioPanel,
+  type HighlightedProjectCriterionState,
+  type ProjectChapterJumpTarget,
+} from "./ProjectStudioPanel";
 import { resolveAssetUrl } from "../../services/api";
 import { useI18n, hasVietnameseDiacritics } from "../../i18n";
 import { truncateTelemetryText } from "../../utils/workspaceTelemetry";
-import { resolveEffectiveDisciplineCategory } from "../../utils/stage2CourseState";
+import {
+  resolveEffectiveDisciplineCategory,
+  type PinToProjectBlockInput,
+} from "../../utils/stage2CourseState";
 
 const SimulationSandbox = React.lazy(() =>
   import("./SimulationSandbox").then((m) => ({ default: m.SimulationSandbox }))
 );
 
-export type OmniBoardTab = "scratchpad" | "simulation" | "graph" | "quiz";
+export type { OmniBoardTab };
 
 import { CourseHubGrid } from "./CourseHubGrid";
 import type { SimulationParamSyncRequest } from "./SimulationSandbox";
@@ -213,6 +226,11 @@ interface MainCanvasProps {
   onRevealedFsrsConceptChange?: (conceptId: string | null) => void;
   courseSearchQuery?: string;
   onCourseSearchQueryChange?: (query: string) => void;
+  hubViewMode?: "courses" | "projects";
+  onHubViewModeChange?: (mode: "courses" | "projects") => void;
+  onOpenCourseProject?: (courseId: string, initTopicPicker?: boolean) => void;
+  onToggleCourseProjectForCourse?: (courseId: string, enabled: boolean) => Promise<void> | void;
+  onExportCourseProject?: (courseId: string) => Promise<void> | void;
   boardDrawingMode?: boolean;
   onBoardDrawingModeChange?: (enabled: boolean) => void;
   boardSyncSeq?: number;
@@ -223,6 +241,33 @@ interface MainCanvasProps {
     clearedBySheet?: Record<string, number>;
   } | null;
   simParamSyncRequest?: SimulationParamSyncRequest | null;
+  projectWorkspaceOverride?: ProjectStudioWorkspace | null;
+  activeProjectMilestoneId?: string;
+  onSelectProjectMilestone?: (milestoneId: string) => void;
+  highlightedProjectCriterion?: HighlightedProjectCriterionState | null;
+  onClearHighlightedProjectCriterion?: () => void;
+  onOpenProjectPanel?: () => void;
+  onOpenProjectStudioTab?: (milestoneId?: string) => void;
+  onSyncProjectStudio?: () => Promise<void> | void;
+  onSaveProjectDraft?: (
+    milestoneId: string,
+    deliverableId: string,
+    draftContent: string,
+    citations: DeliverableCitation[],
+    opts?: { flush?: boolean; courseId?: string; projectId?: string }
+  ) => Promise<void> | void;
+  onSubmitProjectDeliverable?: (
+    milestoneId: string,
+    deliverableId: string,
+    draftContent: string,
+    citations: DeliverableCitation[]
+  ) => Promise<ProjectSubmissionRevision | null | void> | void;
+  onRemoveProjectBuildingBlock?: (blockId: string) => Promise<void> | void;
+  onExportProjectPortfolio?: () => Promise<void> | void;
+  onJumpToChapterFromProject?: (target: ProjectChapterJumpTarget) => void;
+  onProjectStudioTelemetryChange?: (telemetry: ProjectStudioTelemetry | null) => void;
+  onProjectDraftDirtyChange?: (deliverableId: string, draftContent: string | null) => void;
+  onPinToProjectBlock?: (block: PinToProjectBlockInput) => void;
 }
 
 export const MainCanvas: React.FC<MainCanvasProps> = ({
@@ -353,11 +398,32 @@ export const MainCanvas: React.FC<MainCanvasProps> = ({
   onRevealedFsrsConceptChange,
   courseSearchQuery,
   onCourseSearchQueryChange,
+  hubViewMode,
+  onHubViewModeChange,
+  onOpenCourseProject,
+  onToggleCourseProjectForCourse,
+  onExportCourseProject,
   boardDrawingMode,
   onBoardDrawingModeChange,
   boardSyncSeq = 0,
   inkCommand = null,
   simParamSyncRequest = null,
+  projectWorkspaceOverride = null,
+  activeProjectMilestoneId = "",
+  onSelectProjectMilestone,
+  highlightedProjectCriterion = null,
+  onClearHighlightedProjectCriterion,
+  onOpenProjectPanel,
+  onOpenProjectStudioTab,
+  onSyncProjectStudio,
+  onSaveProjectDraft,
+  onSubmitProjectDeliverable,
+  onRemoveProjectBuildingBlock,
+  onExportProjectPortfolio,
+  onJumpToChapterFromProject,
+  onProjectStudioTelemetryChange,
+  onProjectDraftDirtyChange,
+  onPinToProjectBlock,
 }) => {
   const { lang, tx, resolveConceptLabel, resolveBeatTitle } = useI18n();
   void selectedDocument;
@@ -625,7 +691,12 @@ export const MainCanvas: React.FC<MainCanvasProps> = ({
         courses={courses}
         searchQuery={courseSearchQuery}
         onSearchQueryChange={onCourseSearchQueryChange}
+        hubViewMode={hubViewMode}
+        onHubViewModeChange={onHubViewModeChange}
         onOpenCourse={onOpenCourse}
+        onOpenCourseProject={onOpenCourseProject}
+        onToggleCourseProjectForCourse={onToggleCourseProjectForCourse}
+        onExportCourseProject={onExportCourseProject}
         onOpenUploadModal={onOpenCourseUpload}
         onRenameCourse={onRenameCourse || (async () => {})}
         onDeleteCourse={onDeleteCourse || (async () => {})}
@@ -857,6 +928,7 @@ export const MainCanvas: React.FC<MainCanvasProps> = ({
                 boardSyncSeq={boardSyncSeq}
                 inkCommand={inkCommand}
                 simParamSyncRequest={simParamSyncRequest}
+                onPinToProjectBlock={onPinToProjectBlock}
               />
             </div>
           </div>
@@ -1913,6 +1985,37 @@ export const MainCanvas: React.FC<MainCanvasProps> = ({
             )}
           </div>
         )}
+
+        {displayedTab === "project" && (
+          <div className="h-full min-h-0">
+            <ProjectStudioPanel
+              courseId={selectedCourseId || ""}
+              courseTitle={activeCourse?.title}
+              modeState={effectiveModeState}
+              projectState={effectiveProjectState}
+              workspaceOverride={projectWorkspaceOverride}
+              disciplineCategory={effectiveDiscipline}
+              sections={sections}
+              selectedDocument={selectedDocument}
+              selectedSection={selectedSection}
+              graphData={graphData}
+              activeMilestoneId={activeProjectMilestoneId}
+              onSelectMilestone={onSelectProjectMilestone}
+              highlightedCriterion={highlightedProjectCriterion}
+              onClearHighlightedCriterion={onClearHighlightedProjectCriterion}
+              onOpenProjectPanel={onOpenProjectPanel}
+              onToggleProject={onToggleCourseProject}
+              onSyncWorkspace={onSyncProjectStudio}
+              onSaveDraft={onSaveProjectDraft}
+              onSubmitDeliverable={onSubmitProjectDeliverable}
+              onRemoveBuildingBlock={onRemoveProjectBuildingBlock}
+              onExportPortfolio={onExportProjectPortfolio}
+              onJumpToChapter={onJumpToChapterFromProject}
+              onTelemetryChange={onProjectStudioTelemetryChange}
+              onDraftDirtyChange={onProjectDraftDirtyChange}
+            />
+          </div>
+        )}
       </div>
 
       {isProjectPanelOpen && selectedCourseId && (
@@ -1926,6 +2029,14 @@ export const MainCanvas: React.FC<MainCanvasProps> = ({
           onRefreshSuggestions={onRefreshProjectSuggestions}
           onSelectProject={onSelectCourseProject}
           onToggleProject={onToggleCourseProject}
+          onOpenProjectStudio={() => {
+            if (onOpenProjectStudioTab) {
+              onOpenProjectStudioTab();
+            } else {
+              onOmniTabChange("project");
+            }
+            onCloseProjectPanel?.();
+          }}
         />
       )}
       </div>

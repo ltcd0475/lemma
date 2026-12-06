@@ -3,16 +3,36 @@ import {
   BG_EXTRACTION_STATUSES,
   DISCIPLINE_CATEGORIES,
   INGEST_DEPTH_CHOICES,
+  MILESTONE_TEMPLATE_KINDS,
+  PROJECT_DIFFICULTIES,
   PROJECT_SELECTION_MODES,
   type BgExtractionStatus,
+  type BuildingBlockSourceSurface,
   type CourseModeState,
   type CourseProjectState,
   type CourseWorkspaceItem,
   type DisciplineCategory,
   type DisciplineProfile,
   type IngestDepthChoice,
+  type MilestoneTemplateKind,
+  type ProjectBuildingBlockKind,
+  type ProjectDifficulty,
   type ProjectSelectionMode,
+  type ProjectStudioWorkspace,
 } from "../types/index.ts";
+
+export interface PinToProjectBlockInput {
+  milestone_id?: string | null;
+  kind: ProjectBuildingBlockKind;
+  title: string;
+  content: string;
+  latex?: string;
+  diagram_spec?: string;
+  source_surface: BuildingBlockSourceSurface;
+  section_ref?: string;
+  page_number?: number | null;
+  source_file?: string;
+}
 
 export type PedagogyTier = "stem" | "humanities_social" | "general";
 export type BoardDisciplineStyle = "stem_symbolic" | "argument_case" | "balanced";
@@ -343,6 +363,7 @@ export function applyGuardedStage2CourseState(
                 discipline_profile: existingMode.discipline_profile,
                 recommend_no_project: existingMode.recommend_no_project,
                 recommend_no_project_reason: existingMode.recommend_no_project_reason,
+                recommend_no_project_reason_code: existingMode.recommend_no_project_reason_code,
               }
             : {}),
         }
@@ -384,6 +405,7 @@ export function guardCourseListStage2Fields(
                   discipline_profile: prev.mode_state.discipline_profile,
                   recommend_no_project: prev.mode_state.recommend_no_project,
                   recommend_no_project_reason: prev.mode_state.recommend_no_project_reason,
+                  recommend_no_project_reason_code: prev.mode_state.recommend_no_project_reason_code,
                 }
               : {}),
           }
@@ -447,6 +469,7 @@ export interface DisciplineModeFieldPatch {
   discipline_profile?: DisciplineProfile | null;
   recommend_no_project?: boolean;
   recommend_no_project_reason?: string;
+  recommend_no_project_reason_code?: string;
   updated_at_ms?: number;
 }
 
@@ -548,6 +571,9 @@ export function patchCourseDisciplineFields(
           : {}),
         ...(patch.recommend_no_project_reason !== undefined
           ? { recommend_no_project_reason: patch.recommend_no_project_reason }
+          : {}),
+        ...(patch.recommend_no_project_reason_code !== undefined
+          ? { recommend_no_project_reason_code: patch.recommend_no_project_reason_code }
           : {}),
         updated_at_ms: patch.updated_at_ms ?? Date.now(),
       },
@@ -862,5 +888,373 @@ export function inferPreviewDisciplineClient(
     recommendNoProjectReasonEn: isGlossaryOrRefName
       ? "Short reference / glossary document — No Project Needed is recommended."
       : "Short document — you can study directly with No Project Needed.",
+  };
+}
+
+export function resolveNoProjectReasonText(
+  reason: string | null | undefined,
+  reasonCode: string | null | undefined,
+  lang: AppLanguage = "vi"
+): string {
+  const code = (reasonCode || "").trim().toLowerCase();
+  if (code === "reference_doc") {
+    return lang === "en"
+      ? "Reference/glossary document detected — No Project Needed is recommended."
+      : "Tài liệu dạng bảng tra cứu / thuật ngữ — hệ thống gợi ý Không cần Project.";
+  }
+  if (code === "reference_headings") {
+    return lang === "en"
+      ? "Reference or index-structured document — No Project Needed is recommended."
+      : "Tài liệu thiên về mục lục / tham khảo ngắn — hệ thống gợi ý Không cần Project.";
+  }
+  if (code === "short_doc") {
+    return lang === "en"
+      ? "Short document — you can study directly without a Capstone Project."
+      : "Tài liệu ngắn gọn — có thể học trực tiếp mà không cần Project.";
+  }
+  return (reason || "").trim();
+}
+
+export function getProjectDifficultyLabel(
+  difficulty: ProjectDifficulty | string | null | undefined,
+  lang: AppLanguage = "vi"
+): string {
+  const norm = (difficulty || "").trim().toLowerCase();
+  if (norm === PROJECT_DIFFICULTIES.STARTER) {
+    return lang === "en" ? "Starter" : "Cơ bản";
+  }
+  if (norm === PROJECT_DIFFICULTIES.INTERMEDIATE) {
+    return lang === "en" ? "Intermediate" : "Trung bình";
+  }
+  if (norm === PROJECT_DIFFICULTIES.ADVANCED) {
+    return lang === "en" ? "Advanced" : "Nâng cao";
+  }
+  return (difficulty || "").trim();
+}
+
+export interface ProjectTemplateConfig {
+  style: MilestoneTemplateKind;
+  badgeLabel: string;
+  starterMarkdown: string;
+  citationHint: string;
+  guidanceNotes: string[];
+}
+
+export function resolveProjectTemplateConfig(
+  discipline: DisciplineCategory | null | undefined,
+  templateKind?: MilestoneTemplateKind | null,
+  lang: AppLanguage = "vi"
+): ProjectTemplateConfig {
+  const style: MilestoneTemplateKind =
+    templateKind === MILESTONE_TEMPLATE_KINDS.STEM_SYMBOLIC ||
+    templateKind === MILESTONE_TEMPLATE_KINDS.ARGUMENT_CASE ||
+    templateKind === MILESTONE_TEMPLATE_KINDS.BALANCED
+      ? templateKind
+      : resolveBoardDisciplineStyle(discipline);
+  const isEn = lang === "en";
+
+  if (style === MILESTONE_TEMPLATE_KINDS.STEM_SYMBOLIC) {
+    return {
+      style,
+      badgeLabel: isEn ? "STEM / Symbolic" : "STEM / Ký hiệu",
+      starterMarkdown: isEn
+        ? [
+            "## 1. Problem Formulation & Assumptions",
+            "- State the target model, boundary conditions, or complexity constraints.",
+            "",
+            "## 2. Symbolic Derivation / Algorithm Proof",
+            "$$",
+            "f(x) = \\sum_{i=1}^{n} w_i x_i",
+            "$$",
+            "- Justify each transformation step and cite the textbook theorem.",
+            "",
+            "## 3. Verification & Boundary Case Check",
+            "- Test edge cases, dimensional consistency, or SymPy/numerical checks.",
+          ].join("\n")
+        : [
+            "## 1. Phát biểu Mô hình & Giả thiết",
+            "- Nêu rõ mô hình mục tiêu, điều kiện biên hoặc ràng buộc độ phức tạp.",
+            "",
+            "## 2. Biến đổi Ký hiệu / Chứng minh Thuật toán",
+            "$$",
+            "f(x) = \\sum_{i=1}^{n} w_i x_i",
+            "$$",
+            "- Giải thích từng bước biến đổi và dẫn chiếu định lý trong giáo trình.",
+            "",
+            "## 3. Kiểm chứng & Trường hợp Biên",
+            "- Kiểm tra trường hợp biên, đơn vị hoặc đối chiếu bằng SymPy / tính tay.",
+          ].join("\n"),
+      citationHint: isEn
+        ? "Cite the exact theorem, equation number, or algorithm section from the textbook."
+        : "Trích dẫn đúng định lý, công thức hoặc mục thuật toán trong giáo trình.",
+      guidanceNotes: isEn
+        ? [
+            "Keep symbolic equations inside $$...$$ or $...$ so SymPy and KaTeX render cleanly.",
+            "Pin derivations or diagrams from the Scratchpad into your Building Blocks tray.",
+          ]
+        : [
+            "Đặt công thức trong $$...$$ hoặc $...$ để KaTeX và SymPy kiểm tra chính xác.",
+            "Ghim các phép biến đổi hoặc sơ đồ từ Bảng nháp vào Khay Nguyên liệu.",
+          ],
+    };
+  }
+
+  if (style === MILESTONE_TEMPLATE_KINDS.ARGUMENT_CASE) {
+    return {
+      style,
+      badgeLabel: isEn ? "Law / Case Argument" : "Luận điểm / Tình huống",
+      starterMarkdown: isEn
+        ? [
+            "## 1. Core Legal / Theoretical Issue & Thesis",
+            "- State the central question and your defensible thesis.",
+            "",
+            "## 2. Primary Authorities & Empirical Evidence",
+            "- Quote relevant statutes, precedent cases, or economic/social data.",
+            "",
+            "## 3. Causal / Policy Analysis & Counter-Argument",
+            "- Address the strongest counter-argument and explain why your thesis holds.",
+            "",
+            "## 4. Synthesis & Conclusion",
+          ].join("\n")
+        : [
+            "## 1. Vấn đề Cốt lõi & Luận điểm Chính",
+            "- Nêu câu hỏi trung tâm và lập trường phân tích của em.",
+            "",
+            "## 2. Căn cứ Pháp lý / Dẫn chứng Thực nghiệm",
+            "- Trích dẫn điều luật, án lệ hoặc số liệu kinh tế – xã hội từ giáo trình.",
+            "",
+            "## 3. Phân tích Nhân quả & Phản biện Đối lập",
+            "- Trình bày quan điểm phản biện mạnh nhất và lý giải cách bác bỏ.",
+            "",
+            "## 4. Kết luận Tổng hợp",
+          ].join("\n"),
+      citationHint: isEn
+        ? "Cite primary statutes, case names, or chapter pages supporting each claim."
+        : "Trích dẫn điều luật, án lệ hoặc số trang giáo trình cho từng luận điểm.",
+      guidanceNotes: isEn
+        ? [
+            "Pair every claim with a primary textbook or statute quote.",
+            "Explicitly test at least one counter-argument before concluding.",
+          ]
+        : [
+            "Mỗi luận điểm cần đi kèm trích dẫn nguồn từ giáo trình hoặc văn bản gốc.",
+            "Nêu rõ ít nhất một lập luận phản biện và hướng giải quyết trước khi kết luận.",
+          ],
+    };
+  }
+
+  return {
+    style,
+    badgeLabel: isEn ? "Structured Synthesis" : "Tổng hợp Cấu trúc",
+    starterMarkdown: isEn
+      ? [
+          "## 1. Objective & Scope",
+          "- Summarize what this milestone demonstrates.",
+          "",
+          "## 2. Core Concepts & Evidence",
+          "- Connect the chapter's main concepts with concrete examples.",
+          "",
+          "## 3. Verification & Reflection",
+          "- Verify each rubric criterion against your textbook citations.",
+        ].join("\n")
+      : [
+          "## 1. Mục tiêu & Phạm vi",
+          "- Tóm tắt vấn đề mà cột mốc này giải quyết.",
+          "",
+          "## 2. Khái niệm Cốt lõi & Dẫn chứng",
+          "- Liên kết các khái niệm trong chương với ví dụ cụ thể.",
+          "",
+          "## 3. Đối chiếu Tiêu chí & Tự kiểm tra",
+          "- Kiểm tra lại từng tiêu chí nghiệm thu với trích dẫn giáo trình.",
+        ].join("\n"),
+    citationHint: isEn
+      ? "Add at least one textbook section & page reference."
+      : "Đính kèm ít nhất một trích dẫn mục sách và số trang.",
+    guidanceNotes: isEn
+      ? [
+          "Use Markdown headings and $...$ math if formulas apply.",
+          "Pin helpful excerpts from the Reference Reader or Tutor chat.",
+        ]
+      : [
+          "Dùng tiêu đề Markdown và $...$ nếu cần chèn công thức.",
+          "Ghim nhanh trích đoạn hay từ Sách giáo trình hoặc khung Gia sư.",
+        ],
+  };
+}
+
+function resolveDirtyDraftOverride(
+  dirtyDraftsByDeliverableId: Record<string, string>,
+  milestoneId: string,
+  deliverableId: string
+): string | undefined {
+  const scopedKey = `${milestoneId}::${deliverableId}`;
+  if (
+    Object.prototype.hasOwnProperty.call(dirtyDraftsByDeliverableId, scopedKey) &&
+    dirtyDraftsByDeliverableId[scopedKey] !== undefined
+  ) {
+    return dirtyDraftsByDeliverableId[scopedKey];
+  }
+  if (
+    Object.prototype.hasOwnProperty.call(dirtyDraftsByDeliverableId, deliverableId) &&
+    dirtyDraftsByDeliverableId[deliverableId] !== undefined
+  ) {
+    return dirtyDraftsByDeliverableId[deliverableId];
+  }
+  return undefined;
+}
+
+export function mergeLocalizedProjectWorkspacePreservingUserContent(
+  prevWs: ProjectStudioWorkspace | null | undefined,
+  nextWs: ProjectStudioWorkspace | null | undefined,
+  dirtyDraftsByDeliverableId: Record<string, string> = {},
+  options: { selectionMode?: ProjectSelectionMode } = {}
+): ProjectStudioWorkspace | null {
+  if (!nextWs) return prevWs ?? null;
+  if (!prevWs) {
+    if (Object.keys(dirtyDraftsByDeliverableId).length === 0) return nextWs;
+    return {
+      ...nextWs,
+      milestones: (nextWs.milestones || []).map((ms) => ({
+        ...ms,
+        deliverables: (ms.deliverables || []).map((deliv) => {
+          const dirty = resolveDirtyDraftOverride(
+            dirtyDraftsByDeliverableId,
+            ms.milestone_id,
+            deliv.deliverable_id
+          );
+          return dirty !== undefined ? { ...deliv, draft_content: dirty } : deliv;
+        }),
+      })),
+    };
+  }
+
+  const prevMsById = new Map((prevWs.milestones || []).map((m) => [m.milestone_id, m]));
+  const preserveTitle =
+    Boolean(
+      prevWs.custom_title_authored ||
+        nextWs.custom_title_authored ||
+        options.selectionMode === PROJECT_SELECTION_MODES.CUSTOM
+    ) && Boolean(prevWs.title?.trim());
+  const preserveSummary =
+    Boolean(
+      prevWs.custom_summary_authored ||
+        nextWs.custom_summary_authored ||
+        options.selectionMode === PROJECT_SELECTION_MODES.CUSTOM
+    ) && Boolean(prevWs.summary?.trim());
+
+  const mergedMilestones = (nextWs.milestones || []).map((nextMs) => {
+    const prevMs = prevMsById.get(nextMs.milestone_id);
+    if (!prevMs) {
+      return {
+        ...nextMs,
+        deliverables: (nextMs.deliverables || []).map((deliv) => {
+          const dirty = resolveDirtyDraftOverride(
+            dirtyDraftsByDeliverableId,
+            nextMs.milestone_id,
+            deliv.deliverable_id
+          );
+          return dirty !== undefined ? { ...deliv, draft_content: dirty } : deliv;
+        }),
+      };
+    }
+
+    const prevDelivById = new Map(
+      (prevMs.deliverables || []).map((d) => [d.deliverable_id, d])
+    );
+
+    const mergedDeliverables = (nextMs.deliverables || []).map((nextDeliv) => {
+      const prevDeliv = prevDelivById.get(nextDeliv.deliverable_id);
+      const dirtyDraft = resolveDirtyDraftOverride(
+        dirtyDraftsByDeliverableId,
+        nextMs.milestone_id,
+        nextDeliv.deliverable_id
+      );
+      const hasDirtyDraft = dirtyDraft !== undefined;
+      const prevDraft = prevDeliv?.draft_content ?? "";
+      const nextDraft = nextDeliv.draft_content ?? "";
+      const prevNewer =
+        Boolean(prevDeliv) &&
+        (prevDeliv?.updated_at_ms ?? 0) > (nextDeliv.updated_at_ms ?? 0);
+      const preservedDraft = hasDirtyDraft
+        ? dirtyDraft
+        : prevNewer
+          ? prevDraft
+          : !nextDraft && prevDraft
+            ? prevDraft
+            : nextDraft;
+
+      const preservedCitations = prevNewer
+        ? prevDeliv?.citations || []
+        : nextDeliv.citations && nextDeliv.citations.length > 0
+          ? nextDeliv.citations
+          : prevDeliv?.citations || [];
+
+      return {
+        ...nextDeliv,
+        draft_content: preservedDraft,
+        citations: preservedCitations,
+        updated_at_ms: Math.max(
+          prevDeliv?.updated_at_ms ?? 0,
+          nextDeliv.updated_at_ms ?? 0
+        ),
+      };
+    });
+
+    const mergedRevisions =
+      nextMs.revisions && nextMs.revisions.length > 0
+        ? nextMs.revisions
+        : prevMs.revisions || [];
+
+    return {
+      ...nextMs,
+      deliverables: mergedDeliverables,
+      revisions: mergedRevisions,
+    };
+  });
+
+  const mergedBlocks =
+    nextWs.building_blocks !== undefined
+      ? nextWs.building_blocks
+      : prevWs.building_blocks || [];
+
+  return {
+    ...nextWs,
+    title: preserveTitle ? prevWs.title : nextWs.title,
+    summary: preserveSummary ? prevWs.summary : nextWs.summary,
+    custom_title_authored: Boolean(prevWs.custom_title_authored || nextWs.custom_title_authored),
+    custom_summary_authored: Boolean(
+      prevWs.custom_summary_authored || nextWs.custom_summary_authored
+    ),
+    building_blocks: mergedBlocks,
+    milestones: mergedMilestones,
+  };
+}
+
+export function mergeLocalizedProjectStatePreservingUserContent(
+  prevState: CourseProjectState | null | undefined,
+  nextState: CourseProjectState | null | undefined,
+  dirtyDraftsByDeliverableId: Record<string, string> = {}
+): CourseProjectState | null {
+  if (!nextState) return prevState ?? null;
+  if (!prevState) {
+    return {
+      ...nextState,
+      workspace: mergeLocalizedProjectWorkspacePreservingUserContent(
+        null,
+        nextState.workspace,
+        dirtyDraftsByDeliverableId,
+        { selectionMode: nextState.selection_mode }
+      ),
+    };
+  }
+  const mergedWorkspace = mergeLocalizedProjectWorkspacePreservingUserContent(
+    prevState.workspace,
+    nextState.workspace,
+    dirtyDraftsByDeliverableId,
+    { selectionMode: nextState.selection_mode || prevState.selection_mode }
+  );
+  return {
+    ...nextState,
+    workspace: mergedWorkspace,
   };
 }

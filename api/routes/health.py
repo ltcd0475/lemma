@@ -1,8 +1,9 @@
 """Health and connectivity diagnostics route."""
 
 from typing import Any, Dict
-from fastapi import APIRouter, Depends
+from fastapi import APIRouter, Depends, Request
 
+from api.demo_guard import is_demo_active
 from api.dependencies import get_runtime_engine
 from database.semantic_dag import Neo4jManager
 from database.structural_db import QdrantVectorStore
@@ -13,9 +14,13 @@ router = APIRouter(prefix="/api", tags=["health"])
 
 
 @router.get("/health")
-def check_health(engine: RuntimeEngine = Depends(get_runtime_engine)) -> Dict[str, Any]:
+def check_health(
+    request: Request,
+    engine: RuntimeEngine = Depends(get_runtime_engine),
+) -> Dict[str, Any]:
     """Check connectivity to Neo4j, Qdrant Vector Store (with Local Disk status), and LLM."""
     components: Dict[str, Any] = {}
+    demo = is_demo_active(request.headers)
 
     # 1. Check Qdrant Vector Store
     if isinstance(engine.vector_db, QdrantVectorStore):
@@ -64,20 +69,29 @@ def check_health(engine: RuntimeEngine = Depends(get_runtime_engine)) -> Dict[st
         except Exception as exc:
             components["neo4j"] = {"status": "error", "error": str(exc)}
 
-    # 3. Check LLM Service
-    try:
-        res = engine.llm_service.chat_llm.invoke("Say 'OK'")
+    # 3. Check LLM Service (the public demo skips the live probe so page loads do not spend quota)
+    if demo:
+        telemetry = get_global_key_pool().snapshot_telemetry()
+        has_key = telemetry.get("usable_keys", 0) > 0 or telemetry.get("provider") == "ollama"
         components["llm"] = {
-            "status": "connected",
-            "response": getattr(res, "content", str(res)),
-            "rate_limiter": get_global_key_pool().snapshot_telemetry(),
+            "status": "connected" if has_key else "error",
+            "details": "Live probe skipped in demo mode",
+            "rate_limiter": telemetry,
         }
-    except Exception as exc:
-        components["llm"] = {
-            "status": "error",
-            "error": str(exc),
-            "rate_limiter": get_global_key_pool().snapshot_telemetry(),
-        }
+    else:
+        try:
+            res = engine.llm_service.chat_llm.invoke("Say 'OK'")
+            components["llm"] = {
+                "status": "connected",
+                "response": getattr(res, "content", str(res)),
+                "rate_limiter": get_global_key_pool().snapshot_telemetry(),
+            }
+        except Exception as exc:
+            components["llm"] = {
+                "status": "error",
+                "error": str(exc),
+                "rate_limiter": get_global_key_pool().snapshot_telemetry(),
+            }
 
     ok_count = sum(1 for c in components.values() if c.get("status") in {"connected", "local_disk"})
     if ok_count == len(components):
@@ -89,5 +103,6 @@ def check_health(engine: RuntimeEngine = Depends(get_runtime_engine)) -> Dict[st
 
     return {
         "status": overall_status,
+        "demo_mode": demo,
         "components": components,
     }

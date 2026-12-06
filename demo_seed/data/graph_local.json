@@ -1,0 +1,2039 @@
+{
+  "version": 1,
+  "users": {
+    "guest_01": {
+      "user_id": "guest_01",
+      "display_name": "Demo Learner",
+      "goal": "",
+      "preferred_language": "vi"
+    }
+  },
+  "concepts": {
+    "Transformer Architecture": {
+      "id": "Transformer Architecture",
+      "canonical_name": "Transformer Architecture",
+      "display_label": "Mô hình Transformer",
+      "aliases": [
+        "Mô hình Transformer",
+        "Transformer",
+        "Transformer (base)",
+        "Transformer (big)"
+      ],
+      "type": "Architecture",
+      "description": "A novel network architecture based solely on attention mechanisms, dispensing with recurrence and convolutions entirely.",
+      "is_main": true,
+      "source_locators": [
+        "doc_ce7e072d__Attention_Is_All_You_Need.pdf::Attention Is All You Need::Preamble & Overview",
+        "doc_ce7e072d__Attention_Is_All_You_Need.pdf::Attention Is All You Need::1 Introduction",
+        "doc_ce7e072d__Attention_Is_All_You_Need.pdf::Attention Is All You Need::2 Background",
+        "doc_ce7e072d__Attention_Is_All_You_Need.pdf::6 Results::6.2 Model Variations"
+      ]
+    },
+    "Attention Mechanism": {
+      "id": "Attention Mechanism",
+      "canonical_name": "Attention Mechanism",
+      "display_label": "Cơ chế chú ý",
+      "aliases": [
+        "Attention",
+        "Cơ chế Chú ý",
+        "Cơ chế chú ý"
+      ],
+      "type": "Concept",
+      "description": "Mapping a query and set of key-value pairs to an output.",
+      "is_main": true,
+      "source_locators": [
+        "doc_ce7e072d__Attention_Is_All_You_Need.pdf::Attention Is All You Need::Preamble & Overview",
+        "doc_ce7e072d__Attention_Is_All_You_Need.pdf::Attention Is All You Need::1 Introduction",
+        "doc_ce7e072d__Attention_Is_All_You_Need.pdf::Attention Is All You Need::2 Background",
+        "doc_ce7e072d__Attention_Is_All_You_Need.pdf::3 Model Architecture::3.2 Attention"
+      ]
+    },
+    "Recurrent Neural Network": {
+      "id": "Recurrent Neural Network",
+      "canonical_name": "Recurrent Neural Network",
+      "display_label": "Mạng Nơ-ron Hồi tiếp",
+      "aliases": [
+        "RNN",
+        "Mạng Nơ-ron Hồi tiếp",
+        "Mạng thần kinh hồi quy",
+        "Mạng thần kinh hồi tiếp"
+      ],
+      "type": "Architecture",
+      "description": "Traditional sequence transduction model based on sequential recurrence.",
+      "is_main": true,
+      "source_locators": [
+        "doc_ce7e072d__Attention_Is_All_You_Need.pdf::Attention Is All You Need::Preamble & Overview",
+        "doc_ce7e072d__Attention_Is_All_You_Need.pdf::Attention Is All You Need::1 Introduction",
+        "doc_ce7e072d__Attention_Is_All_You_Need.pdf::Attention Is All You Need::2 Background"
+      ]
+    },
+    "Convolutional Neural Network": {
+      "id": "Convolutional Neural Network",
+      "canonical_name": "Convolutional Neural Network",
+      "display_label": "Mạng Nơ-ron Tích chập",
+      "aliases": [
+        "CNN",
+        "Mạng Nơ-ron Tích chập"
+      ],
+      "type": "Architecture",
+      "description": "Traditional sequence transduction model based on convolutions.",
+      "is_main": true,
+      "source_locators": [
+        "doc_ce7e072d__Attention_Is_All_You_Need.pdf::Attention Is All You Need::Preamble & Overview"
+      ]
+    },
+    "Encoder-Decoder Architecture": {
+      "id": "Encoder-Decoder Architecture",
+      "canonical_name": "Encoder-Decoder Architecture",
+      "display_label": "Kiến trúc mã hóa - giải mã",
+      "aliases": [
+        "Encoder-Decoder",
+        "Kiến trúc mã hóa - giải mã",
+        "Kiến trúc Mã hóa - Giải mã"
+      ],
+      "type": "Framework",
+      "description": "Framework mapping an input sequence to an output sequence.",
+      "is_main": true,
+      "source_locators": [
+        "doc_ce7e072d__Attention_Is_All_You_Need.pdf::Attention Is All You Need::Preamble & Overview",
+        "doc_ce7e072d__Attention_Is_All_You_Need.pdf::Attention Is All You Need::1 Introduction",
+        "doc_ce7e072d__Attention_Is_All_You_Need.pdf::Attention Is All You Need::2 Background"
+      ]
+    },
+    "Sequence Transduction Model": {
+      "id": "Sequence Transduction Model",
+      "canonical_name": "Sequence Transduction Model",
+      "display_label": "Sequence Transduction Model",
+      "aliases": [],
+      "type": "concept",
+      "description": "",
+      "is_main": true,
+      "source_locators": [
+        "doc_ce7e072d__Attention_Is_All_You_Need.pdf::Attention Is All You Need::Preamble & Overview"
+      ]
+    },
+    "Long Short-Term Memory": {
+      "id": "Long Short-Term Memory",
+      "canonical_name": "Long Short-Term Memory",
+      "display_label": "Long Short-Term Memory",
+      "aliases": [],
+      "type": "concept",
+      "description": "",
+      "is_main": true,
+      "source_locators": [
+        "doc_ce7e072d__Attention_Is_All_You_Need.pdf::Attention Is All You Need::1 Introduction"
+      ]
+    },
+    "Gated Recurrent Network": {
+      "id": "Gated Recurrent Network",
+      "canonical_name": "Gated Recurrent Network",
+      "display_label": "Gated Recurrent Network",
+      "aliases": [],
+      "type": "concept",
+      "description": "",
+      "is_main": true,
+      "source_locators": [
+        "doc_ce7e072d__Attention_Is_All_You_Need.pdf::Attention Is All You Need::1 Introduction"
+      ]
+    },
+    "Intra-attention": {
+      "id": "Intra-attention",
+      "canonical_name": "Intra-attention",
+      "display_label": "Cơ chế tự chú ý",
+      "aliases": [
+        "Cơ chế tự chú ý",
+        "Self-Attention",
+        "Self-Attention Mechanism",
+        "Cơ chế Tự Chú ý"
+      ],
+      "type": "Mechanism",
+      "description": "Attention mechanism relating different positions of a single sequence to compute a representation.",
+      "is_main": true,
+      "source_locators": [
+        "doc_ce7e072d__Attention_Is_All_You_Need.pdf::Attention Is All You Need::2 Background",
+        "doc_ce7e072d__Attention_Is_All_You_Need.pdf::Attention Is All You Need::7 Conclusion"
+      ]
+    },
+    "Encoder Stack": {
+      "id": "Encoder Stack",
+      "canonical_name": "Encoder Stack",
+      "display_label": "Khối Mã hóa (Encoder)",
+      "aliases": [
+        "Khối Mã hóa (Encoder)",
+        "Encoder"
+      ],
+      "type": "Architecture Component",
+      "description": "Composed of N=6 identical layers with multi-head self-attention and position-wise feed-forward networks.",
+      "is_main": true,
+      "source_locators": [
+        "doc_ce7e072d__Attention_Is_All_You_Need.pdf::3 Model Architecture::3.1 Encoder and Decoder Stacks"
+      ]
+    },
+    "Decoder Stack": {
+      "id": "Decoder Stack",
+      "canonical_name": "Decoder Stack",
+      "display_label": "Khối Giải mã (Decoder)",
+      "aliases": [
+        "Khối Giải mã (Decoder)",
+        "Decoder"
+      ],
+      "type": "Architecture Component",
+      "description": "Composed of N=6 identical layers with masked self-attention, encoder-decoder attention, and feed-forward networks.",
+      "is_main": true,
+      "source_locators": [
+        "doc_ce7e072d__Attention_Is_All_You_Need.pdf::3 Model Architecture::3.1 Encoder and Decoder Stacks"
+      ]
+    },
+    "Multi-Head Attention": {
+      "id": "Multi-Head Attention",
+      "canonical_name": "Multi-Head Attention",
+      "display_label": "Cơ chế Chú ý Đa đầu",
+      "aliases": [
+        "MHA",
+        "Cơ chế Chú ý Đa đầu",
+        "Chú ý đa đầu",
+        "MultiHead",
+        "Cơ chế chú ý đa đầu",
+        "Cơ chế tập trung đa đầu"
+      ],
+      "type": "Sub-layer",
+      "description": "Core attention mechanism allowing the model to jointly attend to information from different representation subspaces.",
+      "is_main": true,
+      "source_locators": [
+        "doc_ce7e072d__Attention_Is_All_You_Need.pdf::3 Model Architecture::3.1 Encoder and Decoder Stacks",
+        "doc_ce7e072d__Attention_Is_All_You_Need.pdf::3 Model Architecture::3.2 Attention",
+        "doc_ce7e072d__Attention_Is_All_You_Need.pdf::3 Model Architecture::3.3 Position-wise Feed-Forward Networks",
+        "doc_ce7e072d__Attention_Is_All_You_Need.pdf::3 Model Architecture::3.4 Embeddings and Softmax",
+        "doc_ce7e072d__Attention_Is_All_You_Need.pdf::Attention Is All You Need::7 Conclusion",
+        "doc_b3cdaa27__Transformer_Attention_Exercises.md::Practice Worksheet: Scaled Dot-Product & Multi-Head Attention::3.2 Attention — Variance Proof & Dimensionality Drill"
+      ]
+    },
+    "Residual Connection": {
+      "id": "Residual Connection",
+      "canonical_name": "Residual Connection",
+      "display_label": "Kết nối Phần dư",
+      "aliases": [
+        "Skip Connection",
+        "Kết nối Phần dư"
+      ],
+      "type": "Technique",
+      "description": "Adds the input of a sub-layer to its output before layer normalization: LayerNorm(x + Sublayer(x)).",
+      "is_main": true,
+      "source_locators": [
+        "doc_ce7e072d__Attention_Is_All_You_Need.pdf::3 Model Architecture::3.1 Encoder and Decoder Stacks"
+      ]
+    },
+    "Layer Normalization": {
+      "id": "Layer Normalization",
+      "canonical_name": "Layer Normalization",
+      "display_label": "Chuẩn hóa Lớp",
+      "aliases": [
+        "LayerNorm",
+        "Chuẩn hóa Lớp"
+      ],
+      "type": "Normalization Technique",
+      "description": "Normalizes activations across the features for each individual sample in the batch.",
+      "is_main": true,
+      "source_locators": [
+        "doc_ce7e072d__Attention_Is_All_You_Need.pdf::3 Model Architecture::3.1 Encoder and Decoder Stacks"
+      ]
+    },
+    "Feed-Forward Network": {
+      "id": "Feed-Forward Network",
+      "canonical_name": "Feed-Forward Network",
+      "display_label": "Feed-Forward Network",
+      "aliases": [],
+      "type": "concept",
+      "description": "",
+      "is_main": true,
+      "source_locators": [
+        "doc_ce7e072d__Attention_Is_All_You_Need.pdf::3 Model Architecture::3.1 Encoder and Decoder Stacks"
+      ]
+    },
+    "Positional Encoding": {
+      "id": "Positional Encoding",
+      "canonical_name": "Positional Encoding",
+      "display_label": "Mã hóa vị trí",
+      "aliases": [
+        "PE",
+        "positional embeddings",
+        "Mã hóa vị trí",
+        "positional encodings"
+      ],
+      "type": "Component",
+      "description": "Technique to inject token position information into input embeddings for models without recurrence or convolution.",
+      "is_main": true,
+      "source_locators": [
+        "doc_ce7e072d__Attention_Is_All_You_Need.pdf::3 Model Architecture::3.1 Encoder and Decoder Stacks",
+        "doc_ce7e072d__Attention_Is_All_You_Need.pdf::Attention Is All You Need::Preamble & Overview"
+      ]
+    },
+    "Scaled Dot-Product Attention": {
+      "id": "Scaled Dot-Product Attention",
+      "canonical_name": "Scaled Dot-Product Attention",
+      "display_label": "Chú ý tích vô hướng chuẩn hóa",
+      "aliases": [
+        "Dot-Product Attention",
+        "Chú ý tích vô hướng chuẩn hóa",
+        "Attention tích vô hướng có tỷ lệ"
+      ],
+      "type": "Algorithm",
+      "description": "Attention mechanism scaled by the square root of key dimensions.",
+      "is_main": true,
+      "source_locators": [
+        "doc_ce7e072d__Attention_Is_All_You_Need.pdf::3 Model Architecture::3.2 Attention",
+        "doc_ce7e072d__Attention_Is_All_You_Need.pdf::3 Model Architecture::3.4 Embeddings and Softmax",
+        "doc_b3cdaa27__Transformer_Attention_Exercises.md::Practice Worksheet: Scaled Dot-Product & Multi-Head Attention::3.2 Attention — Variance Proof & Dimensionality Drill"
+      ]
+    },
+    "Query": {
+      "id": "Query",
+      "canonical_name": "Query",
+      "display_label": "Truy vấn",
+      "aliases": [
+        "Q",
+        "Truy vấn"
+      ],
+      "type": "Tensor",
+      "description": "Representation used to query the keys to determine attention weights.",
+      "is_main": true,
+      "source_locators": [
+        "doc_ce7e072d__Attention_Is_All_You_Need.pdf::3 Model Architecture::3.2 Attention",
+        "doc_b3cdaa27__Transformer_Attention_Exercises.md::Practice Worksheet: Scaled Dot-Product & Multi-Head Attention::3.2 Attention — Variance Proof & Dimensionality Drill"
+      ]
+    },
+    "Key": {
+      "id": "Key",
+      "canonical_name": "Key",
+      "display_label": "Khóa",
+      "aliases": [
+        "K",
+        "Khóa"
+      ],
+      "type": "Tensor",
+      "description": "Representation matched against queries to compute attention scores.",
+      "is_main": true,
+      "source_locators": [
+        "doc_ce7e072d__Attention_Is_All_You_Need.pdf::3 Model Architecture::3.2 Attention",
+        "doc_b3cdaa27__Transformer_Attention_Exercises.md::Practice Worksheet: Scaled Dot-Product & Multi-Head Attention::3.2 Attention — Variance Proof & Dimensionality Drill"
+      ]
+    },
+    "Value": {
+      "id": "Value",
+      "canonical_name": "Value",
+      "display_label": "Giá trị",
+      "aliases": [
+        "V",
+        "Giá trị"
+      ],
+      "type": "Tensor",
+      "description": "Representation combined via attention weights to form the output.",
+      "is_main": true,
+      "source_locators": [
+        "doc_ce7e072d__Attention_Is_All_You_Need.pdf::3 Model Architecture::3.2 Attention",
+        "doc_b3cdaa27__Transformer_Attention_Exercises.md::Practice Worksheet: Scaled Dot-Product & Multi-Head Attention::3.2 Attention — Variance Proof & Dimensionality Drill"
+      ]
+    },
+    "Position-wise Feed-Forward Networks": {
+      "id": "Position-wise Feed-Forward Networks",
+      "canonical_name": "Position-wise Feed-Forward Networks",
+      "display_label": "Mạng chuyển tiếp vị trí",
+      "aliases": [
+        "FFN",
+        "Mạng chuyển tiếp vị trí",
+        "Position-wise Feed-Forward Network",
+        "Mạng truyền thẳng theo vị trí"
+      ],
+      "type": "Sub-layer",
+      "description": "Fully connected feed-forward network applied to each position separately and identically.",
+      "is_main": true,
+      "source_locators": [
+        "doc_ce7e072d__Attention_Is_All_You_Need.pdf::3 Model Architecture::3.3 Position-wise Feed-Forward Networks",
+        "doc_ce7e072d__Attention_Is_All_You_Need.pdf::3 Model Architecture::3.4 Embeddings and Softmax"
+      ]
+    },
+    "Learned Embeddings": {
+      "id": "Learned Embeddings",
+      "canonical_name": "Learned Embeddings",
+      "display_label": "Nhúng từ",
+      "aliases": [
+        "Nhúng từ",
+        "Embeddings",
+        "Lớp nhúng học được",
+        "Embedding Layers"
+      ],
+      "type": "Layer",
+      "description": "Converts input and output tokens to vectors of dimension dmodel.",
+      "is_main": true,
+      "source_locators": [
+        "doc_ce7e072d__Attention_Is_All_You_Need.pdf::3 Model Architecture::3.3 Position-wise Feed-Forward Networks",
+        "doc_ce7e072d__Attention_Is_All_You_Need.pdf::3 Model Architecture::3.4 Embeddings and Softmax"
+      ]
+    },
+    "Softmax function": {
+      "id": "Softmax function",
+      "canonical_name": "Softmax function",
+      "display_label": "Hàm Softmax",
+      "aliases": [
+        "Hàm Softmax",
+        "Softmax"
+      ],
+      "type": "Function",
+      "description": "Converts decoder output to predicted next-token probabilities.",
+      "is_main": true,
+      "source_locators": [
+        "doc_ce7e072d__Attention_Is_All_You_Need.pdf::3 Model Architecture::3.3 Position-wise Feed-Forward Networks",
+        "doc_ce7e072d__Attention_Is_All_You_Need.pdf::3 Model Architecture::3.4 Embeddings and Softmax",
+        "doc_b3cdaa27__Transformer_Attention_Exercises.md::Practice Worksheet: Scaled Dot-Product & Multi-Head Attention::3.2 Attention — Variance Proof & Dimensionality Drill"
+      ]
+    },
+    "positional encodings": {
+      "id": "positional encodings",
+      "canonical_name": "positional encodings",
+      "display_label": "Mã hóa vị trí",
+      "aliases": [
+        "PE",
+        "Mã hóa vị trí",
+        "Positional Encoding",
+        "positional embeddings"
+      ],
+      "type": "Concept",
+      "description": "Technique to inject token position information into input embeddings for models without recurrence or convolution.",
+      "is_main": true,
+      "source_locators": [
+        "doc_ce7e072d__Attention_Is_All_You_Need.pdf::3 Model Architecture::3.5 Positional Encoding",
+        "doc_ce7e072d__Attention_Is_All_You_Need.pdf::Attention Is All You Need::4 Why Self-Attention"
+      ]
+    },
+    "sine and cosine positional encoding": {
+      "id": "sine and cosine positional encoding",
+      "canonical_name": "sine and cosine positional encoding",
+      "display_label": "Mã hóa vị trí hình sin",
+      "aliases": [
+        "Mã hóa vị trí hình sin",
+        "Sinusoidal Positional Encoding"
+      ],
+      "type": "Method",
+      "description": "Fixed positional encoding using sine and cosine functions of varying geometric progression frequencies.",
+      "is_main": true,
+      "source_locators": [
+        "doc_ce7e072d__Attention_Is_All_You_Need.pdf::3 Model Architecture::3.5 Positional Encoding"
+      ]
+    },
+    "Learned Positional Embeddings": {
+      "id": "Learned Positional Embeddings",
+      "canonical_name": "Learned Positional Embeddings",
+      "display_label": "Nhúng vị trí học được",
+      "aliases": [
+        "Embedding vị trí học được",
+        "learned positional encoding",
+        "Nhúng vị trí học được",
+        "Positional Embedding",
+        "Sinusoidal Positional Encoding",
+        "Nhúng Vị trí"
+      ],
+      "type": "Component",
+      "description": "Alternative to sinusoidal positional encodings where positions are learned via backpropagation.",
+      "is_main": true,
+      "source_locators": [
+        "doc_ce7e072d__Attention_Is_All_You_Need.pdf::3 Model Architecture::3.5 Positional Encoding",
+        "doc_ce7e072d__Attention_Is_All_You_Need.pdf::6 Results::6.2 Model Variations",
+        "doc_ce7e072d__Attention_Is_All_You_Need.pdf::6 Results::6.3 English Constituency Parsing"
+      ]
+    },
+    "Self-Attention": {
+      "id": "Self-Attention",
+      "canonical_name": "Self-Attention",
+      "display_label": "Cơ chế tự chú ý",
+      "aliases": [
+        "self-attention layer",
+        "Cơ chế tự chú ý",
+        "Tự chú ý"
+      ],
+      "type": "Layer Architecture",
+      "description": "Layer connecting all positions with constant sequential operations and path length.",
+      "is_main": true,
+      "source_locators": [
+        "doc_ce7e072d__Attention_Is_All_You_Need.pdf::3 Model Architecture::3.5 Positional Encoding",
+        "doc_ce7e072d__Attention_Is_All_You_Need.pdf::Attention Is All You Need::4 Why Self-Attention"
+      ]
+    },
+    "recurrent network layer": {
+      "id": "recurrent network layer",
+      "canonical_name": "recurrent network layer",
+      "display_label": "Tầng hồi tiếp",
+      "aliases": [
+        "Tầng hồi tiếp",
+        "Recurrent Layer",
+        "recurrent network",
+        "Lớp hồi tiếp"
+      ],
+      "type": "Layer Architecture",
+      "description": "Layer requiring sequential operations proportional to sequence length.",
+      "is_main": true,
+      "source_locators": [
+        "doc_ce7e072d__Attention_Is_All_You_Need.pdf::3 Model Architecture::3.5 Positional Encoding",
+        "doc_ce7e072d__Attention_Is_All_You_Need.pdf::Attention Is All You Need::4 Why Self-Attention"
+      ]
+    },
+    "Convolutional Layer": {
+      "id": "Convolutional Layer",
+      "canonical_name": "Convolutional Layer",
+      "display_label": "Lớp tích chập",
+      "aliases": [
+        "convolution",
+        "Lớp tích chập"
+      ],
+      "type": "Layer Type",
+      "description": "Layer requiring logarithmic or stack-based path lengths.",
+      "is_main": true,
+      "source_locators": [
+        "doc_ce7e072d__Attention_Is_All_You_Need.pdf::3 Model Architecture::3.5 Positional Encoding",
+        "doc_ce7e072d__Attention_Is_All_You_Need.pdf::Attention Is All You Need::4 Why Self-Attention"
+      ]
+    },
+    "Computational Complexity": {
+      "id": "Computational Complexity",
+      "canonical_name": "Computational Complexity",
+      "display_label": "Computational Complexity",
+      "aliases": [],
+      "type": "concept",
+      "description": "",
+      "is_main": true,
+      "source_locators": [
+        "doc_ce7e072d__Attention_Is_All_You_Need.pdf::Attention Is All You Need::4 Why Self-Attention"
+      ]
+    },
+    "Maximum Path Length": {
+      "id": "Maximum Path Length",
+      "canonical_name": "Maximum Path Length",
+      "display_label": "Maximum Path Length",
+      "aliases": [],
+      "type": "concept",
+      "description": "",
+      "is_main": true,
+      "source_locators": [
+        "doc_ce7e072d__Attention_Is_All_You_Need.pdf::Attention Is All You Need::4 Why Self-Attention"
+      ]
+    },
+    "Recurrent Layer": {
+      "id": "Recurrent Layer",
+      "canonical_name": "Recurrent Layer",
+      "display_label": "Lớp hồi tiếp",
+      "aliases": [
+        "recurrent network",
+        "Lớp hồi tiếp",
+        "recurrent network layer",
+        "Tầng hồi tiếp"
+      ],
+      "type": "Layer Type",
+      "description": "Sequential layer requiring O(n) operations and path length.",
+      "is_main": false,
+      "source_locators": [
+        "doc_ce7e072d__Attention_Is_All_You_Need.pdf::Attention Is All You Need::Preamble & Overview"
+      ]
+    },
+    "Adam Optimizer": {
+      "id": "Adam Optimizer",
+      "canonical_name": "Adam Optimizer",
+      "display_label": "Thuật toán tối ưu Adam",
+      "aliases": [
+        "Adam",
+        "Hàm tối ưu Adam",
+        "Thuật toán tối ưu Adam"
+      ],
+      "type": "Optimizer",
+      "description": "Adaptive moment estimation optimizer used for training the Transformer with customized learning rate schedule.",
+      "is_main": true,
+      "source_locators": [
+        "doc_ce7e072d__Attention_Is_All_You_Need.pdf::5 Training::5.1 Training Data and Batching",
+        "doc_ce7e072d__Attention_Is_All_You_Need.pdf::5 Training::5.2 Hardware and Schedule",
+        "doc_ce7e072d__Attention_Is_All_You_Need.pdf::5 Training::5.3 Optimizer",
+        "doc_ce7e072d__Attention_Is_All_You_Need.pdf::5 Training::5.4 Regularization"
+      ]
+    },
+    "Learning Rate Schedule": {
+      "id": "Learning Rate Schedule",
+      "canonical_name": "Learning Rate Schedule",
+      "display_label": "Lịch trình tốc độ học",
+      "aliases": [
+        "lrate schedule",
+        "warmup schedule",
+        "Lịch trình tốc độ học"
+      ],
+      "type": "Methodology",
+      "description": "Formula that increases learning rate linearly for warmup steps and decreases it proportionally to inverse square root.",
+      "is_main": true,
+      "source_locators": [
+        "doc_ce7e072d__Attention_Is_All_You_Need.pdf::5 Training::5.1 Training Data and Batching",
+        "doc_ce7e072d__Attention_Is_All_You_Need.pdf::5 Training::5.3 Optimizer"
+      ]
+    },
+    "Byte-Pair Encoding": {
+      "id": "Byte-Pair Encoding",
+      "canonical_name": "Byte-Pair Encoding",
+      "display_label": "Mã hóa cặp byte",
+      "aliases": [
+        "BPE",
+        "Mã hóa cặp byte"
+      ],
+      "type": "Preprocessing",
+      "description": "Subword tokenization algorithm used for English-German dataset.",
+      "is_main": true,
+      "source_locators": [
+        "doc_ce7e072d__Attention_Is_All_You_Need.pdf::5 Training::5.1 Training Data and Batching",
+        "doc_ce7e072d__Attention_Is_All_You_Need.pdf::5 Training::5.3 Optimizer"
+      ]
+    },
+    "Word-Piece": {
+      "id": "Word-Piece",
+      "canonical_name": "Word-Piece",
+      "display_label": "Mã hóa Word-Piece",
+      "aliases": [
+        "word-piece vocabulary",
+        "Mã hóa Word-Piece"
+      ],
+      "type": "Preprocessing",
+      "description": "Subword tokenization algorithm used for English-French dataset.",
+      "is_main": true,
+      "source_locators": [
+        "doc_ce7e072d__Attention_Is_All_You_Need.pdf::5 Training::5.1 Training Data and Batching",
+        "doc_ce7e072d__Attention_Is_All_You_Need.pdf::5 Training::5.3 Optimizer"
+      ]
+    },
+    "Training Data": {
+      "id": "Training Data",
+      "canonical_name": "Training Data",
+      "display_label": "Dữ liệu huấn luyện",
+      "aliases": [
+        "WMT dataset",
+        "Dữ liệu huấn luyện"
+      ],
+      "type": "Dataset",
+      "description": "Standard datasets like WMT 2014 English-German and English-French used for training.",
+      "is_main": true,
+      "source_locators": [
+        "doc_ce7e072d__Attention_Is_All_You_Need.pdf::5 Training::5.1 Training Data and Batching",
+        "doc_ce7e072d__Attention_Is_All_You_Need.pdf::5 Training::5.2 Hardware and Schedule"
+      ]
+    },
+    "Batching": {
+      "id": "Batching",
+      "canonical_name": "Batching",
+      "display_label": "Batching",
+      "aliases": [],
+      "type": "concept",
+      "description": "",
+      "is_main": true,
+      "source_locators": [
+        "doc_ce7e072d__Attention_Is_All_You_Need.pdf::5 Training::5.1 Training Data and Batching",
+        "doc_ce7e072d__Attention_Is_All_You_Need.pdf::5 Training::5.2 Hardware and Schedule"
+      ]
+    },
+    "Optimizer": {
+      "id": "Optimizer",
+      "canonical_name": "Optimizer",
+      "display_label": "Optimizer",
+      "aliases": [],
+      "type": "concept",
+      "description": "",
+      "is_main": true,
+      "source_locators": [
+        "doc_ce7e072d__Attention_Is_All_You_Need.pdf::5 Training::5.1 Training Data and Batching"
+      ]
+    },
+    "Regularization": {
+      "id": "Regularization",
+      "canonical_name": "Regularization",
+      "display_label": "Regularization",
+      "aliases": [],
+      "type": "concept",
+      "description": "",
+      "is_main": true,
+      "source_locators": [
+        "doc_ce7e072d__Attention_Is_All_You_Need.pdf::5 Training::5.1 Training Data and Batching",
+        "doc_ce7e072d__Attention_Is_All_You_Need.pdf::5 Training::5.2 Hardware and Schedule",
+        "doc_ce7e072d__Attention_Is_All_You_Need.pdf::5 Training::5.4 Regularization"
+      ]
+    },
+    "NVIDIA P100 GPUs": {
+      "id": "NVIDIA P100 GPUs",
+      "canonical_name": "NVIDIA P100 GPUs",
+      "display_label": "Phần cứng",
+      "aliases": [
+        "Phần cứng",
+        "Hardware"
+      ],
+      "type": "Infrastructure",
+      "description": "GPU configuration used for training base and big models.",
+      "is_main": true,
+      "source_locators": [
+        "doc_ce7e072d__Attention_Is_All_You_Need.pdf::5 Training::5.2 Hardware and Schedule"
+      ]
+    },
+    "Schedule": {
+      "id": "Schedule",
+      "canonical_name": "Schedule",
+      "display_label": "Schedule",
+      "aliases": [],
+      "type": "concept",
+      "description": "",
+      "is_main": true,
+      "source_locators": [
+        "doc_ce7e072d__Attention_Is_All_You_Need.pdf::5 Training::5.2 Hardware and Schedule"
+      ]
+    },
+    "Separable Convolution": {
+      "id": "Separable Convolution",
+      "canonical_name": "Separable Convolution",
+      "display_label": "Separable Convolution",
+      "aliases": [],
+      "type": "concept",
+      "description": "",
+      "is_main": true,
+      "source_locators": [
+        "doc_ce7e072d__Attention_Is_All_You_Need.pdf::5 Training::5.3 Optimizer"
+      ]
+    },
+    "Residual Dropout": {
+      "id": "Residual Dropout",
+      "canonical_name": "Residual Dropout",
+      "display_label": "Dropout phần dư",
+      "aliases": [
+        "Dropout",
+        "Dropout phần dư",
+        "P_drop"
+      ],
+      "type": "Regularization",
+      "description": "Applied to sub-layer outputs and embedding sums to prevent overfitting.",
+      "is_main": true,
+      "source_locators": [
+        "doc_ce7e072d__Attention_Is_All_You_Need.pdf::5 Training::5.4 Regularization",
+        "doc_ce7e072d__Attention_Is_All_You_Need.pdf::6 Results::6.1 Machine Translation"
+      ]
+    },
+    "Label smoothing regularization": {
+      "id": "Label smoothing regularization",
+      "canonical_name": "Label smoothing regularization",
+      "display_label": "Làm mượt nhãn",
+      "aliases": [
+        "Làm mượt nhãn",
+        "Label Smoothing"
+      ],
+      "type": "Regularization",
+      "description": "Regularization method that improves accuracy and BLEU score at the expense of perplexity.",
+      "is_main": true,
+      "source_locators": [
+        "doc_ce7e072d__Attention_Is_All_You_Need.pdf::5 Training::5.4 Regularization"
+      ]
+    },
+    "BLEU Score": {
+      "id": "BLEU Score",
+      "canonical_name": "BLEU Score",
+      "display_label": "Điểm BLEU",
+      "aliases": [
+        "BLEU",
+        "Điểm BLEU",
+        "Điểm số BLEU"
+      ],
+      "type": "Evaluation Metric",
+      "description": "Metric used to evaluate machine translation quality against reference translations.",
+      "is_main": true,
+      "source_locators": [
+        "doc_ce7e072d__Attention_Is_All_You_Need.pdf::5 Training::5.4 Regularization",
+        "doc_ce7e072d__Attention_Is_All_You_Need.pdf::6 Results::6.1 Machine Translation",
+        "doc_ce7e072d__Attention_Is_All_You_Need.pdf::6 Results::6.2 Model Variations"
+      ]
+    },
+    "Beam Search": {
+      "id": "Beam Search",
+      "canonical_name": "Beam Search",
+      "display_label": "Beam Search",
+      "aliases": [],
+      "type": "concept",
+      "description": "",
+      "is_main": true,
+      "source_locators": [
+        "doc_ce7e072d__Attention_Is_All_You_Need.pdf::5 Training::5.4 Regularization",
+        "doc_ce7e072d__Attention_Is_All_You_Need.pdf::6 Results::6.1 Machine Translation"
+      ]
+    },
+    "Training Schedule": {
+      "id": "Training Schedule",
+      "canonical_name": "Training Schedule",
+      "display_label": "Training Schedule",
+      "aliases": [],
+      "type": "concept",
+      "description": "",
+      "is_main": true,
+      "source_locators": [
+        "doc_ce7e072d__Attention_Is_All_You_Need.pdf::5 Training::5.4 Regularization"
+      ]
+    },
+    "Transformer (big)": {
+      "id": "Transformer (big)",
+      "canonical_name": "Transformer (big)",
+      "display_label": "Mô hình Transformer lớn",
+      "aliases": [
+        "Mô hình Transformer lớn"
+      ],
+      "type": "Model Architecture",
+      "description": "Large variant of the Transformer model achieving state-of-the-art BLEU scores on WMT 2014 tasks.",
+      "is_main": true,
+      "source_locators": [
+        "doc_ce7e072d__Attention_Is_All_You_Need.pdf::6 Results::6.1 Machine Translation"
+      ]
+    },
+    "Transformer (base model)": {
+      "id": "Transformer (base model)",
+      "canonical_name": "Transformer (base model)",
+      "display_label": "Mô hình Transformer cơ sở",
+      "aliases": [
+        "Mô hình Transformer cơ sở"
+      ],
+      "type": "Model Architecture",
+      "description": "Base variant of the Transformer model serving as the primary experimental baseline.",
+      "is_main": true,
+      "source_locators": [
+        "doc_ce7e072d__Attention_Is_All_You_Need.pdf::6 Results::6.1 Machine Translation"
+      ]
+    },
+    "Label Smoothing": {
+      "id": "Label Smoothing",
+      "canonical_name": "Label Smoothing",
+      "display_label": "Làm mịn nhãn",
+      "aliases": [
+        "Làm mịn nhãn"
+      ],
+      "type": "Regularization Technique",
+      "description": "Regularization technique used during training to prevent over-confidence by smoothing target probability distributions.",
+      "is_main": true,
+      "source_locators": [
+        "doc_ce7e072d__Attention_Is_All_You_Need.pdf::6 Results::6.1 Machine Translation"
+      ]
+    },
+    "Training Cost (FLOPs)": {
+      "id": "Training Cost (FLOPs)",
+      "canonical_name": "Training Cost (FLOPs)",
+      "display_label": "Training Cost (FLOPs)",
+      "aliases": [],
+      "type": "concept",
+      "description": "",
+      "is_main": true,
+      "source_locators": [
+        "doc_ce7e072d__Attention_Is_All_You_Need.pdf::6 Results::6.1 Machine Translation"
+      ]
+    },
+    "Model Variations": {
+      "id": "Model Variations",
+      "canonical_name": "Model Variations",
+      "display_label": "Các biến thể mô hình",
+      "aliases": [
+        "Ablation Study",
+        "Các biến thể mô hình"
+      ],
+      "type": "Methodology",
+      "description": "Systematic variation of hyperparameters and components to analyze performance impact.",
+      "is_main": true,
+      "source_locators": [
+        "doc_ce7e072d__Attention_Is_All_You_Need.pdf::6 Results::6.2 Model Variations"
+      ]
+    },
+    "Attention Heads": {
+      "id": "Attention Heads",
+      "canonical_name": "Attention Heads",
+      "display_label": "Số lượng đầu chú ý",
+      "aliases": [
+        "h",
+        "Số lượng đầu chú ý",
+        "Attention Head",
+        "attention mechanism",
+        "Head Attention"
+      ],
+      "type": "Hyperparameter",
+      "description": "Number of parallel attention layers in multi-head attention.",
+      "is_main": true,
+      "source_locators": [
+        "doc_ce7e072d__Attention_Is_All_You_Need.pdf::6 Results::6.2 Model Variations",
+        "doc_ce7e072d__Attention_Is_All_You_Need.pdf::Attention Is All You Need::7 Conclusion"
+      ]
+    },
+    "Attention Key Size": {
+      "id": "Attention Key Size",
+      "canonical_name": "Attention Key Size",
+      "display_label": "Kích thước khóa chú ý",
+      "aliases": [
+        "dk",
+        "Kích thước khóa chú ý"
+      ],
+      "type": "Hyperparameter",
+      "description": "Dimensionality of the key vectors in attention computation.",
+      "is_main": true,
+      "source_locators": [
+        "doc_ce7e072d__Attention_Is_All_You_Need.pdf::6 Results::6.2 Model Variations"
+      ]
+    },
+    "English Constituency Parsing": {
+      "id": "English Constituency Parsing",
+      "canonical_name": "English Constituency Parsing",
+      "display_label": "Phân tích Cú pháp Thành phần Tiếng Anh",
+      "aliases": [
+        "Constituency Parsing",
+        "Phân tích cú pháp tiếng Anh",
+        "Phân tích Cú pháp Thành phần Tiếng Anh",
+        "Phân tích cú pháp thành phần"
+      ],
+      "type": "Task",
+      "description": "Task of analyzing sentences into hierarchical syntactic constituent structures.",
+      "is_main": true,
+      "source_locators": [
+        "doc_ce7e072d__Attention_Is_All_You_Need.pdf::6 Results::6.2 Model Variations",
+        "doc_ce7e072d__Attention_Is_All_You_Need.pdf::6 Results::6.3 English Constituency Parsing",
+        "doc_ce7e072d__Attention_Is_All_You_Need.pdf::Attention Is All You Need::7 Conclusion"
+      ]
+    },
+    "Dropout": {
+      "id": "Dropout",
+      "canonical_name": "Dropout",
+      "display_label": "Dropout",
+      "aliases": [],
+      "type": "concept",
+      "description": "",
+      "is_main": true,
+      "source_locators": [
+        "doc_ce7e072d__Attention_Is_All_You_Need.pdf::6 Results::6.2 Model Variations"
+      ]
+    },
+    "Transformer Model": {
+      "id": "Transformer Model",
+      "canonical_name": "Transformer Model",
+      "display_label": "Mô hình Transformer",
+      "aliases": [
+        "Mô hình Transformer",
+        "Transformer"
+      ],
+      "type": "Architecture",
+      "description": "Sequence transduction model based entirely on attention mechanisms.",
+      "is_main": true,
+      "source_locators": [
+        "doc_ce7e072d__Attention_Is_All_You_Need.pdf::6 Results::6.3 English Constituency Parsing",
+        "doc_ce7e072d__Attention_Is_All_You_Need.pdf::Attention Is All You Need::7 Conclusion"
+      ]
+    },
+    "BerkeleyParser": {
+      "id": "BerkeleyParser",
+      "canonical_name": "BerkeleyParser",
+      "display_label": "BerkeleyParser",
+      "aliases": [],
+      "type": "Baseline Model",
+      "description": "Statistical constituency parser used as a benchmark.",
+      "is_main": true,
+      "source_locators": [
+        "doc_ce7e072d__Attention_Is_All_You_Need.pdf::6 Results::6.3 English Constituency Parsing"
+      ]
+    },
+    "Recurrent Neural Network Grammar": {
+      "id": "Recurrent Neural Network Grammar",
+      "canonical_name": "Recurrent Neural Network Grammar",
+      "display_label": "Ngữ pháp Mạng Neural Hồi tiếp",
+      "aliases": [
+        "RNNG",
+        "Ngữ pháp Mạng Neural Hồi tiếp"
+      ],
+      "type": "Baseline Model",
+      "description": "Generative model combining recurrent networks with phrase-structure grammar.",
+      "is_main": true,
+      "source_locators": [
+        "doc_ce7e072d__Attention_Is_All_You_Need.pdf::6 Results::6.3 English Constituency Parsing"
+      ]
+    },
+    "Wall Street Journal": {
+      "id": "Wall Street Journal",
+      "canonical_name": "Wall Street Journal",
+      "display_label": "Wall Street Journal",
+      "aliases": [],
+      "type": "concept",
+      "description": "",
+      "is_main": true,
+      "source_locators": [
+        "doc_ce7e072d__Attention_Is_All_You_Need.pdf::6 Results::6.3 English Constituency Parsing"
+      ]
+    },
+    "Penn Treebank": {
+      "id": "Penn Treebank",
+      "canonical_name": "Penn Treebank",
+      "display_label": "Penn Treebank",
+      "aliases": [],
+      "type": "concept",
+      "description": "",
+      "is_main": true,
+      "source_locators": [
+        "doc_ce7e072d__Attention_Is_All_You_Need.pdf::6 Results::6.3 English Constituency Parsing"
+      ]
+    },
+    "Anaphora Resolution": {
+      "id": "Anaphora Resolution",
+      "canonical_name": "Anaphora Resolution",
+      "display_label": "Giải quyết từ đồng nghĩa/quy chiếu",
+      "aliases": [
+        "Giải quyết từ đồng nghĩa/quy chiếu"
+      ],
+      "type": "Task",
+      "description": "Resolving what pronouns or determiners refer to within text.",
+      "is_main": true,
+      "source_locators": [
+        "doc_ce7e072d__Attention_Is_All_You_Need.pdf::Attention Is All You Need::7 Conclusion"
+      ]
+    },
+    "Encoder Self-Attention": {
+      "id": "Encoder Self-Attention",
+      "canonical_name": "Encoder Self-Attention",
+      "display_label": "Self-Attention của Encoder",
+      "aliases": [
+        "Self-Attention của Encoder"
+      ],
+      "type": "Module",
+      "description": "Self-attention mechanism operating within the encoder layers of a Transformer.",
+      "is_main": true,
+      "source_locators": [
+        "doc_ce7e072d__Attention_Is_All_You_Need.pdf::Attention Is All You Need::7 Conclusion"
+      ]
+    },
+    "Sequence Transduction": {
+      "id": "Sequence Transduction",
+      "canonical_name": "Sequence Transduction",
+      "display_label": "Sequence Transduction",
+      "aliases": [],
+      "type": "concept",
+      "description": "",
+      "is_main": true,
+      "source_locators": [
+        "doc_ce7e072d__Attention_Is_All_You_Need.pdf::Attention Is All You Need::7 Conclusion"
+      ]
+    },
+    "Long-Distance Dependency": {
+      "id": "Long-Distance Dependency",
+      "canonical_name": "Long-Distance Dependency",
+      "display_label": "Long-Distance Dependency",
+      "aliases": [],
+      "type": "concept",
+      "description": "",
+      "is_main": true,
+      "source_locators": [
+        "doc_ce7e072d__Attention_Is_All_You_Need.pdf::Attention Is All You Need::7 Conclusion"
+      ]
+    }
+  },
+  "edges": [
+    {
+      "source": "Transformer Architecture",
+      "target": "Recurrent Neural Network",
+      "relation": "VERSUS",
+      "locator": "doc_ce7e072d__Attention_Is_All_You_Need.pdf::Attention Is All You Need::Preamble & Overview"
+    },
+    {
+      "source": "Transformer Architecture",
+      "target": "Convolutional Neural Network",
+      "relation": "VERSUS",
+      "locator": "doc_ce7e072d__Attention_Is_All_You_Need.pdf::Attention Is All You Need::Preamble & Overview"
+    },
+    {
+      "source": "Recurrent Neural Network",
+      "target": "Convolutional Neural Network",
+      "relation": "VERSUS",
+      "locator": "doc_ce7e072d__Attention_Is_All_You_Need.pdf::Attention Is All You Need::Preamble & Overview"
+    },
+    {
+      "source": "Attention Mechanism",
+      "target": "Transformer Architecture",
+      "relation": "PREREQUISITE_OF",
+      "locator": "doc_ce7e072d__Attention_Is_All_You_Need.pdf::Attention Is All You Need::1 Introduction"
+    },
+    {
+      "source": "Encoder-Decoder Architecture",
+      "target": "Transformer Architecture",
+      "relation": "APPLIED_IN",
+      "locator": "doc_ce7e072d__Attention_Is_All_You_Need.pdf::Attention Is All You Need::1 Introduction"
+    },
+    {
+      "source": "Transformer Architecture",
+      "target": "Intra-attention",
+      "relation": "APPLIED_IN",
+      "locator": "doc_ce7e072d__Attention_Is_All_You_Need.pdf::Attention Is All You Need::2 Background"
+    },
+    {
+      "source": "Transformer Architecture",
+      "target": "Encoder-Decoder Architecture",
+      "relation": "PART_OF",
+      "locator": "doc_ce7e072d__Attention_Is_All_You_Need.pdf::Attention Is All You Need::2 Background"
+    },
+    {
+      "source": "Encoder Stack",
+      "target": "Decoder Stack",
+      "relation": "VERSUS",
+      "locator": "doc_ce7e072d__Attention_Is_All_You_Need.pdf::3 Model Architecture::3.1 Encoder and Decoder Stacks"
+    },
+    {
+      "source": "Multi-Head Attention",
+      "target": "Encoder Stack",
+      "relation": "PART_OF",
+      "locator": "doc_ce7e072d__Attention_Is_All_You_Need.pdf::3 Model Architecture::3.1 Encoder and Decoder Stacks"
+    },
+    {
+      "source": "Multi-Head Attention",
+      "target": "Decoder Stack",
+      "relation": "PART_OF",
+      "locator": "doc_ce7e072d__Attention_Is_All_You_Need.pdf::3 Model Architecture::3.1 Encoder and Decoder Stacks"
+    },
+    {
+      "source": "Residual Connection",
+      "target": "Encoder Stack",
+      "relation": "APPLIED_IN",
+      "locator": "doc_ce7e072d__Attention_Is_All_You_Need.pdf::3 Model Architecture::3.1 Encoder and Decoder Stacks"
+    },
+    {
+      "source": "Layer Normalization",
+      "target": "Residual Connection",
+      "relation": "RELATES_TO",
+      "locator": "doc_ce7e072d__Attention_Is_All_You_Need.pdf::3 Model Architecture::3.1 Encoder and Decoder Stacks"
+    },
+    {
+      "source": "Scaled Dot-Product Attention",
+      "target": "Multi-Head Attention",
+      "relation": "PART_OF",
+      "locator": "doc_ce7e072d__Attention_Is_All_You_Need.pdf::3 Model Architecture::3.2 Attention"
+    },
+    {
+      "source": "Multi-Head Attention",
+      "target": "Attention Mechanism",
+      "relation": "EXEMPLIFIES",
+      "locator": "doc_ce7e072d__Attention_Is_All_You_Need.pdf::3 Model Architecture::3.2 Attention"
+    },
+    {
+      "source": "Multi-Head Attention",
+      "target": "Position-wise Feed-Forward Networks",
+      "relation": "RELATES_TO",
+      "locator": "doc_ce7e072d__Attention_Is_All_You_Need.pdf::3 Model Architecture::3.3 Position-wise Feed-Forward Networks"
+    },
+    {
+      "source": "Learned Embeddings",
+      "target": "Multi-Head Attention",
+      "relation": "PREREQUISITE_OF",
+      "locator": "doc_ce7e072d__Attention_Is_All_You_Need.pdf::3 Model Architecture::3.3 Position-wise Feed-Forward Networks"
+    },
+    {
+      "source": "Softmax function",
+      "target": "Learned Embeddings",
+      "relation": "APPLIED_IN",
+      "locator": "doc_ce7e072d__Attention_Is_All_You_Need.pdf::3 Model Architecture::3.3 Position-wise Feed-Forward Networks"
+    },
+    {
+      "source": "Multi-Head Attention",
+      "target": "Position-wise Feed-Forward Networks",
+      "relation": "PART_OF",
+      "locator": "doc_ce7e072d__Attention_Is_All_You_Need.pdf::3 Model Architecture::3.4 Embeddings and Softmax"
+    },
+    {
+      "source": "sine and cosine positional encoding",
+      "target": "positional encodings",
+      "relation": "PREREQUISITE_OF",
+      "locator": "doc_ce7e072d__Attention_Is_All_You_Need.pdf::3 Model Architecture::3.5 Positional Encoding"
+    },
+    {
+      "source": "Learned Positional Embeddings",
+      "target": "sine and cosine positional encoding",
+      "relation": "VERSUS",
+      "locator": "doc_ce7e072d__Attention_Is_All_You_Need.pdf::3 Model Architecture::3.5 Positional Encoding"
+    },
+    {
+      "source": "Self-Attention",
+      "target": "recurrent network layer",
+      "relation": "VERSUS",
+      "locator": "doc_ce7e072d__Attention_Is_All_You_Need.pdf::3 Model Architecture::3.5 Positional Encoding"
+    },
+    {
+      "source": "positional encodings",
+      "target": "Self-Attention",
+      "relation": "PART_OF",
+      "locator": "doc_ce7e072d__Attention_Is_All_You_Need.pdf::3 Model Architecture::3.5 Positional Encoding"
+    },
+    {
+      "source": "positional encodings",
+      "target": "Self-Attention",
+      "relation": "PREREQUISITE_OF",
+      "locator": "doc_ce7e072d__Attention_Is_All_You_Need.pdf::Attention Is All You Need::4 Why Self-Attention"
+    },
+    {
+      "source": "Self-Attention",
+      "target": "Convolutional Layer",
+      "relation": "VERSUS",
+      "locator": "doc_ce7e072d__Attention_Is_All_You_Need.pdf::Attention Is All You Need::4 Why Self-Attention"
+    },
+    {
+      "source": "recurrent network layer",
+      "target": "Convolutional Layer",
+      "relation": "VERSUS",
+      "locator": "doc_ce7e072d__Attention_Is_All_You_Need.pdf::Attention Is All You Need::4 Why Self-Attention"
+    },
+    {
+      "source": "Adam Optimizer",
+      "target": "Learning Rate Schedule",
+      "relation": "APPLIED_IN",
+      "locator": "doc_ce7e072d__Attention_Is_All_You_Need.pdf::5 Training::5.1 Training Data and Batching"
+    },
+    {
+      "source": "Byte-Pair Encoding",
+      "target": "Training Data",
+      "relation": "EXEMPLIFIES",
+      "locator": "doc_ce7e072d__Attention_Is_All_You_Need.pdf::5 Training::5.1 Training Data and Batching"
+    },
+    {
+      "source": "Word-Piece",
+      "target": "Training Data",
+      "relation": "EXEMPLIFIES",
+      "locator": "doc_ce7e072d__Attention_Is_All_You_Need.pdf::5 Training::5.1 Training Data and Batching"
+    },
+    {
+      "source": "Training Data",
+      "target": "Adam Optimizer",
+      "relation": "APPLIED_IN",
+      "locator": "doc_ce7e072d__Attention_Is_All_You_Need.pdf::5 Training::5.2 Hardware and Schedule"
+    },
+    {
+      "source": "NVIDIA P100 GPUs",
+      "target": "Training Data",
+      "relation": "APPLIED_IN",
+      "locator": "doc_ce7e072d__Attention_Is_All_You_Need.pdf::5 Training::5.2 Hardware and Schedule"
+    },
+    {
+      "source": "Adam Optimizer",
+      "target": "Training Schedule",
+      "relation": "PREREQUISITE_OF",
+      "locator": "doc_ce7e072d__Attention_Is_All_You_Need.pdf::5 Training::5.4 Regularization"
+    },
+    {
+      "source": "Residual Dropout",
+      "target": "Regularization",
+      "relation": "PART_OF",
+      "locator": "doc_ce7e072d__Attention_Is_All_You_Need.pdf::5 Training::5.4 Regularization"
+    },
+    {
+      "source": "Label smoothing regularization",
+      "target": "Regularization",
+      "relation": "PART_OF",
+      "locator": "doc_ce7e072d__Attention_Is_All_You_Need.pdf::5 Training::5.4 Regularization"
+    },
+    {
+      "source": "Transformer (big)",
+      "target": "Transformer (base model)",
+      "relation": "VERSUS",
+      "locator": "doc_ce7e072d__Attention_Is_All_You_Need.pdf::6 Results::6.1 Machine Translation"
+    },
+    {
+      "source": "Transformer (big)",
+      "target": "BLEU Score",
+      "relation": "EXEMPLIFIES",
+      "locator": "doc_ce7e072d__Attention_Is_All_You_Need.pdf::6 Results::6.1 Machine Translation"
+    },
+    {
+      "source": "Label Smoothing",
+      "target": "Transformer (big)",
+      "relation": "APPLIED_IN",
+      "locator": "doc_ce7e072d__Attention_Is_All_You_Need.pdf::6 Results::6.1 Machine Translation"
+    },
+    {
+      "source": "Residual Dropout",
+      "target": "Transformer (base model)",
+      "relation": "APPLIED_IN",
+      "locator": "doc_ce7e072d__Attention_Is_All_You_Need.pdf::6 Results::6.1 Machine Translation"
+    },
+    {
+      "source": "Transformer Architecture",
+      "target": "BLEU Score",
+      "relation": "EXEMPLIFIES",
+      "locator": "doc_ce7e072d__Attention_Is_All_You_Need.pdf::6 Results::6.2 Model Variations"
+    },
+    {
+      "source": "Model Variations",
+      "target": "Transformer Architecture",
+      "relation": "PREREQUISITE_OF",
+      "locator": "doc_ce7e072d__Attention_Is_All_You_Need.pdf::6 Results::6.2 Model Variations"
+    },
+    {
+      "source": "Attention Heads",
+      "target": "Transformer Architecture",
+      "relation": "PART_OF",
+      "locator": "doc_ce7e072d__Attention_Is_All_You_Need.pdf::6 Results::6.2 Model Variations"
+    },
+    {
+      "source": "Attention Key Size",
+      "target": "Transformer Architecture",
+      "relation": "PART_OF",
+      "locator": "doc_ce7e072d__Attention_Is_All_You_Need.pdf::6 Results::6.2 Model Variations"
+    },
+    {
+      "source": "Learned Positional Embeddings",
+      "target": "Transformer Architecture",
+      "relation": "VERSUS",
+      "locator": "doc_ce7e072d__Attention_Is_All_You_Need.pdf::6 Results::6.2 Model Variations"
+    },
+    {
+      "source": "Transformer Architecture",
+      "target": "English Constituency Parsing",
+      "relation": "APPLIED_IN",
+      "locator": "doc_ce7e072d__Attention_Is_All_You_Need.pdf::6 Results::6.2 Model Variations"
+    },
+    {
+      "source": "Transformer Model",
+      "target": "English Constituency Parsing",
+      "relation": "APPLIED_IN",
+      "locator": "doc_ce7e072d__Attention_Is_All_You_Need.pdf::6 Results::6.3 English Constituency Parsing"
+    },
+    {
+      "source": "Transformer Model",
+      "target": "BerkeleyParser",
+      "relation": "VERSUS",
+      "locator": "doc_ce7e072d__Attention_Is_All_You_Need.pdf::6 Results::6.3 English Constituency Parsing"
+    },
+    {
+      "source": "Transformer Model",
+      "target": "Recurrent Neural Network Grammar",
+      "relation": "VERSUS",
+      "locator": "doc_ce7e072d__Attention_Is_All_You_Need.pdf::6 Results::6.3 English Constituency Parsing"
+    },
+    {
+      "source": "Learned Positional Embeddings",
+      "target": "Transformer Model",
+      "relation": "PART_OF",
+      "locator": "doc_ce7e072d__Attention_Is_All_You_Need.pdf::6 Results::6.3 English Constituency Parsing"
+    },
+    {
+      "source": "Intra-attention",
+      "target": "Transformer Model",
+      "relation": "PART_OF",
+      "locator": "doc_ce7e072d__Attention_Is_All_You_Need.pdf::Attention Is All You Need::7 Conclusion"
+    },
+    {
+      "source": "Attention Heads",
+      "target": "Encoder Self-Attention",
+      "relation": "PART_OF",
+      "locator": "doc_ce7e072d__Attention_Is_All_You_Need.pdf::Attention Is All You Need::7 Conclusion"
+    },
+    {
+      "source": "Attention Heads",
+      "target": "Anaphora Resolution",
+      "relation": "APPLIED_IN",
+      "locator": "doc_ce7e072d__Attention_Is_All_You_Need.pdf::Attention Is All You Need::7 Conclusion"
+    },
+    {
+      "source": "Scaled Dot-Product Attention",
+      "target": "Softmax function",
+      "relation": "APPLIED_IN",
+      "locator": "doc_b3cdaa27__Transformer_Attention_Exercises.md::Practice Worksheet: Scaled Dot-Product & Multi-Head Attention::3.2 Attention — Variance Proof & Dimensionality Drill"
+    },
+    {
+      "source": "Query",
+      "target": "Scaled Dot-Product Attention",
+      "relation": "PREREQUISITE_OF",
+      "locator": "doc_b3cdaa27__Transformer_Attention_Exercises.md::Practice Worksheet: Scaled Dot-Product & Multi-Head Attention::3.2 Attention — Variance Proof & Dimensionality Drill"
+    },
+    {
+      "source": "Key",
+      "target": "Scaled Dot-Product Attention",
+      "relation": "PREREQUISITE_OF",
+      "locator": "doc_b3cdaa27__Transformer_Attention_Exercises.md::Practice Worksheet: Scaled Dot-Product & Multi-Head Attention::3.2 Attention — Variance Proof & Dimensionality Drill"
+    },
+    {
+      "source": "Value",
+      "target": "Scaled Dot-Product Attention",
+      "relation": "PREREQUISITE_OF",
+      "locator": "doc_b3cdaa27__Transformer_Attention_Exercises.md::Practice Worksheet: Scaled Dot-Product & Multi-Head Attention::3.2 Attention — Variance Proof & Dimensionality Drill"
+    }
+  ],
+  "tocs": {
+    "doc_ce7e072d__Attention_Is_All_You_Need.pdf": {
+      "Attention Is All You Need": [
+        "Preamble & Overview",
+        "1 Introduction",
+        "2 Background",
+        "4 Why Self-Attention",
+        "7 Conclusion"
+      ],
+      "3 Model Architecture": [
+        "3.1 Encoder and Decoder Stacks",
+        "3.2 Attention",
+        "3.3 Position-wise Feed-Forward Networks",
+        "3.4 Embeddings and Softmax",
+        "3.5 Positional Encoding"
+      ],
+      "5 Training": [
+        "5.1 Training Data and Batching",
+        "5.2 Hardware and Schedule",
+        "5.3 Optimizer",
+        "5.4 Regularization"
+      ],
+      "6 Results": [
+        "6.1 Machine Translation",
+        "6.2 Model Variations",
+        "6.3 English Constituency Parsing"
+      ]
+    },
+    "doc_b3cdaa27__Transformer_Attention_Exercises.md": {
+      "Practice Worksheet: Scaled Dot-Product & Multi-Head Attention": [
+        "3.2 Attention — Variance Proof & Dimensionality Drill"
+      ]
+    }
+  },
+  "learned": {},
+  "misconceptions": {},
+  "fsrs": {},
+  "sessions": {},
+  "turns": {},
+  "profiles": {},
+  "handovers": {},
+  "bridges": {},
+  "courses": {
+    "course_8cce9652": {
+      "course_id": "course_8cce9652",
+      "title": "Transformer — Attention Is All You Need",
+      "description": "Original NIPS 2017 Transformer paper (Vaswani et al.) unified with a hands-on Scaled Dot-Product & Multi-Head Attention worksheet.",
+      "documents": [
+        {
+          "doc_id": "doc_ce7e072d__Attention_Is_All_You_Need.pdf",
+          "display_name": "Attention Is All You Need (Paper PDF)",
+          "original_filename": "Attention_Is_All_You_Need.pdf",
+          "added_at": 1796056756535
+        },
+        {
+          "doc_id": "doc_b3cdaa27__Transformer_Attention_Exercises.md",
+          "display_name": "Attention Practice Worksheet (MD)",
+          "original_filename": "Transformer_Attention_Exercises.md",
+          "added_at": 1796062852390
+        }
+      ],
+      "created_at": 1796056756521,
+      "updated_at": 1796398576813,
+      "syllabus": {
+        "course_id": "course_8cce9652",
+        "virtual_file_name": "course::course_8cce9652",
+        "version": 2,
+        "fingerprint": "93cd9f1ec0d0",
+        "polished_fingerprint": "",
+        "table_of_contents": {
+          "Attention Is All You Need": [
+            "Preamble & Overview",
+            "Introduction",
+            "Background"
+          ],
+          "3 Model Architecture": [
+            "Encoder and Decoder Stacks",
+            "Attention",
+            "Position-wise Feed-Forward Networks",
+            "Embeddings and Softmax",
+            "Positional Encoding"
+          ],
+          "4 Why Self-Attention": [
+            "Why Self-Attention"
+          ],
+          "5 Training": [
+            "Training Data and Batching",
+            "Hardware and Schedule",
+            "Optimizer",
+            "Regularization"
+          ],
+          "6 Results": [
+            "Machine Translation",
+            "Model Variations",
+            "English Constituency Parsing"
+          ],
+          "7 Conclusion": [
+            "Conclusion"
+          ]
+        },
+        "units": [
+          {
+            "unit_id": "unit_562c8295",
+            "title": "Preamble & Overview",
+            "chapter": "Attention Is All You Need",
+            "source_slices": [
+              {
+                "doc_id": "doc_ce7e072d__Attention_Is_All_You_Need.pdf",
+                "display_name": "Attention Is All You Need (Paper PDF)",
+                "section": "Preamble & Overview",
+                "role": "skeleton",
+                "doc_order": 0,
+                "seq_id": 0,
+                "rel_pos": 0.0,
+                "start_page": 1,
+                "end_page": 1,
+                "main_entities": [
+                  "Transformer Architecture",
+                  "Attention Mechanism",
+                  "Encoder-Decoder Architecture",
+                  "Recurrent Neural Network",
+                  "Convolutional Neural Network",
+                  "Sequence Transduction Model"
+                ],
+                "ingestion_status": "ready",
+                "is_supplementary_new": false
+              }
+            ],
+            "has_new_supplement": false,
+            "seq_id": 0
+          },
+          {
+            "unit_id": "unit_966541ed",
+            "title": "Introduction",
+            "chapter": "Attention Is All You Need",
+            "source_slices": [
+              {
+                "doc_id": "doc_ce7e072d__Attention_Is_All_You_Need.pdf",
+                "display_name": "Attention Is All You Need (Paper PDF)",
+                "section": "1 Introduction",
+                "role": "deep_theory",
+                "doc_order": 0,
+                "seq_id": 1,
+                "rel_pos": 0.058823529411764705,
+                "start_page": 2,
+                "end_page": 2,
+                "main_entities": [
+                  "Recurrent Neural Network",
+                  "Long Short-Term Memory",
+                  "Gated Recurrent Network",
+                  "Attention Mechanism",
+                  "Transformer Architecture",
+                  "Encoder-Decoder Architecture"
+                ],
+                "ingestion_status": "ready",
+                "is_supplementary_new": false
+              }
+            ],
+            "has_new_supplement": false,
+            "seq_id": 1
+          },
+          {
+            "unit_id": "unit_6dd4d60a",
+            "title": "Background",
+            "chapter": "Attention Is All You Need",
+            "source_slices": [
+              {
+                "doc_id": "doc_ce7e072d__Attention_Is_All_You_Need.pdf",
+                "display_name": "Attention Is All You Need (Paper PDF)",
+                "section": "2 Background",
+                "role": "deep_theory",
+                "doc_order": 0,
+                "seq_id": 2,
+                "rel_pos": 0.11764705882352941,
+                "start_page": 2,
+                "end_page": 2,
+                "main_entities": [
+                  "Recurrent Neural Network",
+                  "Transformer Architecture",
+                  "Attention Mechanism",
+                  "Intra-attention",
+                  "Encoder-Decoder Architecture"
+                ],
+                "ingestion_status": "ready",
+                "is_supplementary_new": false
+              }
+            ],
+            "has_new_supplement": false,
+            "seq_id": 2
+          },
+          {
+            "unit_id": "unit_881053d9",
+            "title": "Encoder and Decoder Stacks",
+            "chapter": "3 Model Architecture",
+            "source_slices": [
+              {
+                "doc_id": "doc_ce7e072d__Attention_Is_All_You_Need.pdf",
+                "display_name": "Attention Is All You Need (Paper PDF)",
+                "section": "3.1 Encoder and Decoder Stacks",
+                "role": "deep_theory",
+                "doc_order": 0,
+                "seq_id": 3,
+                "rel_pos": 0.17647058823529413,
+                "start_page": 3,
+                "end_page": 3,
+                "main_entities": [
+                  "Encoder Stack",
+                  "Decoder Stack",
+                  "Multi-Head Attention",
+                  "Feed-Forward Network",
+                  "Residual Connection",
+                  "Layer Normalization",
+                  "Positional Encoding"
+                ],
+                "ingestion_status": "ready",
+                "is_supplementary_new": false
+              }
+            ],
+            "has_new_supplement": false,
+            "seq_id": 3
+          },
+          {
+            "unit_id": "unit_d42eb669",
+            "title": "Attention",
+            "chapter": "3 Model Architecture",
+            "source_slices": [
+              {
+                "doc_id": "doc_ce7e072d__Attention_Is_All_You_Need.pdf",
+                "display_name": "Attention Is All You Need (Paper PDF)",
+                "section": "3.2 Attention",
+                "role": "deep_theory",
+                "doc_order": 0,
+                "seq_id": 4,
+                "rel_pos": 0.23529411764705882,
+                "start_page": 3,
+                "end_page": 5,
+                "main_entities": [
+                  "Attention Mechanism",
+                  "Scaled Dot-Product Attention",
+                  "Multi-Head Attention",
+                  "Query",
+                  "Key",
+                  "Value"
+                ],
+                "ingestion_status": "ready",
+                "is_supplementary_new": false
+              },
+              {
+                "doc_id": "doc_b3cdaa27__Transformer_Attention_Exercises.md",
+                "display_name": "Attention Practice Worksheet (MD)",
+                "section": "3.2 Attention — Variance Proof & Dimensionality Drill",
+                "role": "practice",
+                "doc_order": 1,
+                "seq_id": 0,
+                "rel_pos": 0.0,
+                "start_page": null,
+                "end_page": null,
+                "main_entities": [
+                  "Scaled Dot-Product Attention",
+                  "Multi-Head Attention",
+                  "Softmax function"
+                ],
+                "ingestion_status": "ready",
+                "is_supplementary_new": true
+              }
+            ],
+            "has_new_supplement": true,
+            "seq_id": 4
+          },
+          {
+            "unit_id": "unit_c2d2e708",
+            "title": "Position-wise Feed-Forward Networks",
+            "chapter": "3 Model Architecture",
+            "source_slices": [
+              {
+                "doc_id": "doc_ce7e072d__Attention_Is_All_You_Need.pdf",
+                "display_name": "Attention Is All You Need (Paper PDF)",
+                "section": "3.3 Position-wise Feed-Forward Networks",
+                "role": "deep_theory",
+                "doc_order": 0,
+                "seq_id": 5,
+                "rel_pos": 0.29411764705882354,
+                "start_page": 5,
+                "end_page": 5,
+                "main_entities": [
+                  "Multi-Head Attention",
+                  "Position-wise Feed-Forward Networks",
+                  "Learned Embeddings",
+                  "Softmax function"
+                ],
+                "ingestion_status": "ready",
+                "is_supplementary_new": false
+              }
+            ],
+            "has_new_supplement": false,
+            "seq_id": 5
+          },
+          {
+            "unit_id": "unit_3d38ee11",
+            "title": "Embeddings and Softmax",
+            "chapter": "3 Model Architecture",
+            "source_slices": [
+              {
+                "doc_id": "doc_ce7e072d__Attention_Is_All_You_Need.pdf",
+                "display_name": "Attention Is All You Need (Paper PDF)",
+                "section": "3.4 Embeddings and Softmax",
+                "role": "deep_theory",
+                "doc_order": 0,
+                "seq_id": 6,
+                "rel_pos": 0.35294117647058826,
+                "start_page": 5,
+                "end_page": 5,
+                "main_entities": [
+                  "Multi-Head Attention",
+                  "Position-wise Feed-Forward Networks",
+                  "Learned Embeddings",
+                  "Softmax function",
+                  "Scaled Dot-Product Attention"
+                ],
+                "ingestion_status": "ready",
+                "is_supplementary_new": false
+              }
+            ],
+            "has_new_supplement": false,
+            "seq_id": 6
+          },
+          {
+            "unit_id": "unit_3eaaab50",
+            "title": "Positional Encoding",
+            "chapter": "3 Model Architecture",
+            "source_slices": [
+              {
+                "doc_id": "doc_ce7e072d__Attention_Is_All_You_Need.pdf",
+                "display_name": "Attention Is All You Need (Paper PDF)",
+                "section": "3.5 Positional Encoding",
+                "role": "deep_theory",
+                "doc_order": 0,
+                "seq_id": 7,
+                "rel_pos": 0.4117647058823529,
+                "start_page": 6,
+                "end_page": 6,
+                "main_entities": [
+                  "positional encodings",
+                  "sine and cosine positional encoding",
+                  "Learned Positional Embeddings",
+                  "Self-Attention",
+                  "recurrent network layer",
+                  "Convolutional Layer"
+                ],
+                "ingestion_status": "ready",
+                "is_supplementary_new": false
+              }
+            ],
+            "has_new_supplement": false,
+            "seq_id": 7
+          },
+          {
+            "unit_id": "unit_f85645f6",
+            "title": "Why Self-Attention",
+            "chapter": "4 Why Self-Attention",
+            "source_slices": [
+              {
+                "doc_id": "doc_ce7e072d__Attention_Is_All_You_Need.pdf",
+                "display_name": "Attention Is All You Need (Paper PDF)",
+                "section": "4 Why Self-Attention",
+                "role": "deep_theory",
+                "doc_order": 0,
+                "seq_id": 8,
+                "rel_pos": 0.47058823529411764,
+                "start_page": 6,
+                "end_page": 7,
+                "main_entities": [
+                  "positional encodings",
+                  "Self-Attention",
+                  "recurrent network layer",
+                  "Convolutional Layer",
+                  "Computational Complexity",
+                  "Maximum Path Length"
+                ],
+                "ingestion_status": "ready",
+                "is_supplementary_new": false
+              }
+            ],
+            "has_new_supplement": false,
+            "seq_id": 8
+          },
+          {
+            "unit_id": "unit_b2fefd3a",
+            "title": "Training Data and Batching",
+            "chapter": "5 Training",
+            "source_slices": [
+              {
+                "doc_id": "doc_ce7e072d__Attention_Is_All_You_Need.pdf",
+                "display_name": "Attention Is All You Need (Paper PDF)",
+                "section": "5.1 Training Data and Batching",
+                "role": "deep_theory",
+                "doc_order": 0,
+                "seq_id": 9,
+                "rel_pos": 0.5294117647058824,
+                "start_page": 7,
+                "end_page": 7,
+                "main_entities": [
+                  "Training Data",
+                  "Batching",
+                  "Optimizer",
+                  "Adam Optimizer",
+                  "Learning Rate Schedule",
+                  "Byte-Pair Encoding",
+                  "Word-Piece",
+                  "Regularization"
+                ],
+                "ingestion_status": "ready",
+                "is_supplementary_new": false
+              }
+            ],
+            "has_new_supplement": false,
+            "seq_id": 9
+          },
+          {
+            "unit_id": "unit_d0903dd9",
+            "title": "Hardware and Schedule",
+            "chapter": "5 Training",
+            "source_slices": [
+              {
+                "doc_id": "doc_ce7e072d__Attention_Is_All_You_Need.pdf",
+                "display_name": "Attention Is All You Need (Paper PDF)",
+                "section": "5.2 Hardware and Schedule",
+                "role": "deep_theory",
+                "doc_order": 0,
+                "seq_id": 10,
+                "rel_pos": 0.5882352941176471,
+                "start_page": 7,
+                "end_page": 7,
+                "main_entities": [
+                  "Training Data",
+                  "Batching",
+                  "NVIDIA P100 GPUs",
+                  "Schedule",
+                  "Adam Optimizer",
+                  "Regularization"
+                ],
+                "ingestion_status": "ready",
+                "is_supplementary_new": false
+              }
+            ],
+            "has_new_supplement": false,
+            "seq_id": 10
+          },
+          {
+            "unit_id": "unit_edb4c073",
+            "title": "Optimizer",
+            "chapter": "5 Training",
+            "source_slices": [
+              {
+                "doc_id": "doc_ce7e072d__Attention_Is_All_You_Need.pdf",
+                "display_name": "Attention Is All You Need (Paper PDF)",
+                "section": "5.3 Optimizer",
+                "role": "deep_theory",
+                "doc_order": 0,
+                "seq_id": 11,
+                "rel_pos": 0.6470588235294118,
+                "start_page": 7,
+                "end_page": 7,
+                "main_entities": [
+                  "Adam Optimizer",
+                  "Learning Rate Schedule",
+                  "Byte-Pair Encoding",
+                  "Word-Piece",
+                  "Separable Convolution"
+                ],
+                "ingestion_status": "ready",
+                "is_supplementary_new": false
+              }
+            ],
+            "has_new_supplement": false,
+            "seq_id": 11
+          },
+          {
+            "unit_id": "unit_0bf42a6b",
+            "title": "Regularization",
+            "chapter": "5 Training",
+            "source_slices": [
+              {
+                "doc_id": "doc_ce7e072d__Attention_Is_All_You_Need.pdf",
+                "display_name": "Attention Is All You Need (Paper PDF)",
+                "section": "5.4 Regularization",
+                "role": "deep_theory",
+                "doc_order": 0,
+                "seq_id": 12,
+                "rel_pos": 0.7058823529411765,
+                "start_page": 7,
+                "end_page": 8,
+                "main_entities": [
+                  "Adam Optimizer",
+                  "Residual Dropout",
+                  "Label smoothing regularization",
+                  "BLEU Score",
+                  "Beam Search",
+                  "Training Schedule"
+                ],
+                "ingestion_status": "ready",
+                "is_supplementary_new": false
+              }
+            ],
+            "has_new_supplement": false,
+            "seq_id": 12
+          },
+          {
+            "unit_id": "unit_5351c72e",
+            "title": "Machine Translation",
+            "chapter": "6 Results",
+            "source_slices": [
+              {
+                "doc_id": "doc_ce7e072d__Attention_Is_All_You_Need.pdf",
+                "display_name": "Attention Is All You Need (Paper PDF)",
+                "section": "6.1 Machine Translation",
+                "role": "deep_theory",
+                "doc_order": 0,
+                "seq_id": 13,
+                "rel_pos": 0.7647058823529411,
+                "start_page": 8,
+                "end_page": 8,
+                "main_entities": [
+                  "Transformer (big)",
+                  "Transformer (base model)",
+                  "BLEU Score",
+                  "Training Cost (FLOPs)",
+                  "Beam Search",
+                  "Label Smoothing",
+                  "Residual Dropout"
+                ],
+                "ingestion_status": "ready",
+                "is_supplementary_new": false
+              }
+            ],
+            "has_new_supplement": false,
+            "seq_id": 13
+          },
+          {
+            "unit_id": "unit_1d7e5dfe",
+            "title": "Model Variations",
+            "chapter": "6 Results",
+            "source_slices": [
+              {
+                "doc_id": "doc_ce7e072d__Attention_Is_All_You_Need.pdf",
+                "display_name": "Attention Is All You Need (Paper PDF)",
+                "section": "6.2 Model Variations",
+                "role": "deep_theory",
+                "doc_order": 0,
+                "seq_id": 14,
+                "rel_pos": 0.8235294117647058,
+                "start_page": 8,
+                "end_page": 9,
+                "main_entities": [
+                  "Transformer Architecture",
+                  "BLEU Score",
+                  "Model Variations",
+                  "Attention Heads",
+                  "Attention Key Size",
+                  "Dropout",
+                  "Learned Positional Embeddings",
+                  "English Constituency Parsing"
+                ],
+                "ingestion_status": "ready",
+                "is_supplementary_new": false
+              }
+            ],
+            "has_new_supplement": false,
+            "seq_id": 14
+          },
+          {
+            "unit_id": "unit_f3369d4c",
+            "title": "English Constituency Parsing",
+            "chapter": "6 Results",
+            "source_slices": [
+              {
+                "doc_id": "doc_ce7e072d__Attention_Is_All_You_Need.pdf",
+                "display_name": "Attention Is All You Need (Paper PDF)",
+                "section": "6.3 English Constituency Parsing",
+                "role": "deep_theory",
+                "doc_order": 0,
+                "seq_id": 15,
+                "rel_pos": 0.8823529411764706,
+                "start_page": 9,
+                "end_page": 10,
+                "main_entities": [
+                  "Transformer Model",
+                  "English Constituency Parsing",
+                  "Wall Street Journal",
+                  "Penn Treebank",
+                  "BerkeleyParser",
+                  "Recurrent Neural Network Grammar",
+                  "Learned Positional Embeddings"
+                ],
+                "ingestion_status": "ready",
+                "is_supplementary_new": false
+              }
+            ],
+            "has_new_supplement": false,
+            "seq_id": 15
+          },
+          {
+            "unit_id": "unit_8cf2a82d",
+            "title": "Conclusion",
+            "chapter": "7 Conclusion",
+            "source_slices": [
+              {
+                "doc_id": "doc_ce7e072d__Attention_Is_All_You_Need.pdf",
+                "display_name": "Attention Is All You Need (Paper PDF)",
+                "section": "7 Conclusion",
+                "role": "deep_theory",
+                "doc_order": 0,
+                "seq_id": 16,
+                "rel_pos": 0.9411764705882353,
+                "start_page": 10,
+                "end_page": 15,
+                "main_entities": [
+                  "Transformer Model",
+                  "Intra-attention",
+                  "English Constituency Parsing",
+                  "Sequence Transduction",
+                  "Multi-Head Attention",
+                  "Attention Heads",
+                  "Anaphora Resolution",
+                  "Encoder Self-Attention",
+                  "Long-Distance Dependency"
+                ],
+                "ingestion_status": "ready",
+                "is_supplementary_new": false
+              }
+            ],
+            "has_new_supplement": false,
+            "seq_id": 16
+          }
+        ],
+        "updated_at": 1796398576813
+      },
+      "project_suggestion_archive": {
+        "guest_01": {
+          "sug_course_8_genera_starter_b36a64": {
+            "suggestion_id": "sug_course_8_genera_starter_b36a64",
+            "title": "Cross-Chapter Knowledge Synthesis Map: 5 Training, 6 Results",
+            "summary": "Connect core concepts of Transformer — Attention Is All You Need into a structured cross-chapter synthesis map.",
+            "project_type": "Applied Concept Synthesis",
+            "discipline": "general",
+            "difficulty": "starter",
+            "deliverables": [
+              "Concept systems diagram",
+              "Per-chapter applied examples table",
+              "Key takeaways summary"
+            ],
+            "estimated_minutes": 75
+          },
+          "sug_course_8_genera_intermediate_fe26fe": {
+            "suggestion_id": "sug_course_8_genera_intermediate_fe26fe",
+            "title": "Applied Practical Case Study Dossier: 5 Training, 6 Results",
+            "summary": "Apply Transformer — Attention Is All You Need frameworks to analyze a multi-faceted real-world case study.",
+            "project_type": "Structured Case Brief",
+            "discipline": "general",
+            "difficulty": "intermediate",
+            "deliverables": [
+              "Case analysis report",
+              "Evaluation rubric matrix",
+              "Proposed solution diagram"
+            ],
+            "estimated_minutes": 120
+          },
+          "sug_course_8_genera_advanced_c4e356": {
+            "suggestion_id": "sug_course_8_genera_advanced_c4e356",
+            "title": "Full-Course Guided Mini-Capstone: 5 Training, 6 Results",
+            "summary": "Deliver an integrated capstone artifact threading together every chapter in Transformer — Attention Is All You Need.",
+            "project_type": "Guided Mini-Capstone",
+            "discipline": "general",
+            "difficulty": "advanced",
+            "deliverables": [
+              "Complete capstone deliverable",
+              "Explanatory documentation",
+              "Self-assessment checklist"
+            ],
+            "estimated_minutes": 180
+          }
+        }
+      },
+      "project_states": {}
+    }
+  }
+}
