@@ -117,7 +117,7 @@ class ProfessorAgent(BaseAgent):
             '- Flowchart: [[BOARD:{"op":"add_node","id":"n1","label":"Input","concept_id":"Input"}]] '
             '[[BOARD:{"op":"connect","from_id":"n1","to_id":"n2","label":"Linear"}]]\n'
             '- Dry-run table: [[BOARD:{"op":"trace_step","table_id":"t1","title":"Bảng chạy thử","headers":["t","w_t"],"row_values":["0","0.0"],"narration":"Khởi tạo ở t=0 với trọng số w_0=0."}]]\n'
-            '- Interactive Exercise on board: [[BOARD:{"op":"fill_blank","id":"ex_1","title":"Bài tập áp dụng","markdown":"Cho $A = \\\\begin{pmatrix}2&0\\\\\\\\0&5\\\\end{pmatrix}$, tìm trị riêng lớn nhất?","prompt_latex":"\\\\det(A-\\\\lambda I)=0 \\\\Rightarrow \\\\lambda_{max} = [?]","expected":"5","choices":["2","3","5"],"hint":"Định thức ma trận chéo bằng tích đường chéo."}]]\n'
+            '- Interactive Exercise on board: [[BOARD:{"op":"fill_blank","id":"ex_1","title":"Bài tập áp dụng","markdown":"Cho $A = \\\\begin{pmatrix}2&0\\\\\\\\0&5\\\\end{pmatrix}$, tìm trị riêng lớn nhất?","prompt_latex":"\\\\det(A-\\\\lambda I)=0 \\\\Rightarrow \\\\lambda_{max} = [?]","expected":"5","choices":["2","3","5"],"hint":"Định thức ma trận chéo bằng tích đường chéo."}]] (Put prose context in `"markdown"`; keep `"prompt_latex"` strictly a compact math expression containing `[?]`, NEVER a full prose sentence.)\n'
             '- Chalk emphasis / callout / strike: [[BOARD:{"op":"emphasize","target_id":"eq_2","style":"circle","color":"amber","label":"Mấu chốt"}]] '
             'or [[BOARD:{"op":"strike_out","target_id":"bad_1","reason":"Cần kiểm tra lại dấu"}]] '
             'or [[BOARD:{"op":"note","id":"tip_1","tone":"tip","text":"Ghi chú ngắn..."}]]\n'
@@ -263,8 +263,8 @@ class ProfessorAgent(BaseAgent):
             ex_title = tr(eff_lang, "Bài tập áp dụng", "Applied Exercise")
             exercise_side_rule = (
                 "- [BOARD EXERCISE REQUEST]: Emit an interactive exercise directly on the RIGHT board via "
-                f'[[BOARD:{{"op":"fill_blank","id":"ex_1","title":"{ex_title}","markdown":"<Problem + KaTeX data>",'
-                '"prompt_latex":"<Expression to fill = [?]>","expected":"<short answer>","choices":["...","...","..."],"hint":"<hint>"}]]. '
+                f'[[BOARD:{{"op":"fill_blank","id":"ex_1","title":"{ex_title}","markdown":"<1-2 sentence problem stem with $...$ math>",'
+                '"prompt_latex":"<PURE compact math formula ONLY with [?], NO prose sentences>","expected":"<short answer>","choices":["...","...","..."],"hint":"<hint>"}]]. '
                 "Do NOT dump the answer yet; in LEFT chat, write 1-2 encouraging sentences inviting the student to solve right on the board or reply in chat.\n"
                 if wants_ex
                 else ""
@@ -361,7 +361,7 @@ class ProfessorAgent(BaseAgent):
                 "walk through derivations or dry-run tables one line at a time, and give a relatable example whenever helpful.\n"
                 + (
                     '- Pause once after a digestible milestone with an inline Socratic checkpoint cue: '
-                    f'[[CHECKPOINT:{{"question":"<1-2 sentence {ckpt_lang_label} check question>","concept":"<target concept>","blank":{{"prompt_latex":"...","expected":"...","choices":["..."],"hint":"..."}}}}]] '
+                    f'[[CHECKPOINT:{{"question":"<1-2 sentence {ckpt_lang_label} check question>","concept":"<target concept>","blank":{{"markdown":"<1-sentence exercise stem with $...$ math>","prompt_latex":"<PURE compact math formula ONLY, e.g. O([?]) — NEVER a prose sentence>","expected":"...","choices":["..."],"hint":"..."}}}}]] '
                     '(when asking about a diagram/table region in a source page, you may also add `"visual_source":{"figure_id":"<optional>","page_number":1,"box_2d":[ymin,xmin,ymax,xmax],"reference_quote":"<exact quote from lesson>"}` inside CHECKPOINT)\n'
                     if interactive or is_intermediate_beat
                     else ""

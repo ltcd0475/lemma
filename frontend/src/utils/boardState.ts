@@ -98,7 +98,13 @@ export function appendLiveNarrationToBoard(
     const item = sheet.items[idx];
     const current = item.narration || "";
     if (current.length >= maxChars) return sheet;
-    const combined = `${current}${deltaText}`.replace(/^\s+/, "");
+    const sep =
+      current &&
+      /[.!?:;)]$/.test(current) &&
+      /^[A-Za-zÀ-ỹ0-9$\\]/.test(deltaText)
+        ? " "
+        : "";
+    const combined = `${current}${sep}${deltaText}`.replace(/^\s+/, "");
     const clipped = combined.length > maxChars ? `${combined.slice(0, maxChars - 3)}...` : combined;
     if (clipped === current) return sheet;
     changed = true;
@@ -242,11 +248,15 @@ export function applyBoardActionsClient(
 
     if (act.op === "emphasize" || act.op === "strike_out") {
       const tid = act.target_id || "";
+      let matchedSheet: BoardSheetItem = sheet;
       let matched = tid ? items.find((it) => it.id === tid) : undefined;
       if (!matched && tid) {
         for (const s of sheets) {
           matched = s.items.find((it) => it.id === tid);
-          if (matched) break;
+          if (matched) {
+            matchedSheet = s;
+            break;
+          }
         }
       }
       if (matched) {
@@ -272,6 +282,10 @@ export function applyBoardActionsClient(
           matched.filled_correct = true;
           if (act.label) {
             matched.filled_value = act.label;
+          }
+          if (tid) {
+            const staleIds = new Set([`remedy_${tid}`, `scaffold_${tid}`]);
+            matchedSheet.items = matchedSheet.items.filter((it) => !staleIds.has(it.id));
           }
         }
         continue;

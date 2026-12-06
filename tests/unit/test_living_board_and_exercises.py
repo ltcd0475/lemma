@@ -1,15 +1,20 @@
 """Unit tests for Phase 11 Living Line-by-Line Chalkboard & Interactive Board Exercises."""
 
+from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 from agents.professor_agent import ProfessorAgent
 from core.schemas import AgentTask, BlackboardState
+from database.semantic_dag import Neo4jManager
+from runtime.agent_runtime import MultiAgentRuntime
 from runtime.engine import SupportAgent
 from runtime.protocols import (
+    StreamingBeatExtractor,
     apply_board_actions,
     extract_professor_directives,
     has_exercise_intent,
     summarize_board_state_for_prompt,
+    wrap_bare_latex_in_prose,
 )
 
 
@@ -213,3 +218,165 @@ def test_professor_agent_stream_run_preserves_narration_and_no_duplicate_trace()
     assert board_items[1]["step_no"] == 2
     assert len(board_items[1]["rows"]) == 1
     assert len(final_res.message.metadata["board_actions"]) == 2
+
+
+def test_direct_blank_match_blocks_substrings_and_uncertainty():
+    assert MultiAgentRuntime._is_direct_blank_match("i dont know", "T", "O([?])") is False
+    assert MultiAgentRuntime._is_direct_blank_match("I don't know", "T", "O([?])") is False
+    assert MultiAgentRuntime._is_direct_blank_match("at", "Multi-Head Attention", "") is False
+    assert MultiAgentRuntime._is_direct_blank_match("a", "T", "O([?])") is False
+    assert MultiAgentRuntime._is_direct_blank_match("T", "T", "O([?])") is True
+    assert MultiAgentRuntime._is_direct_blank_match("O(T)", "T", "O([?])") is True
+    assert MultiAgentRuntime._is_direct_blank_match("$\\mathcal{O}(T)$", "T", "\\mathcal{O}([?])") is True
+
+
+def test_resume_learning_uncertainty_scaffolds_without_misconception_and_cleans_hint_on_solve():
+    gdb = Neo4jManager.__new__(Neo4jManager)
+    gdb.is_connected = False
+    gdb.driver = None
+    gdb.save_knowledge_graph(
+        nodes=[{"name": "Transformer Architecture", "name_vn": "Kiến trúc Transformer"}],
+        edges=[],
+        file_name="transformer.pdf",
+        chapter_name="Ch1",
+        section_title="Introduction",
+        main_entities=["Transformer Architecture"],
+    )
+
+    seen_eval_prompts: list[str] = []
+
+    class _BlankEvalLLM:
+        def invoke(self, prompt):
+            if isinstance(prompt, str) and "fill-in-the-blank" in prompt:
+                seen_eval_prompts.append(prompt)
+                return SimpleNamespace(
+                    content=(
+                        '{"understood": false, "feedback": "Think about the sequence length symbol in O([?]).",'
+                        ' "misconception": "Entered unrelated letter a", "evidence_quote": "a"}'
+                    )
+                )
+            return SimpleNamespace(
+                content="Great progress! Let's wrap up this section.[[LESSON_COMPLETE]]"
+            )
+
+    rt = MultiAgentRuntime(
+        llm_service=SimpleNamespace(chat_llm=_BlankEvalLLM(), llm=None),
+        graph_db=gdb,
+        critic_enabled=False,
+    )
+
+    pending_blank = {
+        "op": "fill_blank",
+        "id": "blank_step_1",
+        "markdown": "Compare sequential operations across sequence length $T$ in RNNs.",
+        "prompt_latex": "O([?])",
+        "expected": "T",
+        "choices": ["1", "T", "T^2"],
+        "hint": "Count how many sequential steps an RNN takes for a sequence of length T.",
+    }
+    init_board = apply_board_actions(None, [pending_blank], default_title="Introduction")
+    bb = BlackboardState(
+        user_id="u_demo",
+        target_file="transformer.pdf",
+        target_section="Introduction",
+        language="en",
+        macro_context="RNNs require O(T) sequential operations while self-attention uses O(1).",
+        artifacts={"board_state": init_board, "language": "en"},
+    )
+    rt._persist_checkpoint(
+        user_id="u_demo",
+        target_file="transformer.pdf",
+        target_section="Introduction",
+        step_data={"step_title": "Introduction", "main_entities": ["Transformer Architecture"]},
+        anchor_nodes=["Transformer Architecture"],
+        status="WAITING_SOCRATIC",
+        paused_agent="professor",
+        next_agent="professor",
+        paused_concept="Transformer Architecture",
+        question="Why are RNNs slower to train on GPUs than Transformers?",
+        next_step_idx=1,
+        total_steps=2,
+        blackboard=bb,
+        pending_blank=pending_blank,
+        session_id="sess_blank_1",
+    )
+
+    # Attempt 1: wrong letter 'a' -> Hint 1 pinned, stays at checkpoint, LLM receives blank prompt context
+    evts_1 = list(
+        rt.resume_learning(
+            user_id="u_demo",
+            target_file="transformer.pdf",
+            target_section="Introduction",
+            board_answer="a",
+            language="en",
+        )
+    )
+    assert any(e.get("type") == "socratic_checkpoint" for e in evts_1)
+    assert not any(e.get("type") == "final" for e in evts_1)
+    assert seen_eval_prompts and "O([?])" in seen_eval_prompts[0]
+    sess_1 = rt.get_active_session(
+        user_id="u_demo", target_file="transformer.pdf", target_section="Introduction"
+    )
+    items_1 = sess_1["board_state"]["sheets"][0]["items"]
+    assert any(it.get("id") == "remedy_blank_step_1" for it in items_1)
+
+    # Attempt 2: 'i dont know' -> MUST NOT mark Solved, MUST NOT advance, MUST scaffold without misconception
+    evts_2 = list(
+        rt.resume_learning(
+            user_id="u_demo",
+            target_file="transformer.pdf",
+            target_section="Introduction",
+            board_answer="i dont know",
+            language="en",
+        )
+    )
+    assert any(e.get("type") == "socratic_checkpoint" for e in evts_2)
+    assert not any(e.get("type") == "final" for e in evts_2)
+    sess_2 = rt.get_active_session(
+        user_id="u_demo", target_file="transformer.pdf", target_section="Introduction"
+    )
+    items_2 = sess_2["board_state"]["sheets"][0]["items"]
+    blank_2 = next(it for it in items_2 if it.get("id") == "blank_step_1")
+    assert blank_2.get("filled_correct") is not True
+    assert any(it.get("id") == "scaffold_blank_step_1" for it in items_2)
+    assert len(seen_eval_prompts) == 1  # uncertainty bypassed LLM evaluator
+
+    # Attempt 3: 'O(T)' -> Solved with canonical 'T' AND stale remedy_/scaffold_ cards cleaned up
+    evts_3 = list(
+        rt.resume_learning(
+            user_id="u_demo",
+            target_file="transformer.pdf",
+            target_section="Introduction",
+            board_answer="O(T)",
+            language="en",
+        )
+    )
+    ok_ev = next(
+        e for e in evts_3
+        if e.get("type") == "board_action"
+        and (e.get("board_action") or {}).get("op") == "emphasize"
+        and (e.get("board_action") or {}).get("color") == "emerald"
+    )
+    assert ok_ev["board_action"]["label"] == "T"
+    cleaned_items = ok_ev["board_state"]["sheets"][0]["items"]
+    solved_blank = next(it for it in cleaned_items if it.get("id") == "blank_step_1")
+    assert solved_blank["filled_correct"] is True
+    assert solved_blank["filled_value"] == "T"
+    assert not any(it.get("id") in {"remedy_blank_step_1", "scaffold_blank_step_1"} for it in cleaned_items)
+
+
+def test_streaming_narration_spacing_and_bare_sqrt_healing():
+    healed = wrap_bare_latex_in_prose("Dividing by sqrtd_k and sqrt{d_v} stabilizes variance.")
+    assert "$\\sqrt{d_k}$" in healed
+    assert "$\\sqrt{d_v}$" in healed
+
+    raw = (
+        '[[BOARD_START:{"title":"Attention"}]]\n'
+        '[[STEP:{"op":"write_eq","id":"eq_4","latex":"Q K^T","narration":"Computes scores simultaneously."}]]\n'
+        "The matrix product evaluates all pairs in parallel.\n"
+        '[[BOARD_END:{"takeaway":"Parallel attention"}]]'
+    )
+    ext = StreamingBeatExtractor()
+    events = ext.feed(raw) + ext.flush()
+    deltas = [ev["content"] for ev in events if ev.get("type") == "board_narration_delta" and ev.get("target_id") == "eq_4"]
+    assert deltas and deltas[0].startswith(" The matrix product")

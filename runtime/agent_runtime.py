@@ -1,5 +1,6 @@
 from concurrent.futures import ThreadPoolExecutor
 import json
+import re
 from typing import Any, Dict, Iterable, List, Literal, Optional, Sequence, Tuple
 import uuid
 
@@ -2732,22 +2733,56 @@ class MultiAgentRuntime:
         """Evaluate a Socratic/blank reply and return (understood, feedback, misconception, evidence_info)."""
         cleaned = student_reply.strip()
         lang = normalize_lang(getattr(blackboard, "language", None) or blackboard.artifacts.get("language") or "vi")
+        if is_uncertainty_reply(cleaned):
+            return (
+                False,
+                tr(
+                    lang,
+                    f"Không sao cả, mình cùng bóc tách từng bước để tìm câu trả lời cho **{paused_concept}** nhé.",
+                    f"No worries at all — let's break down **{paused_concept}** step by step.",
+                ),
+                "",
+                {
+                    "verified": False,
+                    "basis": "tentative",
+                    "is_uncertainty": True,
+                    "evidence_quote": "",
+                    "source": source_kind,
+                },
+            )
         chat_llm = getattr(self.llm_service, "chat_llm", None) if self.llm_service is not None else None
         if chat_llm is not None and callable(getattr(chat_llm, "invoke", None)):
             try:
-                fb_desc = (
-                    "concise constructive feedback in English (if incorrect, explain intuitively)"
-                    if lang == "en"
-                    else "nhận xét ngắn bằng tiếng Việt (nếu sai giải thích trực quan giúp gỡ rối)"
-                )
-                prompt = (
-                    "Evaluate the student's Socratic reply.\n"
-                    f"Concept: {paused_concept}\n"
-                    f"Question asked: {pending_question}\n"
-                    f"Lesson context: {(blackboard.micro_context or blackboard.macro_context)[:1000]}\n"
-                    f"Student answer: {cleaned}\n\n"
-                    f'Return strictly valid JSON: {{"understood": true/false, "feedback": "{fb_desc}", "misconception": "brief error description if understood=false else empty string", "evidence_quote": "exact verbatim substring copied from Student answer proving the misconception if understood=false, else empty string"}}'
-                )
+                if source_kind == "blank":
+                    fb_desc = (
+                        "1-2 sentence hint in English guiding the student toward the missing blank symbol/expression without spoiling it (do NOT ask for a long essay)"
+                        if lang == "en"
+                        else "gợi ý ngắn 1-2 câu bằng tiếng Việt dẫn tới ký hiệu/biểu thức cần điền vào ô trống mà không lộ đáp án (không yêu cầu viết đoạn văn dài)"
+                    )
+                    prompt = (
+                        "Evaluate the student's short fill-in-the-blank entry on the chalkboard.\n"
+                        f"Target blank value: {paused_concept}\n"
+                        f"Blank exercise prompt: {pending_question}\n"
+                        f"Lesson context: {(blackboard.micro_context or blackboard.macro_context)[:1000]}\n"
+                        f"Student answer: {cleaned}\n\n"
+                        "Set understood=true ONLY if Student answer is mathematically or conceptually equivalent to Target blank value "
+                        "(do NOT pass unrelated letters, partial guesses, or 'I don't know').\n"
+                        f'Return strictly valid JSON: {{"understood": true/false, "feedback": "{fb_desc}", "misconception": "brief error description if understood=false else empty string", "evidence_quote": "exact verbatim substring copied from Student answer proving the misconception if understood=false, else empty string"}}'
+                    )
+                else:
+                    fb_desc = (
+                        "concise constructive feedback in English (if incorrect, explain intuitively)"
+                        if lang == "en"
+                        else "nhận xét ngắn bằng tiếng Việt (nếu sai giải thích trực quan giúp gỡ rối)"
+                    )
+                    prompt = (
+                        "Evaluate the student's Socratic reply.\n"
+                        f"Concept: {paused_concept}\n"
+                        f"Question asked: {pending_question}\n"
+                        f"Lesson context: {(blackboard.micro_context or blackboard.macro_context)[:1000]}\n"
+                        f"Student answer: {cleaned}\n\n"
+                        f'Return strictly valid JSON: {{"understood": true/false, "feedback": "{fb_desc}", "misconception": "brief error description if understood=false else empty string", "evidence_quote": "exact verbatim substring copied from Student answer proving the misconception if understood=false, else empty string"}}'
+                    )
                 raw = chat_llm.invoke(prompt)
                 raw_text = clean_think_tags(coerce_text_content(raw))
                 if "{" in raw_text:
@@ -2849,6 +2884,61 @@ class MultiAgentRuntime:
             source_kind="chat",
         )
         return understood, feedback, misconception
+
+    @staticmethod
+    def _is_direct_blank_match(ans_clean: str, expected: str, prompt_latex: str = "") -> bool:
+        """Strictly match a student's fill_blank answer against expected without substring false positives."""
+        ans_raw = (ans_clean or "").strip()
+        exp_raw = (expected or "").strip()
+        if not ans_raw or not exp_raw or is_uncertainty_reply(ans_raw):
+            return False
+
+        def _norm_blank_token(s: str) -> str:
+            t = s.strip().strip("$").strip()
+            t = t.replace("\\left", "").replace("\\right", "").strip()
+            if len(t) >= 2 and t.startswith("{") and t.endswith("}"):
+                depth = 0
+                balanced_outer = True
+                for i, ch in enumerate(t):
+                    if ch == "{":
+                        depth += 1
+                    elif ch == "}":
+                        depth -= 1
+                        if depth == 0 and i < len(t) - 1:
+                            balanced_outer = False
+                            break
+                if balanced_outer and depth == 0:
+                    t = t[1:-1].strip()
+            return re.sub(r"\s+", " ", t).strip()
+
+        norm_ans = _norm_blank_token(ans_raw)
+        norm_exp = _norm_blank_token(exp_raw)
+        if not norm_ans or not norm_exp:
+            return False
+        if norm_ans.casefold() == norm_exp.casefold():
+            return True
+
+        # Allow answering e.g. O(T) when prompt_latex has O([?]) and expected is T
+        m_wrap = re.search(
+            r"(\\?[A-Za-z]+(?:\{[A-Za-z]+\})?)\s*\(\s*(?:\[\?\]|\\text\{\[\?\]\})\s*\)",
+            prompt_latex or "",
+        )
+        if m_wrap:
+            m_ans = re.match(r"^(\\?[A-Za-z]+(?:\{[A-Za-z]+\})?)\s*\((.+)\)$", norm_ans)
+            if m_ans:
+                def _clean_wrapper(w: str) -> str:
+                    w = re.sub(r"\\(?:mathcal|mathrm|mathbf|text)\{([^{}]+)\}", r"\1", w)
+                    return w.replace("\\", "").strip().casefold()
+
+                if _clean_wrapper(m_ans.group(1)) == _clean_wrapper(m_wrap.group(1)):
+                    inner_ans = _norm_blank_token(m_ans.group(2))
+                    if inner_ans and (
+                        inner_ans.casefold() == norm_exp.casefold()
+                        or check_math_equivalence(inner_ans, exp_raw)
+                    ):
+                        return True
+
+        return bool(check_math_equivalence(ans_raw, exp_raw))
 
     @staticmethod
     def _boxes_match(selected_box: Sequence[int | float], target_box: Sequence[int | float]) -> bool:
@@ -3117,6 +3207,7 @@ class MultiAgentRuntime:
                     {
                         "op": "fill_blank",
                         "id": f"blank_step_{next_beat_idx}",
+                        "markdown": str(rb.get("markdown") or rb.get("text") or rb.get("question") or "").strip(),
                         "prompt_latex": str(rb.get("prompt_latex") or f"\\text{{{paused_concept[:36]}: }} \\; [?]"),
                         "blank_placeholder": str(rb.get("blank_placeholder") or "[?]"),
                         "expected": str(rb.get("expected") or paused_concept),
@@ -3850,17 +3941,26 @@ class MultiAgentRuntime:
                 ans_clean = board_answer.strip()
                 expected = str(pending_blank.get("expected") or paused_concept).strip()
                 choices = [str(c) for c in (pending_blank.get("choices") or [])]
-                direct_match = bool(
-                    expected
-                    and (
-                        ans_clean.lower() == expected.lower()
-                        or check_math_equivalence(ans_clean, expected)
-                        or (len(ans_clean) >= 2 and ans_clean.lower() in expected.lower())
-                        or expected.lower() in ans_clean.lower()
-                    )
-                )
+                prompt_latex = str(pending_blank.get("prompt_latex") or "").strip()
                 blank_id = str(pending_blank.get("id") or f"blank_step_{current_idx}")
-                if direct_match:
+                is_uncertain_blank = is_uncertainty_reply(ans_clean)
+                if is_uncertain_blank:
+                    understood = False
+                    misconception = ""
+                    eval_evidence = {
+                        "verified": False,
+                        "basis": "tentative",
+                        "is_uncertainty": True,
+                        "evidence_quote": "",
+                        "source": "blank",
+                    }
+                    hint_seed = str(pending_blank.get("hint") or "").strip()
+                    feedback = hint_seed or tr(
+                        lang,
+                        f"Mình tách nhỏ công thức ngay trước ô trống để tìm đại lượng liên quan tới **{paused_concept}** nhé.",
+                        f"Let's inspect the step right above the blank to isolate the missing term for **{paused_concept}**.",
+                    )
+                elif self._is_direct_blank_match(ans_clean, expected, prompt_latex):
                     understood = True
                     misconception = ""
                     feedback = tr(
@@ -3892,9 +3992,22 @@ class MultiAgentRuntime:
                             )
                         )
                     else:
+                        blank_stem = " | ".join(
+                            part
+                            for part in (
+                                str(pending_blank.get("markdown") or pending_blank.get("text") or "").strip(),
+                                prompt_latex,
+                            )
+                            if part
+                        )
+                        blank_question_ctx = (
+                            f"{blank_stem} (Expected value for [?]: {expected})"
+                            if blank_stem
+                            else str(session.get("pending_question", ""))
+                        )
                         understood, feedback, misconception, eval_evidence = self._evaluate_socratic_reply_grounded(
                             student_reply=ans_clean,
-                            pending_question=str(session.get("pending_question", "")),
+                            pending_question=blank_question_ctx,
                             paused_concept=expected,
                             blackboard=blackboard,
                             source_kind="blank",
@@ -3909,7 +4022,7 @@ class MultiAgentRuntime:
                             "target_id": blank_id,
                             "style": "circle",
                             "color": "emerald",
-                            "label": ans_clean,
+                            "label": expected or ans_clean,
                         },
                         idx=91,
                     )
@@ -3918,41 +4031,51 @@ class MultiAgentRuntime:
                         blackboard.artifacts["board_state"] = updated_board
                         yield {"type": "board_action", "agent": "professor", "board_action": ok_act, "board_state": updated_board}
                 else:
-                    wrong_attempts = int(blackboard.artifacts.get("checkpoint_wrong_attempts", 0) or 0) + 1
+                    prev_wrong = int(blackboard.artifacts.get("checkpoint_wrong_attempts", 0) or 0)
+                    is_uncertain_ev = bool(eval_evidence.get("is_uncertainty"))
+                    wrong_attempts = (2 if prev_wrong < 2 else prev_wrong + 1) if is_uncertain_ev else (prev_wrong + 1)
                     blackboard.artifacts["checkpoint_wrong_attempts"] = wrong_attempts
-                    if paused_concept and self.graph_db is not None and eval_evidence.get("verified"):
-                        persist_verified_misconception(
-                            self.graph_db,
-                            paused_concept,
-                            misconception,
-                            user_id=user_id,
-                            evidence_quote=str(eval_evidence.get("evidence_quote") or ""),
-                            source=str(eval_evidence.get("source") or "blank"),
-                        )
+                    if not is_uncertain_ev:
+                        if paused_concept and self.graph_db is not None and eval_evidence.get("verified"):
+                            persist_verified_misconception(
+                                self.graph_db,
+                                paused_concept,
+                                misconception,
+                                user_id=user_id,
+                                evidence_quote=str(eval_evidence.get("evidence_quote") or ""),
+                                source=str(eval_evidence.get("source") or "blank"),
+                            )
 
-                    unresolved = [
-                        str(x).strip()
-                        for x in blackboard.artifacts.get("unresolved_misconceptions", [])
-                        if str(x).strip()
-                    ]
-                    if paused_concept and paused_concept not in unresolved:
-                        unresolved.append(paused_concept)
-                    blackboard.artifacts["unresolved_misconceptions"] = unresolved
+                        unresolved = [
+                            str(x).strip()
+                            for x in blackboard.artifacts.get("unresolved_misconceptions", [])
+                            if str(x).strip()
+                        ]
+                        if paused_concept and paused_concept not in unresolved:
+                            unresolved.append(paused_concept)
+                        blackboard.artifacts["unresolved_misconceptions"] = unresolved
 
                     if wrong_attempts < 3 and interactive_checkpoints:
-                        strike_reason = (
-                            tr(
+                        if is_uncertain_ev:
+                            strike_reason = tr(
                                 lang,
-                                f"Thử lần {wrong_attempts} — chưa chính xác, xem gợi ý bên dưới rồi điền lại nhé",
-                                f"Attempt {wrong_attempts} — not quite right, check the hint below and try again",
+                                "Đang mở gợi ý từng bước ngay bên dưới",
+                                "Opening step-by-step guidance below",
                             )
-                            if wrong_attempts == 1
-                            else tr(
-                                lang,
-                                "Chưa chính xác — Thầy đang mở phần bổ trợ ngay giúp em",
-                                "Not quite yet — opening a prerequisite side bridge to help",
+                        else:
+                            strike_reason = (
+                                tr(
+                                    lang,
+                                    f"Thử lần {wrong_attempts} — chưa chính xác, xem gợi ý bên dưới rồi điền lại nhé",
+                                    f"Attempt {wrong_attempts} — not quite right, check the hint below and try again",
+                                )
+                                if wrong_attempts == 1
+                                else tr(
+                                    lang,
+                                    "Chưa chính xác — Thầy đang mở phần bổ trợ ngay giúp em",
+                                    "Not quite yet — opening a prerequisite side bridge to help",
+                                )
                             )
-                        )
                         strike_act = normalize_board_action(
                             {
                                 "op": "strike_out",
@@ -4040,6 +4163,7 @@ class MultiAgentRuntime:
                             pending_blank=pending_blank,
                             session_id=str(session.get("session_id") or "") or None,
                             is_timer_trigger=False,
+                            guiding_hint=feedback,
                         )
                         return
 
@@ -4091,6 +4215,38 @@ class MultiAgentRuntime:
                     blackboard=blackboard,
                     source_kind="chat",
                 )
+                if not understood and eval_evidence.get("is_uncertainty") and interactive_checkpoints:
+                    prev_wrong = int(blackboard.artifacts.get("checkpoint_wrong_attempts", 0) or 0)
+                    if prev_wrong < 2:
+                        blackboard.artifacts["checkpoint_wrong_attempts"] = 2
+                        blank_id_chat = (
+                            str(pending_blank.get("id") or f"blank_step_{current_idx}")
+                            if isinstance(pending_blank, dict)
+                            else ""
+                        )
+                        hint_chat = (
+                            str(pending_blank.get("hint") or "").strip()
+                            if isinstance(pending_blank, dict)
+                            else ""
+                        ) or feedback
+                        yield from self._run_auto_gap_scaffold(
+                            user_id=user_id,
+                            target_file=target_file,
+                            target_section=target_section,
+                            step_data=step_data,
+                            anchor_nodes=anchor_nodes,
+                            paused_concept=paused_concept,
+                            blank_id=blank_id_chat,
+                            blackboard=blackboard,
+                            current_idx=current_idx,
+                            total_steps=total_steps,
+                            pending_blank=pending_blank if isinstance(pending_blank, dict) else None,
+                            session_id=str(session.get("session_id") or "") or None,
+                            is_timer_trigger=False,
+                            guiding_hint=hint_chat,
+                        )
+                        return
+                    blackboard.artifacts["checkpoint_wrong_attempts"] = 0
                 if understood and visual_match is True and target_figure_id and target_box:
                     ok_vis = {
                         "action": "spotlight",
@@ -4151,24 +4307,44 @@ class MultiAgentRuntime:
                         ),
                     }
             else:
-                if paused_concept and paused_concept not in unresolved:
-                    unresolved.append(paused_concept)
-                blackboard.artifacts["unresolved_misconceptions"] = unresolved
-                if paused_concept and self.graph_db is not None and eval_evidence.get("verified"):
-                    persist_verified_misconception(
-                        self.graph_db,
-                        paused_concept,
-                        misconception,
-                        user_id=user_id,
-                        evidence_quote=str(eval_evidence.get("evidence_quote") or ""),
-                        source=str(eval_evidence.get("source") or "chat"),
-                    )
+                is_uncertain_final = bool(eval_evidence.get("is_uncertainty"))
+                if not is_uncertain_final:
+                    if paused_concept and paused_concept not in unresolved:
+                        unresolved.append(paused_concept)
+                    blackboard.artifacts["unresolved_misconceptions"] = unresolved
+                    if paused_concept and self.graph_db is not None and eval_evidence.get("verified"):
+                        persist_verified_misconception(
+                            self.graph_db,
+                            paused_concept,
+                            misconception,
+                            user_id=user_id,
+                            evidence_quote=str(eval_evidence.get("evidence_quote") or ""),
+                            source=str(eval_evidence.get("source") or "chat"),
+                        )
 
-                remediation_md = tr(
-                    lang,
-                    f"### 🎯 Gỡ rối tư duy ({paused_concept})\n\n{feedback}",
-                    f"### 🎯 Socratic Remediation ({paused_concept})\n\n{feedback}",
+                revealed_expected = (
+                    str(pending_blank.get("expected") or "").strip()
+                    if isinstance(pending_blank, dict)
+                    else ""
                 )
+                if is_uncertain_final and revealed_expected:
+                    remediation_md = tr(
+                        lang,
+                        f"### 💡 Giải thích đáp án ({paused_concept})\n\nĐáp án cần điền là **{revealed_expected}**. {feedback}",
+                        f"### 💡 Guided Solution ({paused_concept})\n\nThe expected answer is **{revealed_expected}**. {feedback}",
+                    )
+                    follow_up_hint = f" Briefly connect why '{revealed_expected}' completes the previous checkpoint on '{paused_concept}' before continuing."
+                else:
+                    remediation_md = tr(
+                        lang,
+                        f"### 🎯 Gỡ rối tư duy ({paused_concept})\n\n{feedback}",
+                        f"### 🎯 Socratic Remediation ({paused_concept})\n\n{feedback}",
+                    )
+                    follow_up_hint = (
+                        f" Briefly clarify '{paused_concept}' with a concrete intuition before continuing."
+                        if is_uncertain_final
+                        else f" Address learner misconception on '{paused_concept}': {misconception} (provide a clearer concrete example if helpful)."
+                    )
                 blackboard.agent_messages.append(
                     AgentMessage(
                         agent_name="remediation",
@@ -4186,7 +4362,6 @@ class MultiAgentRuntime:
                 )
                 if self.stream_agent_outputs:
                     yield {"type": "chunk", "agent": "remediation", "content": remediation_md}
-                follow_up_hint = f" Address learner misconception on '{paused_concept}': {misconception} (provide a clearer concrete example if helpful)."
 
         tail_hint = self._format_unspoken_tail_hint(blackboard, lang)
         if tail_hint:
@@ -4370,6 +4545,7 @@ class MultiAgentRuntime:
         pending_blank: Optional[Dict[str, Any]],
         session_id: Optional[str] = None,
         is_timer_trigger: bool = False,
+        guiding_hint: str = "",
     ) -> Iterable[Dict[str, Any]]:
         """Auto-diagnose prerequisite gap on 2nd failure or 35s idle and push side bridge or inline scaffold."""
         lang = normalize_lang(getattr(blackboard, "language", None) or blackboard.artifacts.get("language") or "vi")
@@ -4529,6 +4705,14 @@ class MultiAgentRuntime:
             return
 
         # Subcase 2B: Procedural inline scaffolding beneath the blank without spoiling expected answer
+        blank_hint = str((pending_blank or {}).get("hint") or "").strip() if isinstance(pending_blank, dict) else ""
+        detail_hint = str(guiding_hint or "").strip() or blank_hint
+        base_scaffold = tr(
+            lang,
+            f"Tách nhỏ bước giải cho **{paused_concept}**: đối chiếu lại biểu thức ngay trước ô trống và thay từng đại lượng đã biết.",
+            f"Break down **{paused_concept}**: look at the expression right above the blank and match each known quantity.",
+        )
+        scaffold_text = f"{detail_hint} {base_scaffold}".strip() if detail_hint and detail_hint != base_scaffold else base_scaffold
         scaffold_note = normalize_board_action(
             {
                 "op": "note",
@@ -4536,11 +4720,7 @@ class MultiAgentRuntime:
                 "insert_after": blank_id,
                 "tone": "bridge",
                 "title": tr(lang, "Bước gợi mở trung gian", "Intermediate Step Hint"),
-                "text": tr(
-                    lang,
-                    f"Tách nhỏ bước giải cho **{paused_concept}**: viết lại biểu thức điều kiện gốc ngay trước ô trống rồi thay từng đại lượng đã biết.",
-                    f"Break down **{paused_concept}**: rewrite the defining equation right before the blank, then substitute each known quantity.",
-                ),
+                "text": scaffold_text,
             },
             idx=96,
         )
@@ -4552,6 +4732,16 @@ class MultiAgentRuntime:
                 "agent": "remediation",
                 "board_action": scaffold_note,
                 "board_state": bs,
+            }
+        if self.stream_agent_outputs:
+            yield {
+                "type": "chunk",
+                "agent": "remediation",
+                "content": tr(
+                    lang,
+                    f"Không sao cả — Thầy vừa ghim **Bước gợi mở trung gian** ngay dưới ô trống trên bảng: {scaffold_text} Em thử điền lại nhé (hoặc nhắn thêm một lần nữa nếu muốn Thầy giải thích đáp án luôn).",
+                    f"No worries — I've pinned an **Intermediate Step Hint** right beneath the blank on the board: {scaffold_text} Give it a try (or reply 'I don't know' once more if you'd like me to walk through the answer).",
+                ),
             }
         ckpt_ev = self._persist_checkpoint(
             user_id=user_id,

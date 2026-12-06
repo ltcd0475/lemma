@@ -56,6 +56,7 @@ import {
   type PinToProjectBlockInput,
 } from "../../utils/stage2CourseState";
 import { truncateTelemetryText } from "../../utils/workspaceTelemetry";
+import { autoWrapBareLatex } from "../../utils/latexHeal";
 import type { GuidedStepperState } from "../../hooks/useGuidedStepper";
 import { FormattedContent } from "../common/FormattedContent";
 import { KatexMath } from "../common/KatexMath";
@@ -2580,11 +2581,44 @@ export const ChalkboardScratchpad: React.FC<ChalkboardScratchpadProps> = ({
                       </div>
                     )}
 
-                    {item.prompt_latex && (
-                      <div className="p-3 rounded-xl bg-[var(--surface-elevated)] text-center text-[var(--ink-primary)]">
-                        <KatexMath tex={item.prompt_latex} displayMode />
-                      </div>
-                    )}
+                    {item.prompt_latex && (() => {
+                      const rawPromptTex = item.prompt_latex.trim();
+                      const hasLongTextCmd = /\\text\{[^{}]{24,}\}/.test(rawPromptTex);
+                      const strippedWords = rawPromptTex
+                        .replace(/\\[A-Za-z]+/g, " ")
+                        .replace(/\[\?\]/g, " ")
+                        .replace(/[^A-Za-zÀ-ỹ\s]/g, " ")
+                        .trim()
+                        .split(/\s+/)
+                        .filter((w) => w.length >= 2);
+                      const isProseMixed =
+                        rawPromptTex.includes("$") ||
+                        hasLongTextCmd ||
+                        strippedWords.length >= 4;
+
+                      if (isProseMixed) {
+                        if (rawPromptTex === exerciseBody.trim()) return null;
+                        let mdPrompt = rawPromptTex.replace(/\\text\{([^{}]*)\}/g, "$1");
+                        if (!mdPrompt.includes("$")) {
+                          mdPrompt = mdPrompt.replace(
+                            /(?<!\$)(\\mathcal\{O\}\([^()\n]+\)|\bO\([^()\n]+\))/g,
+                            (_m, g1: string) => `$${g1}$`
+                          );
+                        }
+                        mdPrompt = autoWrapBareLatex(mdPrompt);
+                        return (
+                          <div className="p-3 rounded-xl bg-[var(--surface-elevated)] text-xs text-[var(--ink-primary)] leading-relaxed break-words">
+                            <FormattedContent content={mdPrompt} />
+                          </div>
+                        );
+                      }
+
+                      return (
+                        <div className="p-3 rounded-xl bg-[var(--surface-elevated)] text-center text-[var(--ink-primary)] overflow-x-auto max-w-full">
+                          <KatexMath tex={rawPromptTex} displayMode />
+                        </div>
+                      );
+                    })()}
 
                     {item.hint && !item.filled_correct && (
                       <p className="text-xs text-[var(--accent-ink)]">

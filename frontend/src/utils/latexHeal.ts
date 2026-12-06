@@ -4,6 +4,8 @@ const SUB_SUP = `(?:${BRACE3}|_[a-zA-Z0-9]+|_${BRACE3}|\\^[a-zA-Z0-9]+|\\^${BRAC
 const BARE_LATEX_SEG_SPLIT =
   /(\$\$[\s\S]*?\$\$|\$[^$\n]+\$|`[^`]+`|\[[^\]]+\]\(board:[^)]+\)|\[\[REF:[a-zA-Z0-9_:-]+\]\])/g;
 const BARE_LATEX_PAREN_RE = /\(([^()\n]*\\[a-zA-Z]{2,}[^()\n]*)\)/g;
+const BARE_SQRT_BRACE_RE = /(?<![\\$A-Za-z])sqrt\{([^{}\n]+)\}/g;
+const BARE_SQRT_TOKEN_RE = /(?<![\\$A-Za-z])sqrt([A-Za-z](?:_[A-Za-z0-9{}]+|\^[A-Za-z0-9{}]+)+)\b/g;
 const BARE_LATEX_CMD_RE = new RegExp(
   `(?<![\\\\$a-zA-Z0-9])(\\\\(?:lambda|sigma|Sigma|Delta|Gamma|Omega|Theta|Phi|Psi|alpha|beta|gamma|delta|epsilon|varepsilon|theta|phi|psi|omega|mu|nu|rho|tau|pi|det|dim|rank|ker|tr|trace|diag|frac|dfrac|tfrac|sqrt|sum|prod|int|mathbf|mathrm|mathcal|mathbb|text|textbf|textit|vec|hat|bar|tilde|neq|ne|leq|le|geq|ge|approx|equiv|sim|cdot|times|pm|mp|infty|partial|nabla|forall|exists|in|notin|subset|subseteq|cup|cap|rightarrow|Rightarrow|implies|iff|to|leftarrow|Leftarrow|dots|cdots|ldots|softmax|log|exp|max|min)(?![a-zA-Z])${SUB_SUP}*)`,
   "g"
@@ -75,7 +77,7 @@ export function repairPureTex(tex: string): string {
 
 export function autoWrapBareLatex(raw: string): string {
   const healed = healLatexEscapes(raw || "");
-  if (!healed || !healed.includes("\\")) return healed;
+  if (!healed || (!healed.includes("\\") && !healed.includes("sqrt"))) return healed;
   const parts = healed.split(BARE_LATEX_SEG_SPLIT);
   const out: string[] = [];
   for (const seg of parts) {
@@ -90,7 +92,10 @@ export function autoWrapBareLatex(raw: string): string {
       out.push(seg);
       continue;
     }
-    const parenWrapped = seg.replace(BARE_LATEX_PAREN_RE, (_m, inner: string) => `$(${inner})$`);
+    const normSeg = seg
+      .replace(BARE_SQRT_BRACE_RE, (_m, inner: string) => `\\sqrt{${inner}}`)
+      .replace(BARE_SQRT_TOKEN_RE, (_m, inner: string) => `\\sqrt{${inner}}`);
+    const parenWrapped = normSeg.replace(BARE_LATEX_PAREN_RE, (_m, inner: string) => `$(${inner})$`);
     const subParts = parenWrapped.split(/(\$[^$\n]+\$)/g);
     let wrappedSeg = subParts
       .filter(Boolean)

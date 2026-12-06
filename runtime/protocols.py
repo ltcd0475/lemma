@@ -240,6 +240,8 @@ _LATEX_SUB_SUP = rf"(?:{_BRACE3}|_[a-zA-Z0-9]+|_{_BRACE3}|\^[a-zA-Z0-9]+|\^{_BRA
 
 _BARE_LATEX_SEG_SPLIT = re.compile(r"(\$\$[\s\S]*?\$\$|\$[^$\n]+\$|`[^`]+`|\[[^\]]+\]\(board:[^)]+\))")
 _BARE_LATEX_PAREN_RE = re.compile(r"\(([^()\n]*\\[a-zA-Z]{2,}[^()\n]*)\)")
+_BARE_SQRT_BRACE_RE = re.compile(r"(?<![\\$A-Za-z])sqrt\{([^{}\n]+)\}")
+_BARE_SQRT_TOKEN_RE = re.compile(r"(?<![\\$A-Za-z])sqrt([A-Za-z](?:_[A-Za-z0-9{}]+|\^[A-Za-z0-9{}]+)+)\b")
 _BARE_LATEX_CMD_RE = re.compile(
     rf"(?<![\\$a-zA-Z0-9])(\\(?:lambda|sigma|Sigma|Delta|Gamma|Omega|Theta|Phi|Psi|alpha|beta|gamma|delta|epsilon|varepsilon|theta|phi|psi|omega|mu|nu|rho|tau|pi|det|dim|rank|ker|tr|trace|diag|frac|dfrac|tfrac|sqrt|sum|prod|int|mathbf|mathrm|mathcal|mathbb|text|textbf|textit|vec|hat|bar|tilde|neq|ne|leq|le|geq|ge|approx|equiv|sim|cdot|times|pm|mp|infty|partial|nabla|forall|exists|in|notin|subset|subseteq|cup|cap|rightarrow|Rightarrow|implies|iff|to|leftarrow|Leftarrow|dots|cdots|ldots|softmax|log|exp|max|min)(?![a-zA-Z]){_LATEX_SUB_SUP}*)"
 )
@@ -248,7 +250,7 @@ _BARE_LATEX_CMD_RE = re.compile(
 def wrap_bare_latex_in_prose(text: Any) -> str:
     """Wrap bare LaTeX expressions (including nested braces & leading variables) in `$...$` without touching existing math/code."""
     src = heal_latex_escapes(coerce_text_content(text))
-    if not src or "\\" not in src:
+    if not src or ("\\" not in src and "sqrt" not in src):
         return src
     parts = _BARE_LATEX_SEG_SPLIT.split(src)
     rebuilt: List[str] = []
@@ -263,7 +265,9 @@ def wrap_bare_latex_in_prose(text: Any) -> str:
         ):
             rebuilt.append(seg)
             continue
-        wrapped = _BARE_LATEX_PAREN_RE.sub(r"$(\1)$", seg)
+        norm_seg = _BARE_SQRT_BRACE_RE.sub(r"\\sqrt{\1}", seg)
+        norm_seg = _BARE_SQRT_TOKEN_RE.sub(r"\\sqrt{\1}", norm_seg)
+        wrapped = _BARE_LATEX_PAREN_RE.sub(r"$(\1)$", norm_seg)
         sub_parts = re.split(r"(\$[^$\n]+\$)", wrapped)
         wrapped_seg = "".join(
             sub if (sub.startswith("$") and sub.endswith("$")) else _BARE_LATEX_CMD_RE.sub(r"$\1$", sub)
@@ -769,17 +773,17 @@ def normalize_board_action(raw: Any, idx: int = 1) -> Optional[Dict[str, Any]]:
             data[tex_field] = repaired_tex
 
     for prose_field in ("narration", "hint", "text", "markdown", "note", "reason"):
-        if data.get(prose_field) and "\\" in data[prose_field]:
+        if data.get(prose_field) and ("\\" in data[prose_field] or "sqrt" in data[prose_field]):
             data[prose_field] = wrap_bare_latex_in_prose(data[prose_field])
 
     if op == "pin_excerpt" and not data.get("markdown"):
         fallback_excerpt = data.get("text") or raw.get("quote")
         if fallback_excerpt:
             md_val = heal_latex_escapes(str(fallback_excerpt))
-            data["markdown"] = wrap_bare_latex_in_prose(md_val) if "\\" in md_val else md_val
+            data["markdown"] = wrap_bare_latex_in_prose(md_val) if ("\\" in md_val or "sqrt" in md_val) else md_val
     if op == "note" and not data.get("text") and raw.get("content"):
         txt_val = heal_latex_escapes(str(raw["content"]))
-        data["text"] = wrap_bare_latex_in_prose(txt_val) if "\\" in txt_val else txt_val
+        data["text"] = wrap_bare_latex_in_prose(txt_val) if ("\\" in txt_val or "sqrt" in txt_val) else txt_val
     if op == "plot_math":
         if not data.get("functions") and raw.get("fn"):
             expr_str = str(raw["fn"]).strip()
@@ -997,12 +1001,14 @@ def apply_board_actions(
         if op in {"emphasize", "strike_out"}:
             target_id = act.get("target_id") or ""
             matched = None
+            matched_sheet = sheet
             if target_id:
                 matched = next((it for it in items if it.get("id") == target_id), None)
                 if matched is None:
                     for s in sheets:
                         matched = next((it for it in s.get("items", []) if it.get("id") == target_id), None)
                         if matched is not None:
+                            matched_sheet = s
                             break
             if matched is not None:
                 ann_list = matched.setdefault("annotations", [])
@@ -1029,6 +1035,11 @@ def apply_board_actions(
                     matched["filled_correct"] = True
                     if act.get("label"):
                         matched["filled_value"] = act["label"]
+                    if target_id and isinstance(matched_sheet, dict):
+                        stale_ids = {f"remedy_{target_id}", f"scaffold_{target_id}"}
+                        matched_sheet["items"] = [
+                            it for it in matched_sheet.get("items", []) if it.get("id") not in stale_ids
+                        ]
                 continue
 
         if op == "pin_figure" and act.get("figure_id") and act.get("source_kind", "ai") != "student":
@@ -1240,6 +1251,7 @@ class StreamingBeatExtractor:
         self._active_board_step_id: str = ""
         self._pending_board_intro: str = ""
         self._started_step_ids: set[str] = set()
+        self._step_has_seed_narration: set[str] = set()
         self._discard_until_close: bool = False
 
     def _find_earliest_marker(self, start: int = 0) -> tuple[int, str]:
@@ -1317,6 +1329,8 @@ class StreamingBeatExtractor:
                 if not txt:
                     return []
                 self._started_step_ids.add(self._active_board_step_id)
+                if self._active_board_step_id in self._step_has_seed_narration:
+                    txt = " " + txt
             return [
                 {
                     "type": "board_narration_delta",
@@ -1340,6 +1354,7 @@ class StreamingBeatExtractor:
         self._active_board_step_id = ""
         self._pending_board_intro = ""
         self._started_step_ids = set()
+        self._step_has_seed_narration = set()
         events.append(
             {
                 "type": "stage_directive",
@@ -1395,6 +1410,7 @@ class StreamingBeatExtractor:
         self._board_session_steps = []
         self._pending_board_intro = ""
         self._started_step_ids = set()
+        self._step_has_seed_narration = set()
         return events
 
     def _emit_board_action_events(self, obj: Dict[str, Any]) -> List[Dict[str, Any]]:
@@ -1414,6 +1430,8 @@ class StreamingBeatExtractor:
             )
             if op in _BOARD_BLOCK_ANCHOR_OPS and target_id:
                 self._active_board_step_id = target_id
+                if str(norm.get("narration") or "").strip():
+                    self._step_has_seed_narration.add(target_id)
                 if not any(s["id"] == target_id for s in self._board_session_steps):
                     self._board_session_steps.append(
                         {

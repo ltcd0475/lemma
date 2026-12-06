@@ -12,6 +12,8 @@ interface UIActionUndoBarProps {
   onDismiss: () => void;
 }
 
+const AUTO_HIDE_MS = 10_000;
+
 export const UIActionUndoBar: React.FC<UIActionUndoBarProps> = ({
   entry,
   undoCount,
@@ -21,7 +23,21 @@ export const UIActionUndoBar: React.FC<UIActionUndoBarProps> = ({
   onUndo,
   onDismiss,
 }) => {
-  if (!entry) return null;
+  const [autoHiddenActionId, setAutoHiddenActionId] = React.useState<string>("");
+  const [isHovered, setIsHovered] = React.useState(false);
+  const actionId = entry?.action.action_id || "";
+
+  React.useEffect(() => {
+    if (!actionId || isContinuationActive || isHovered || autoHiddenActionId === actionId) {
+      return;
+    }
+    const timer = window.setTimeout(() => {
+      setAutoHiddenActionId(actionId);
+    }, AUTO_HIDE_MS);
+    return () => window.clearTimeout(timer);
+  }, [actionId, isContinuationActive, isHovered, autoHiddenActionId]);
+
+  if (!entry || (!isContinuationActive && autoHiddenActionId === actionId)) return null;
 
   const isVi = language === "vi";
   const undoLabel = isVi ? "Hoàn tác" : "Undo";
@@ -37,6 +53,8 @@ export const UIActionUndoBar: React.FC<UIActionUndoBarProps> = ({
       data-testid="ui-action-undo-bar"
       role="status"
       aria-live="polite"
+      onMouseEnter={() => setIsHovered(true)}
+      onMouseLeave={() => setIsHovered(false)}
       className="fixed top-16 right-4 sm:right-5 z-40 w-[min(440px,calc(100vw-2rem))] rounded-2xl border border-[var(--border-strong)] bg-[var(--surface-elevated)]/95 backdrop-blur-md text-[var(--ink-primary)] shadow-popover px-3.5 py-2.5 transition-all"
     >
       <div className="flex items-center gap-2.5">
